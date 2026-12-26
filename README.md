@@ -26,7 +26,7 @@ Built for a small group and mostly tested with two players on Skyrim SE 1.7.104 
 
 1. Close Skyrim and download the zip from the Releases page.
 2. Unpack it and double click `INSTALL - double click me.bat`. Everything is in the zip: Skyrim Together 1.8.4, this version on top of it, and the Address Library. You only need Skyrim Special Edition 1.7.104 from Steam.
-3. Double click **Skyrim Together** on your desktop. The first time it asks for the join code of the server and for a name and password of your own. After that the icon gets you in the world by itself.
+3. Double click **Skyrim Together** on your desktop. The first time it asks for a name and password: make them up and remember them. It connects to our server by itself, there is no join code. To play on another server, delete `server.txt` in `Data\SkyrimTogetherReborn\install` and start again: then it asks for a join code or an address.
 
 ## Host a server
 
