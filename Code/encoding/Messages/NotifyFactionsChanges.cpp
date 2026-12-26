@@ -1,3 +1,4 @@
+#include <Structs/ReadCount.h>
 #include <Messages/NotifyFactionsChanges.h>
 #include <TiltedCore/Serialization.hpp>
 #include <cassert>
@@ -21,7 +22,7 @@ void NotifyFactionsChanges::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReade
 {
     ServerMessage::DeserializeRaw(aReader);
 
-    uint64_t count = Serialization::ReadVarInt(aReader);
+    uint64_t count = ReadCount(aReader);
 
     // Early abort as we don't want to allocate a ton of memory
     if (count >= kMaxChangeCount)

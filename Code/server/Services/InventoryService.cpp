@@ -12,6 +12,7 @@
 #include <Messages/RequestEquipmentChanges.h>
 #include <Messages/NotifyEquipmentChanges.h>
 #include <Messages/DrawWeaponRequest.h>
+#include <Messages/NotifyDrawWeapon.h>
 
 #include <Setting.h>
 namespace
@@ -80,6 +81,10 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
             acMessage.pPlayer->GetId(), message.ServerId, message.OwnershipEpoch);
         return;
     }
+
+    // Each game keeps its own in the chests, or they pile up there with every visit
+    if (!m_world.try_get<CharacterComponent>(*it) && m_world.GetWorldMemoryService().IsOwnBeacon(message.Item.BaseId))
+        return;
 
     auto& inventoryComponent = view.get<InventoryComponent>(*it);
     inventoryComponent.Content.AddOrRemoveEntry(message.Item);
@@ -192,5 +197,11 @@ void InventoryService::OnWeaponDrawnRequest(const PacketEvent<DrawWeaponRequest>
         auto& characterComponent = characterView.get<CharacterComponent>(*it);
         characterComponent.SetWeaponDrawn(message.IsWeaponDrawn);
         spdlog::debug("Updating weapon drawn state {:x}:{}", message.Id, message.IsWeaponDrawn);
+
+        // The others play the same animation, and mostly that draws it. When it doesn't, this is how they notice.
+        NotifyDrawWeapon notify{};
+        notify.Id = message.Id;
+        notify.IsWeaponDrawn = message.IsWeaponDrawn;
+        GameServer::Get()->SendToPlayersInRange(notify, *it, acMessage.GetSender());
     }
 }

@@ -1,0 +1,133 @@
+#pragma once
+
+#include <Structs/WorldMark.h>
+
+#include <map>
+#include <vector>
+
+struct World;
+struct TransportService;
+struct UpdateEvent;
+struct DisconnectedEvent;
+struct ActivateEvent;
+struct LockChangeEvent;
+struct NotifyWorldMarks;
+struct TESObjectREFR;
+
+/**
+ * Shared world, things: what one player takes from a table, picks, unlocks or leaves open is taken, picked, unlocked and
+ * open for the others too, whenever they get there. The server keeps the list, this applies it as places load.
+ */
+struct WorldMarksService
+{
+    WorldMarksService(World& aWorld, entt::dispatcher& aDispatcher, TransportService& aTransport) noexcept;
+    ~WorldMarksService() noexcept = default;
+
+    TP_NOCOPYMOVE(WorldMarksService);
+
+    // While this service pulls a lever someone else had pulled: not something to pass on
+    static bool IsApplying() noexcept;
+    // The player opened a book in the world: they may take it
+    void OnBookOpened(uint32_t aFormId) noexcept;
+
+    // A world save was loaded: whatever was turned is turned in there
+    void ForgetTurns() noexcept { m_pillars.clear(); }
+
+    // This player's doing
+    void Report(const TESObjectREFR* apObject, uint8_t aKind, bool aMoved = false) noexcept;
+
+    // Runs a function without arguments of the scripts on this thing, those that have it
+    // For tests: what the scripts of traps and coffins say, a line for each
+    static std::string DescribeScripts() noexcept;
+    static void RunScript(const TESObjectREFR* apObject, const char* apFunction) noexcept;
+
+  protected:
+    void OnUpdate(const UpdateEvent&) noexcept;
+    void OnDisconnected(const DisconnectedEvent&) noexcept;
+    void OnActivate(const ActivateEvent& acEvent) noexcept;
+    void OnLockChange(const LockChangeEvent& acEvent) noexcept;
+    void OnMarks(const NotifyWorldMarks& acMessage) noexcept;
+
+  private:
+    using TimePoint = std::chrono::steady_clock::time_point;
+
+    struct Mark
+    {
+        uint8_t Kind{};
+        bool Applied{}; // since the place loaded
+        TimePoint Due{}; // levers wait until what they move is there too
+        bool Moved{}; // by a button. Looked at last, a lever may have done it already
+    };
+
+    // Puzzle pillars have three sides, and only say whether they turned an odd or an even number of times
+    struct Pillar
+    {
+        bool Known{};
+        bool Open{};
+        uint8_t Turns{};  // in this game, 0 to 2
+        uint8_t Wanted{}; // in the shared world
+        TimePoint LastTurn{};
+        TimePoint WantedAt{};
+        TimePoint Used{}; // by this player
+        TimePoint Loaded{};
+    };
+
+    void Look(uint32_t aFormId) noexcept;
+    void ReportMoved(uint32_t aButton, bool aSprangBack) noexcept;
+    void UpdatePillars() noexcept;
+    void UpdateValues() noexcept;
+    void UpdateScripts() noexcept;
+    [[nodiscard]] bool IsScripted(uint32_t aFormId) const noexcept;
+    void UpdateRolled() noexcept;
+    void CompareRolled(const Vector<std::pair<uint32_t, uint32_t>>& acLoaded, bool aInterior) noexcept;
+    void UpdateFollowers() noexcept;
+    void LetGo(uint32_t aFormId) noexcept;
+    static void Apply(TESObjectREFR* apObject, uint8_t aKind, bool aAgain = false, bool aMoved = false) noexcept;
+
+    World& m_world;
+    TransportService& m_transport;
+
+    std::map<uint32_t, Mark> m_marks;     // form id in this game
+    std::map<uint32_t, TimePoint> m_look; // just used by the player: see what became of it
+    std::map<uint32_t, bool> m_levers;    // of those, levers and the like: were they pulled before
+    std::map<uint32_t, std::vector<std::pair<uint32_t, bool>>> m_before; // the gates and doors around when a button was used, open or not
+    std::map<uint32_t, Pillar> m_pillars;
+    std::map<uint32_t, uint32_t> m_rolled; // loose things the game picks from a list, and what they are for everyone
+    // Global variables. Changed: what this game made of it and since when, it only goes to the server once it stays
+    struct Value
+    {
+        float Known{};
+        float Changed{};
+        TimePoint Since{};
+    };
+    std::map<uint32_t, Value> m_values;
+    // Traps and coffins around, and gates that something else than a player moves
+    struct Script
+    {
+        std::string Known;
+        std::string State; // as it is, and since when
+        float KnownCount{};
+        float Count{};
+        TimePoint Since{};
+        TimePoint Seen{};
+        bool Gate{};
+    };
+    std::map<uint32_t, Script> m_scripts;
+    std::map<uint32_t, std::pair<std::string, float>> m_scriptsFromServer;
+    TimePoint m_lastScripts{};
+    std::map<uint32_t, float> m_valuesFromServer;
+    TimePoint m_lastValues{};
+    uint32_t m_nextCell{};
+    TimePoint m_lastRolled{};
+    uint32_t m_followers[2]{};            // as the server knows them
+    uint32_t m_lastActivated{};
+    TimePoint m_lastActivatedAt{};
+    TimePoint m_lastLockpicking{};
+    TimePoint m_lastCheck{};
+
+    entt::scoped_connection m_updateConnection;
+    entt::scoped_connection m_disconnectedConnection;
+    entt::scoped_connection m_activateConnection;
+    entt::scoped_connection m_lockConnection;
+    entt::scoped_connection m_marksConnection;
+};

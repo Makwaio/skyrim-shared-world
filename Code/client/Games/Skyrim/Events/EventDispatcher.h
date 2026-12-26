@@ -66,10 +66,16 @@ struct TESCombatEvent
 
 struct TESContainerChangedEvent
 {
-    uint32_t oldContainerID;
+    uint32_t oldContainerID; // 0 when the item came from nowhere (a script, crafting, harvesting)
     uint32_t newContainerID;
-    uint8_t pad8[0xC];
+    uint32_t baseObjectID;
+    int32_t itemCount;
+    uint32_t referenceHandle; // handle of the world reference picked up, if any
+    uint16_t uniqueID;
+    uint16_t pad16;
 };
+
+static_assert(sizeof(TESContainerChangedEvent) == 0x18);
 
 struct TESDeathEvent
 {

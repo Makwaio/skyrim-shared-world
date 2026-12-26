@@ -1,4 +1,6 @@
 #pragma once
+#include <Messages/CharacterSpawnRequest.h>
+#include <Structs/ActorValues.h>
 #include "Structs/Inventory.h"
 #include "Structs/ActorData.h"
 
@@ -90,6 +92,7 @@ struct CharacterService
     void ProcessNewEntity(entt::entity aEntity) const noexcept;
 
 private:
+    void PlaceLikeServer(Actor* apActor, const GameId& acWorldSpaceId, const GameId& acCellId, const Vector3_NetQuantize& acPosition) const noexcept;
     void MoveActor(const Actor* apActor, const GameId& acWorldSpaceId, const GameId& acCellId, const Vector3_NetQuantize& acPosition) const noexcept;
 
     void RequestServerAssignment(entt::entity aEntity) const noexcept;
@@ -102,6 +105,10 @@ private:
     ActorData BuildActorData(Actor* apActor) const noexcept;
     void ApplyLeveledNpcPick(Actor* apActor, const GameId& acPickId) const noexcept;
     void ProcessLeveledConforms() noexcept;
+    void ProcessNewlyOwned() noexcept;
+    void ProcessMissingSpawns() noexcept;
+    void RemoveStandIn(uint32_t aFormId) noexcept;
+    void CheckRemoteInventories() noexcept;
 
     void RunLocalUpdates() const noexcept;
     void RunRemoteUpdates() noexcept;
@@ -133,8 +140,19 @@ private:
     Map<uint32_t, WeaponDrawData> m_weaponDrawUpdates{};
 
     // Actor form ID -> pick form ID. The active stage lives in ActorExtension.
+    struct MissingSpawn
+    {
+        CharacterSpawnRequest Message;
+        std::chrono::steady_clock::time_point At;
+    };
+    mutable Map<uint32_t, MissingSpawn> m_missingSpawns{}; // by server id
+    mutable Map<uint32_t, std::chrono::steady_clock::time_point> m_newlyOwned{}; // form id: this game runs it now, and since when
+    mutable Map<uint32_t, uint32_t> m_standIns{};          // form id of the one that isn't here: server id
+
     // Written from const message handlers, drained by ProcessLeveledConforms.
     mutable Map<uint32_t, uint32_t> m_pendingLeveledConforms{};
+    Map<uint32_t, ActorValues> m_leveledConformValues{};
+    mutable Map<uint32_t, bool> m_deadThere{}; // form id: dead for the server when this game last got it
 
     entt::scoped_connection m_referenceAddedConnection;
     entt::scoped_connection m_referenceRemovedConnection;

@@ -3,6 +3,9 @@
 #include <Games/References.h>
 #include <Games/Overrides.h>
 
+#include <Services/WorldActorsService.h>
+#include <Services/WorldMarksService.h>
+#include <Services/WorldDropsService.h>
 #include <World.h>
 #include <Services/PapyrusService.h>
 #include <Events/ActivateEvent.h>
@@ -372,16 +375,15 @@ void TESObjectREFR::Disable() const noexcept
 
     PAPYRUS_FUNCTION(void, ObjectReference, Disable, bool);
 
-    s_pDisable(this, true);
+    // No fading out: until that is done the game holds on to the reference, also when it's gone by then (see Enable)
+    s_pDisable(this, false);
 }
 
+// Not the script function: that one leaves the work to a task that keeps coming back until the thing has faded in, and
+// crashes when it was unloaded in between (0x17E8A8 below 0xA427A0, extra enemies when walking on, 25/12)
 void TESObjectREFR::Enable() const noexcept
 {
-    using ObjectReference = TESObjectREFR;
-
-    PAPYRUS_FUNCTION(void, ObjectReference, Enable, bool);
-
-    s_pEnable(this, true);
+    const_cast<TESObjectREFR*>(this)->EnableImpl();
 }
 
 // Skyrim: MoveTo() can fail, causing the object to be deleted
@@ -558,6 +560,12 @@ void TESObjectREFR::GetItemFromExtraData(Inventory::Entry& arEntry, ExtraDataLis
         {
             modSystem.GetServerModId(pExtraPoison->pPoison->formID, arEntry.ExtraPoisonId);
             arEntry.ExtraPoisonCount = pExtraPoison->uiCount;
+            if (pExtraPoison->pPoison->IsTemporary())
+            {
+                Inventory::Entry poison{};
+                AlchemyItem::Describe(pExtraPoison->pPoison, poison);
+                arEntry.PoisonEffects = poison.EnchantData.Effects;
+            }
         }
     }
 
@@ -566,15 +574,12 @@ void TESObjectREFR::GetItemFromExtraData(Inventory::Entry& arEntry, ExtraDataLis
         arEntry.ExtraSoulLevel = (int32_t)pExtraSoul->cSoul;
     }
 
-    /*
-    if (ExtraTextDisplayData* pExtraTextDisplayData = Cast<ExtraTextDisplayData>(apExtraDataList->GetByType(ExtraDataType::TextDisplayData)))
+    // Only a name the player gave it (-2): for the rest the game puts one together itself ("Iron Sword (Fine)")
+    if (const auto* pText = Cast<ExtraTextDisplayData>(apExtraDataList->GetByType(ExtraDataType::TextDisplayData)))
     {
-        if (pExtraTextDisplayData->DisplayName)
-            arEntry.ExtraTextDisplayName = pExtraTextDisplayData->DisplayName;
-        else
-            arEntry.ExtraTextDisplayName = "";
+        if (pText->iOwnerInstance == -2 && pText->DisplayName.AsAscii() && pText->usCustomNameLength > 0)
+            arEntry.CustomName = std::string(pText->DisplayName.AsAscii()).substr(0, std::min<size_t>(pText->usCustomNameLength, 200)).c_str();
     }
-    */
 
     arEntry.ExtraWorn = apExtraDataList->Contains(ExtraDataType::Worn);
     arEntry.ExtraWornLeft = apExtraDataList->Contains(ExtraDataType::WornLeft);
@@ -618,12 +623,19 @@ ExtraDataList* TESObjectREFR::GetExtraDataFromItem(const Inventory::Entry& arEnt
 
     if (arEntry.ExtraPoisonId != 0)
     {
-        // TODO: does poison have the same temp problem as enchants?
-        // doesn't seem to be the case, there are only like 3 poisons, and no custom ones
-        TP_ASSERT(arEntry.ExtraPoisonId.ModId != 0xFFFFFFFF, "Poison is sent as temp!");
-
-        uint32_t poisonId = modSystem.GetGameId(arEntry.ExtraPoisonId);
-        if (AlchemyItem* pPoison = Cast<AlchemyItem>(TESForm::GetById(poisonId)))
+        // A home-made one gets made again from its effects: the number it has in the other game means something else here
+        AlchemyItem* pPoison = nullptr;
+        if (arEntry.ExtraPoisonId.ModId == 0xFFFFFFFF)
+        {
+            Inventory::EnchantmentData poison{};
+            poison.IsWeapon = true;
+            poison.Effects = arEntry.PoisonEffects;
+            if (!poison.Effects.empty())
+                pPoison = AlchemyItem::Create(poison);
+        }
+        else
+            pPoison = Cast<AlchemyItem>(TESForm::GetById(modSystem.GetGameId(arEntry.ExtraPoisonId)));
+        if (pPoison)
         {
             pExtraDataList->SetPoison(pPoison, arEntry.ExtraPoisonCount);
         }
@@ -649,20 +661,20 @@ ExtraDataList* TESObjectREFR::GetExtraDataFromItem(const Inventory::Entry& arEnt
         pExtraDataList->SetWorn(true);
     }
 
-    // TODO: this is causing crashes
-    /*
-    if (!arEntry.ExtraTextDisplayName.empty())
+    if (!arEntry.CustomName.empty())
     {
-        ExtraTextDisplayData* pExtraText = Memory::Allocate<ExtraTextDisplayData>();
-        *((uint64_t*)pExtraText) = 0x1416244D0;
-        pExtraText->next = nullptr;
-        pExtraText->DisplayName = arEntry.ExtraTextDisplayName.c_str();
-        pExtraText->usCustomNameLength = arEntry.ExtraTextDisplayName.length();
-        pExtraText->iOwnerInstance = -2;
-        pExtraText->fTemperFactor = 1.0F;
-        pExtraDataList->Add(ExtraDataType::TextDisplayData, pExtraText);
+        // Made by hand like CommonLib does (ExtraTextDisplayData::SetName); the crashes it used to cause came from a fixed
+        // address of another game version for its virtual table
+        POINTER_SKYRIMSE(void*, s_vtable, 186855);
+        auto* pText = static_cast<ExtraTextDisplayData*>(Memory::Allocate(sizeof(ExtraTextDisplayData)));
+        std::memset(static_cast<void*>(pText), 0, sizeof(ExtraTextDisplayData));
+        *reinterpret_cast<void**>(pText) = s_vtable.Get();
+        new (&pText->DisplayName) BSFixedString(arEntry.CustomName.c_str());
+        pText->usCustomNameLength = static_cast<uint16_t>(arEntry.CustomName.size());
+        pText->iOwnerInstance = -2;
+        pText->fTemperFactor = 1.f;
+        pExtraDataList->Add(ExtraDataType::TextDisplayData, pText);
     }
-    */
 
     if (pExtraDataList->data == nullptr)
     {
@@ -672,6 +684,25 @@ ExtraDataList* TESObjectREFR::GetExtraDataFromItem(const Inventory::Entry& arEnt
     }
 
     return pExtraDataList;
+}
+
+ExtraDataList* TESObjectREFR::FindExtraData(const TESForm* apBase, const Inventory::Entry& acEntry) noexcept
+{
+    for (auto* pGameEntry : *GetContainerChanges()->entries)
+    {
+        if (!pGameEntry || pGameEntry->form != apBase || !pGameEntry->dataList)
+            continue;
+        for (ExtraDataList* pExtraDataList : *pGameEntry->dataList)
+        {
+            if (!pExtraDataList)
+                continue;
+            Inventory::Entry item{};
+            GetItemFromExtraData(item, pExtraDataList);
+            if (item.IsExtraDataEquals(acEntry))
+                return pExtraDataList;
+        }
+    }
+    return nullptr;
 }
 
 Inventory TESObjectREFR::GetInventory() const noexcept
@@ -695,7 +726,9 @@ Inventory TESObjectREFR::GetInventory(std::function<bool(TESForm&)> aFilter) con
                 continue;
             }
 
-            if (!aFilter(*pGameEntry->form))
+            // The loot list itself: the game already rolled it, and what came out is in the container changes. Sent along,
+            // it would be rolled again in the other games, so every chest held something else for the second player.
+            if (pGameEntry->form->formType == FormType::LeveledItem || !aFilter(*pGameEntry->form))
                 continue;
 
             Inventory::Entry entry;
@@ -714,12 +747,13 @@ Inventory TESObjectREFR::GetInventory(std::function<bool(TESForm&)> aFilter) con
         if (!pGameEntry)
             continue;
 
-        if (!aFilter(*pGameEntry->form))
+        if (!pGameEntry->form || pGameEntry->form->formType == FormType::LeveledItem || !aFilter(*pGameEntry->form))
             continue;
 
         Inventory::Entry entry{};
         modSystem.GetServerModId(pGameEntry->form->formID, entry.BaseId);
         entry.Count = pGameEntry->count;
+        AlchemyItem::Describe(pGameEntry->form, entry);
 
         for (ExtraDataList* pExtraDataList : *pGameEntry->dataList)
         {
@@ -729,6 +763,7 @@ Inventory TESObjectREFR::GetInventory(std::function<bool(TESForm&)> aFilter) con
             Inventory::Entry innerEntry;
             innerEntry.BaseId = entry.BaseId;
             innerEntry.Count = 1;
+            innerEntry.EnchantData = entry.EnchantData;
 
             GetItemFromExtraData(innerEntry, pExtraDataList);
 
@@ -811,13 +846,67 @@ void TESObjectREFR::SetInventory(const Inventory& aInventory) noexcept
 
     ScopedInventoryOverride _;
 
-    RemoveAllItems();
-
-    for (const Inventory::Entry& entry : aInventory.Entries)
+    // The outfit stays on: without the game's own mark on it, the game hands out another one when the actor loads
+    Vector<std::pair<GameId, int32_t>> stayed;
+    if (formType == Actor::Type)
     {
+        const ModSystem& modSystem = World::Get().GetModSystem();
+        for (auto* pGameEntry : *GetContainerChanges()->entries)
+        {
+            if (!pGameEntry || !pGameEntry->form || !pGameEntry->dataList)
+                continue;
+            GameId id{};
+            modSystem.GetServerModId(pGameEntry->form->formID, id);
+            if (std::none_of(aInventory.Entries.begin(), aInventory.Entries.end(), [&](const Inventory::Entry& acEntry) { return acEntry.BaseId == id && acEntry.IsWorn(); }))
+                continue;
+            for (ExtraDataList* pExtraDataList : *pGameEntry->dataList)
+            {
+                if (pExtraDataList && pExtraDataList->Contains(ExtraDataType::OutfitItem) && pExtraDataList->Contains(ExtraDataType::Worn))
+                {
+                    stayed.push_back({id, 1});
+                    break;
+                }
+            }
+        }
+    }
+    if (stayed.empty())
+        RemoveAllItems();
+    const auto cOutfit = stayed;
+
+    // That leaves some behind: the outfit, and what a quest gave to a follower. Added again each time, Lydia had one more
+    // suit of armor and 48 more arrows after every door.
+    for (Inventory::Entry& entry : GetInventory().Entries)
+    {
+        if (entry.IsWorn() && entry.Count == 1 && std::any_of(cOutfit.begin(), cOutfit.end(), [&](const auto& acPiece) { return acPiece.first == entry.BaseId; }))
+            continue;
+        if (entry.IsQuestItem)
+        {
+            stayed.push_back({entry.BaseId, entry.Count});
+            continue;
+        }
+        entry.Count = -entry.Count;
+        if (entry.Count < 0)
+            AddOrRemoveItem(entry, true);
+    }
+
+    // Worn first, that's the piece of the outfit that stayed
+    Vector<Inventory::Entry> entries = aInventory.Entries;
+    std::stable_partition(entries.begin(), entries.end(), [](const Inventory::Entry& acEntry) { return acEntry.IsWorn(); });
+    for (Inventory::Entry& entry : entries)
+    {
+        for (auto& [baseId, count] : stayed)
+        {
+            if (baseId != entry.BaseId || entry.Count <= 0)
+                continue;
+            const int32_t cSame = std::min(count, entry.Count);
+            entry.Count -= cSame;
+            count -= cSame;
+        }
         if (entry.Count != 0)
             AddOrRemoveItem(entry, true);
     }
+    if (Actor* pActor = Cast<Actor>(this))
+        pActor->DropStaleHands();
 }
 
 Vector<uint32_t> TESObjectREFR::RemoveNonQuestItems(Inventory& aCurrentInventory) noexcept
@@ -876,9 +965,27 @@ void TESObjectREFR::AddOrRemoveItem(const Inventory::Entry& arEntry, bool aIsSet
 
     uint32_t objectId = modSystem.GetGameId(arEntry.BaseId);
     TESBoundObject* pObject = Cast<TESBoundObject>(TESForm::GetById(objectId));
+    if (arEntry.BaseId.ModId == std::numeric_limits<uint32_t>::max() && !arEntry.ExtraEnchantId && !arEntry.EnchantData.Effects.empty())
+        pObject = AlchemyItem::Create(arEntry.EnchantData); // home-made, possibly in someone else's game
     if (!pObject)
     {
         spdlog::warn("{}: Object to add not found, {:X}:{:X}.", __FUNCTION__, arEntry.BaseId.ModId, arEntry.BaseId.BaseId);
+        return;
+    }
+    // Contents kept by an older version still have loot lists in them
+    if (aIsSettingInventory && pObject->formType == FormType::LeveledItem)
+        return;
+
+    // The player's own clothes go on the way the menu does it: this very piece (there may be more of the same), and not
+    // forced, because the game never lets go of a forced one, not for other clothes either (25/12)
+    if (this == PlayerCharacter::Get() && arEntry.Count > 0 && (arEntry.ExtraWorn || arEntry.ExtraWornLeft))
+    {
+        Inventory::Entry bare = arEntry;
+        bare.ExtraWorn = bare.ExtraWornLeft = false;
+        ExtraDataList* pBare = GetExtraDataFromItem(bare);
+        AddObjectToContainer(pObject, pBare, arEntry.Count, nullptr);
+        const auto& objects = DefaultObjectManager::Get();
+        EquipManager::Get()->Equip(PlayerCharacter::Get(), pObject, pBare, arEntry.Count, arEntry.ExtraWorn ? objects.rightEquipSlot : objects.leftEquipSlot, false, false, false, false);
         return;
     }
 
@@ -1021,12 +1128,22 @@ bool TP_MAKE_THISCALL(HookActivate, TESObjectREFR, TESObjectREFR* apActivator, u
 {
     Actor* pActivator = Cast<Actor>(apActivator);
 
+    // Shared world: another player can't be talked to, but they can be given things
+    if (pActivator && pActivator == PlayerCharacter::Get() && apThis->formType == Actor::Type && static_cast<Actor*>(apThis)->GetExtension()->IsRemotePlayer())
+    {
+        World::Get().GetRunner().Queue([formId = apThis->formID]() { World::Get().ctx().at<WorldActorsService>().OpenGiveMenu(formId); });
+        return true;
+    }
+
     // Exclude books from activation since only reading them removes them from the cell
     // Note: Books are now unsynced 
-    if (pActivator && apThis->baseForm->formType != FormType::Book)
+    if (pActivator && pActivator == PlayerCharacter::Get() && apThis->baseForm->formType == FormType::Book && !apThis->IsTemporary())
+        World::Get().GetRunner().Queue([formId = apThis->formID]() { World::Get().ctx().at<WorldMarksService>().OnBookOpened(formId); });
+    if (pActivator && apThis->baseForm->formType != FormType::Book && !WorldMarksService::IsApplying())
     {
         auto openState = TESObjectREFR::kNone;
-        if (apThis->baseForm->formType == FormType::Door)
+        // Doors, and activators: levers stay the way they were put
+        if (apThis->baseForm->formType == FormType::Door || static_cast<int>(apThis->baseForm->formType) == 24)
             openState = apThis->GetOpenState();
 
         World::Get().GetRunner().Trigger(
@@ -1046,6 +1163,7 @@ void TP_MAKE_THISCALL(HookAddInventoryItem, TESObjectREFR, TESBoundObject* apIte
         Inventory::Entry item{};
         modSystem.GetServerModId(apItem->formID, item.BaseId);
         item.Count = aCount;
+        AlchemyItem::Describe(apItem, item);
 
         if (apExtraData)
             apThis->GetItemFromExtraData(item, apExtraData);
@@ -1061,12 +1179,24 @@ void TP_MAKE_THISCALL(HookAddInventoryItem, TESObjectREFR, TESBoundObject* apIte
 BSPointerHandle<TESObjectREFR>*
 TP_MAKE_THISCALL(HookRemoveInventoryItem, TESObjectREFR, BSPointerHandle<TESObjectREFR>* apResult, TESBoundObject* apItem, int32_t aCount, ITEM_REMOVE_REASON aReason, ExtraDataList* apExtraList, TESObjectREFR* apMoveToRef, const NiPoint3* apDropLoc, const NiPoint3* apRotate)
 {
+    // Onto the ground, and not through Actor::DropObject (that one sets the override, see HookDropObject)
+    Actor* pDropper = aReason == ITEM_REMOVE_REASON::kDropping && !apMoveToRef && !ScopedInventoryOverride::IsOverriden() ? Cast<Actor>(apThis) : nullptr;
+    if (pDropper && !WorldDropsService::IsSharing())
+        pDropper = nullptr;
+    if (pDropper && pDropper->GetExtension()->IsRemote())
+    {
+        apResult->handle.iBits = 0;
+        return apResult;
+    }
+    Inventory::Entry dropped{};
+
     if (!ScopedInventoryOverride::IsOverriden())
     {
         auto& modSystem = World::Get().GetModSystem();
 
         Inventory::Entry item{};
         modSystem.GetServerModId(apItem->formID, item.BaseId);
+        AlchemyItem::Describe(apItem, item);
 
         if (apExtraList)
         {
@@ -1075,6 +1205,11 @@ TP_MAKE_THISCALL(HookRemoveInventoryItem, TESObjectREFR, BSPointerHandle<TESObje
         }
 
         item.Count = -aCount;
+        dropped = item;
+        dropped.Count = aCount;
+
+        if (apMoveToRef && aCount > 0 && apThis == PlayerCharacter::Get() && apMoveToRef->formType == Actor::Type && static_cast<Actor*>(apMoveToRef)->GetExtension()->IsRemotePlayer())
+            World::Get().GetRunner().Queue([formId = apMoveToRef->formID, item]() { World::Get().ctx().at<WorldActorsService>().OnItemGiven(formId, item); });
 
         QueueReferenceInventoryChange(InventoryChangeEvent(apThis->formID, std::move(item)), apMoveToRef);
     }
@@ -1083,7 +1218,10 @@ TP_MAKE_THISCALL(HookRemoveInventoryItem, TESObjectREFR, BSPointerHandle<TESObje
 
     ScopedEquipOverride _;
 
-    return TiltedPhoques::ThisCall(RealRemoveInventoryItem, apThis, apResult, apItem, aCount, aReason, apExtraList, apMoveToRef, apDropLoc, apRotate);
+    auto* pResult = TiltedPhoques::ThisCall(RealRemoveInventoryItem, apThis, apResult, apItem, aCount, aReason, apExtraList, apMoveToRef, apDropLoc, apRotate);
+    if (pDropper)
+        WorldDropsService::Dropped(pDropper, std::move(dropped), TESObjectREFR::GetByHandle(apResult->handle.iBits));
+    return pResult;
 }
 
 void TP_MAKE_THISCALL(HookRotateX, TESObjectREFR, float aAngle)

@@ -39,6 +39,11 @@ struct CharacterService
 
     static void Serialize(World& aRegistry, entt::entity aEntity, CharacterSpawnRequest* apSpawnRequest) noexcept;
 
+    // Shared world: whoever a follower walks behind runs them, whenever that player is around
+    void GiveFollower(Player* apPlayer, entt::entity aEntity) const noexcept;
+    // Whoever runs it has to make it like the server has it
+    void CorrectOwner(Player* apPlayer, entt::entity aEntity) const noexcept;
+
 protected:
     enum class OwnershipTransferReason : uint8_t
     {
@@ -46,7 +51,8 @@ protected:
         LeaderClaim,
         Mount,
         Relinquish,
-        OwnerUnavailable
+        OwnerUnavailable,
+        Follower
     };
 
     void OnUpdate(const UpdateEvent& acEvent) const noexcept;

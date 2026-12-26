@@ -102,6 +102,7 @@ static_assert(offsetof(Mod, filename) == 0x58);
 static_assert(offsetof(Mod, standardId) == 0x478);
 static_assert(offsetof(Mod, liteId) == 0x47A);
 
+struct TESGlobal;
 struct ModManager
 {
     static ModManager* Get() noexcept;
@@ -111,7 +112,9 @@ struct ModManager
     TESObjectCELL* GetCellFromCoordinates(int32_t aX, int32_t aY, TESWorldSpace* aWorldSpace, bool aSpawnCell) noexcept;
 
     // Form arrays start at 0x10 and are indexed by FormType, 0x18 bytes each.
-    uint8_t pad0[0x118];
+    uint8_t pad0[0xE8];
+    GameArray<TESGlobal*> globals;
+    uint8_t pad100[0x118 - 0x100];
     GameArray<TESFaction*> factions;
     uint8_t pad130[0x748 - 0x130];
     GameArray<TESQuest*> quests;
@@ -119,6 +122,7 @@ struct ModManager
     GameList<Mod> mods;
 };
 
+static_assert(offsetof(ModManager, globals) == 0xE8);
 static_assert(offsetof(ModManager, factions) == 0x118);
 static_assert(offsetof(ModManager, quests) == 0x748);
 static_assert(offsetof(ModManager, mods) == 0xD60);

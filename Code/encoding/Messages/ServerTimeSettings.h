@@ -17,7 +17,7 @@ struct ServerTimeSettings final : ServerMessage
 
     bool operator==(const ServerTimeSettings& achRhs) const noexcept
     {
-        return GetOpcode() == achRhs.GetOpcode() && timeModel == achRhs.timeModel;
+        return GetOpcode() == achRhs.GetOpcode() && timeModel == achRhs.timeModel && DaysPassed == achRhs.DaysPassed;
     }
 
     bool operator!=(const ServerTimeSettings& achRhs) const noexcept
@@ -26,4 +26,6 @@ struct ServerTimeSettings final : ServerMessage
     }
 
     TimeModel timeModel;
+    // Shared world: how old it is, 0 when nobody with that world has said so yet. With it, the date counts too.
+    float DaysPassed{};
 };

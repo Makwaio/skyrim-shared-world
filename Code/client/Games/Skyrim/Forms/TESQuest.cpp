@@ -104,6 +104,21 @@ bool TESQuest::ScriptSetStage(uint16_t stageIndex)
     return IsStageReached(stageIndex);
 }
 
+// The way a script does it, so the journal and the markers follow. aState is what Objective::state holds.
+void TESQuest::SetObjectiveState(int32_t aIndex, uint8_t aState) noexcept
+{
+    using Quest = TESQuest;
+    PAPYRUS_FUNCTION(void, Quest, SetObjectiveDisplayed, int, bool, bool);
+    PAPYRUS_FUNCTION(void, Quest, SetObjectiveCompleted, int, bool);
+    PAPYRUS_FUNCTION(void, Quest, SetObjectiveFailed, int, bool);
+    if (aState >= 4)
+        s_pSetObjectiveFailed(this, aIndex, true);
+    else if (aState >= 2)
+        s_pSetObjectiveCompleted(this, aIndex, true);
+    else if (aState == 1)
+        s_pSetObjectiveDisplayed(this, aIndex, true, false);
+}
+
 void TESQuest::SetStopped()
 {
     flags &= 0xFFFE;

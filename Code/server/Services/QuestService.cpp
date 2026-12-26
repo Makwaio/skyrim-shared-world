@@ -25,6 +25,8 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
     const auto& message = acMessage.Packet;
 
     auto* pPlayer = acMessage.pPlayer;
+    if (m_world.GetWorldStoreService().IsCatchingUp(pPlayer, message))
+        return;
 
     auto& questComponent = pPlayer->GetQuestLogComponent();
     auto& entries = questComponent.QuestContent.Entries;
@@ -39,7 +41,10 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
 
     if (notify.ClientQuestType == 0 ||  notify.ClientQuestType == 6) // Types None or Miscellaneous. Hard-coded to avoid client header file.
     {
-        if (!bEnableMiscQuestSync)
+        // The shared world shares everything in the journal, misc quests too. Hidden ones come as None (the client's
+        // GetSharedType) and stay local.
+        const bool cShared = notify.ClientQuestType == 6 && m_world.GetWorldStoreService().IsEnabled();
+        if (!bEnableMiscQuestSync && !cShared)
             return;
         spdlog::debug("{}: syncing type none/misc quest to party, gameId {:X} questStage {} questStatus {} questType {}",
                      __FUNCTION__, notify.Id.LogFormat(), notify.Stage, notify.Status, notify.ClientQuestType);
@@ -75,7 +80,8 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
             record.Id = message.Id;
             record.Stage = message.Stage;
 
-            notify.Status = NotifyQuestUpdate::StageUpdate;
+            // A start stays one: a quest that can be done again has these stages behind it in the other games
+            notify.Status = message.Status;
         }
     }
     else if (message.Status == RequestQuestUpdate::Stopped)

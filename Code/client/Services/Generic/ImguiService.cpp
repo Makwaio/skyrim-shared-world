@@ -6,6 +6,7 @@
 #include <imgui/imgui_impl_dx11.h>
 #include <imgui/imgui_impl_win32.h>
 #include <imgui.h>
+#include <filesystem>
 
 // According to imgui documentation we have to do it this way in order to avoid link conflicts with windows.h
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -28,6 +29,13 @@ void ImguiService::Create(RenderSystemD3D11* apRenderSystem, HWND aHwnd)
         spdlog::error("Failed to initialize Imgui-Win32");
 
     ImGui_ImplDX11_Init(apRenderSystem->GetDevice(), apRenderSystem->GetDeviceContext());
+
+    // The second font is for text in the game world, the debug windows keep the first
+    static constexpr ImWchar s_letters[] = {0x20, 0x17F, 0x2010, 0x2026, 0};
+    auto* pFonts = ImGui::GetIO().Fonts;
+    std::error_code ec;
+    if (constexpr auto cpFile = "C:\\Windows\\Fonts\\georgia.ttf"; std::filesystem::exists(cpFile, ec))
+        pFonts->AddFontFromFileTTF(cpFile, 32.f, nullptr, s_letters);
 }
 
 void ImguiService::Render() const

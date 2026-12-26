@@ -1,3 +1,4 @@
+#include <Structs/ReadCount.h>
 #include <Structs/ActorValues.h>
 #include <TiltedCore/Serialization.hpp>
 
@@ -32,16 +33,16 @@ void ActorValues::Serialize(TiltedPhoques::Buffer::Writer& aWriter) const noexce
 
 void ActorValues::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept
 {
-    auto count = Serialization::ReadVarInt(aReader);
-    for (int i = 0; i < count; i++)
+    auto count = ReadCount(aReader);
+    for (uint32_t i = 0; i < count; i++)
     {
         auto key = Serialization::ReadVarInt(aReader);
         auto value = Serialization::ReadFloat(aReader);
         ActorValuesList.insert({key, value});
     }
 
-    auto maxCount = Serialization::ReadVarInt(aReader);
-    for (int i = 0; i < maxCount; i++)
+    auto maxCount = ReadCount(aReader);
+    for (uint32_t i = 0; i < maxCount; i++)
     {
         auto key = Serialization::ReadVarInt(aReader);
         auto value = Serialization::ReadFloat(aReader);

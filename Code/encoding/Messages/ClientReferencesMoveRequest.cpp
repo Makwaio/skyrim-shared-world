@@ -1,3 +1,4 @@
+#include <Structs/ReadCount.h>
 #include <Messages/ClientReferencesMoveRequest.h>
 #include <TiltedCore/Serialization.hpp>
 
@@ -18,7 +19,7 @@ void ClientReferencesMoveRequest::DeserializeRaw(TiltedPhoques::Buffer::Reader& 
     ClientMessage::DeserializeRaw(aReader);
 
     Tick = Serialization::ReadVarInt(aReader);
-    const auto count = Serialization::ReadVarInt(aReader);
+    const auto count = ReadCount(aReader);
 
     for (auto i = 0u; i < count; ++i)
     {

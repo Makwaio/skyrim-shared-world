@@ -216,6 +216,7 @@ struct TESQuest : BGSStoryManagerTreeForm
 
     bool SetStage(uint16_t stage);
     bool ScriptSetStage(uint16_t stage);
+    void SetObjectiveState(int32_t aIndex, uint8_t aState) noexcept;
     void SetStopped();
     bool IsStageReached(uint16_t aStage) noexcept;
     uint32_t GetStageItemCount(uint16_t aStage) noexcept;

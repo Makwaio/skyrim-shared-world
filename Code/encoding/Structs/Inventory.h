@@ -16,6 +16,11 @@ struct Inventory
         float RawCost{};
         GameId EffectId{};
 
+        bool operator==(const EffectItem& acRhs) const noexcept
+        {
+            return Magnitude == acRhs.Magnitude && Area == acRhs.Area && Duration == acRhs.Duration && EffectId == acRhs.EffectId;
+        }
+
         void Serialize(TiltedPhoques::Buffer::Writer& aWriter) const noexcept;
         void Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept;
     };
@@ -41,8 +46,11 @@ struct Inventory
 
         GameId ExtraPoisonId{};
         uint32_t ExtraPoisonCount{};
+        Vector<EffectItem> PoisonEffects{}; // of a home-made poison, which only exists in the game it was made in
 
         int32_t ExtraSoulLevel{};
+
+        String CustomName{}; // what the player called it at the enchanting table
 
         bool ExtraEnchantRemoveUnequip{};
         bool ExtraWorn{};
@@ -57,15 +65,30 @@ struct Inventory
 
         bool ContainsExtraData() const noexcept { return !IsExtraDataEquals(Entry{}); }
 
-        bool CanBeMerged(const Entry& acRhs) const noexcept { return BaseId == acRhs.BaseId && IsExtraDataEquals(acRhs); }
+        // Home-made potions (mod id FFFFFFFF) go by their effects: every game numbers its own
+        bool IsSameItem(const Entry& acRhs) const noexcept
+        {
+            if (BaseId.ModId != 0xFFFFFFFF || acRhs.BaseId.ModId != 0xFFFFFFFF || EnchantData.Effects.empty())
+                return BaseId == acRhs.BaseId;
+            return EnchantData.IsWeapon == acRhs.EnchantData.IsWeapon && EnchantData.Effects == acRhs.EnchantData.Effects;
+        }
+
+        bool IsSamePoison(const Entry& acRhs) const noexcept
+        {
+            if (ExtraPoisonId.ModId != 0xFFFFFFFF || acRhs.ExtraPoisonId.ModId != 0xFFFFFFFF || PoisonEffects.empty())
+                return ExtraPoisonId == acRhs.ExtraPoisonId;
+            return PoisonEffects == acRhs.PoisonEffects;
+        }
+
+        bool CanBeMerged(const Entry& acRhs) const noexcept { return IsSameItem(acRhs) && IsExtraDataEquals(acRhs); }
 
         bool IsExtraDataEquals(const Entry& acRhs) const noexcept
         {
             // TODO: the whole server side state thing is very flawed
             // since many of these things can and will change, like poison id or charge
             // or the fact that the enchant id can be temp
-            return ExtraCharge == acRhs.ExtraCharge && ExtraEnchantId == acRhs.ExtraEnchantId && ExtraEnchantCharge == acRhs.ExtraEnchantCharge && ExtraEnchantRemoveUnequip == acRhs.ExtraEnchantRemoveUnequip && ExtraHealth == acRhs.ExtraHealth && ExtraPoisonId == acRhs.ExtraPoisonId &&
-                   ExtraPoisonCount == acRhs.ExtraPoisonCount && ExtraSoulLevel == acRhs.ExtraSoulLevel && ExtraWorn == acRhs.ExtraWorn && ExtraWornLeft == acRhs.ExtraWornLeft && IsQuestItem == acRhs.IsQuestItem;
+            return ExtraCharge == acRhs.ExtraCharge && ExtraEnchantId == acRhs.ExtraEnchantId && ExtraEnchantCharge == acRhs.ExtraEnchantCharge && ExtraEnchantRemoveUnequip == acRhs.ExtraEnchantRemoveUnequip && ExtraHealth == acRhs.ExtraHealth && IsSamePoison(acRhs) &&
+                   ExtraPoisonCount == acRhs.ExtraPoisonCount && ExtraSoulLevel == acRhs.ExtraSoulLevel && ExtraWorn == acRhs.ExtraWorn && ExtraWornLeft == acRhs.ExtraWornLeft && IsQuestItem == acRhs.IsQuestItem && CustomName == acRhs.CustomName;
         }
 
         bool IsWorn() const noexcept { return ExtraWorn || ExtraWornLeft; }

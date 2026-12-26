@@ -1,11 +1,13 @@
 #include "Forms/TESObjectCELL.h"
 #include "Forms/TESWorldSpace.h"
 #include "Services/PapyrusService.h"
+#include <Services/WorldActorsService.h>
 #include <Services/PartyService.h>
 
 #include <Services/CharacterService.h>
 #include <Services/InventoryService.h>
 #include <Services/QuestService.h>
+#include <Services/SharedCharacter.h>
 #include <Services/TransportService.h>
 
 #include <Games/References.h>
@@ -144,6 +146,10 @@ void CharacterService::ReconcileActorData(
         pWaitingFor3D->PendingEquipmentChanges.clear();
     }
 
+    InventoryService::Expect(m_world, aEntity, acActorData.InitialInventory);
+    if (aIsLocalOwner)
+        m_world.get<RemoteInventoryComponent>(aEntity).CheckAt = std::chrono::steady_clock::now() + 300ms;
+
     if (!apActor)
         return;
 
@@ -241,6 +247,8 @@ void CharacterService::OnActorAdded(const ActorAddedEvent& acEvent) noexcept
         pActor->GetExtension()->SetPlayer(true);
     }
 
+    RemoveStandIn(acEvent.FormId);
+
     entt::entity entity;
 
     const auto view = m_world.view<RemoteComponent>();
@@ -287,6 +295,11 @@ void CharacterService::OnActorRemoved(const ActorRemovedEvent& acEvent) noexcept
     const auto cId = *entityIt;
 
     auto& formIdComponent = view.get<FormIdComponent>(cId);
+    // The extra enemies, and those taken over from another player, only exist while someone is near them. The game would
+    // keep them in the cell, unknown to the server, and they'd be there twice after coming back.
+    if (auto* pActor = Cast<Actor>(TESForm::GetById(acEvent.FormId)); pActor && pActor->IsTemporary() && pActor->unk10 == 0xFFFF && !m_world.all_of<RemoteComponent>(cId) && !pActor->GetExtension()->IsPlayer())
+        World::Get().GetRunner().Queue([formId = acEvent.FormId]() { CharacterService::DeleteTempActor(formId); });
+
     CancelServerAssignment(*entityIt, formIdComponent.Id);
 
     m_world.remove<EarlyAnimationBufferComponent>(cId);
@@ -309,6 +322,9 @@ void CharacterService::OnUpdate(const UpdateEvent& acUpdateEvent) noexcept
     RunExperienceUpdates();
     ApplyCachedWeaponDraws(acUpdateEvent);
     ProcessLeveledConforms();
+    ProcessNewlyOwned();
+    CheckRemoteInventories();
+    ProcessMissingSpawns();
 }
 
 void CharacterService::OnConnected(const ConnectedEvent& acConnectedEvent) const noexcept
@@ -367,6 +383,10 @@ void CharacterService::OnDisconnected(const DisconnectedEvent& acDisconnectedEve
     }
 
     m_pendingLeveledConforms.clear();
+    m_newlyOwned.clear();
+    m_deadThere.clear();
+    m_missingSpawns.clear();
+    m_standIns.clear();
 }
 
 void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessage) noexcept
@@ -440,6 +460,7 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
     actorData.InitialActorValues = acMessage.AllActorValues;
     actorData.InitialInventory = acMessage.CurrentInventory;
     actorData.IsDead = acMessage.IsDead;
+    m_deadThere[pActor->formID] = acMessage.IsDead;
     actorData.IsWeaponDrawn = acMessage.IsWeaponDrawn;
 
     if (acMessage.Owner)
@@ -454,6 +475,16 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
             spdlog::info("Local actor {:X} death state changed while its assignment was in flight (server: {}, local: {}), keeping local state", pActor->formID, acMessage.IsDead, pActor->IsDead());
 
         m_weaponDrawUpdates.erase(pActor->formID);
+
+        // Nobody was near it, but the server remembers how the last ones left it. Not while our own game counts as its owner,
+        // or every step of this would be reported as a change.
+        if (acMessage.Restored)
+        {
+            pActor->GetExtension()->SetRemote(true);
+            ReconcileActorData(cEntity, pActor, acMessage.OwnershipEpoch, actorData, true, true);
+            ApplyLeveledNpcPick(pActor, acMessage.LeveledNpcPickId);
+            PlaceLikeServer(pActor, acMessage.WorldSpaceId, acMessage.CellId, acMessage.Position);
+        }
 
         auto& localAnimationComponent = m_world.emplace_or_replace<LocalAnimationComponent>(cEntity);
 
@@ -470,6 +501,7 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
         localComponent.IsDead = acMessage.IsDead;
         localComponent.IsWeaponDrawn = acMessage.IsWeaponDrawn;
         pActor->GetExtension()->SetRemote(false);
+        m_newlyOwned[pActor->formID] = std::chrono::steady_clock::now();
 
         // The hooks can't send inventory changes without a LocalComponent, so anything that changed while the request was
         // in flight (e.g. the outfit being equipped as the actor loads) is missing on the server. Send the whole inventory.
@@ -611,6 +643,13 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
 
         if (!pActor)
         {
+            // In this game they're in a place that isn't loaded, or theirs is still on its way
+            if (!pForm && !acMessage.IsPlayer)
+            {
+                spdlog::info("Actor {:X} isn't around in this game yet, server id: {:X}", cActorId, acMessage.ServerId);
+                m_missingSpawns[acMessage.ServerId] = {acMessage, std::chrono::steady_clock::now() + 1500ms};
+                return;
+            }
             spdlog::error("Failed to retrieve Actor {:X}, it will not be spawned, possibly missing mod", cActorId);
             spdlog::error("\tForm : {:X}", pForm ? pForm->formID : 0);
             return;
@@ -639,6 +678,7 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
     }
 
     spdlog::info("CharacterSpawnRequest, server id: {:X}, form id: {:X}, dead: {}", acMessage.ServerId, pActor->formID, acMessage.IsDead);
+    m_deadThere[pActor->formID] = acMessage.IsDead;
 
     // Pending reconciliation re-enables the actor after applying the owner's pick.
     if (pActor->IsDisabled() && pActor->GetExtension()->Reconciliation != ActorExtension::ReconciliationStage::WaitingForDisable)
@@ -693,6 +733,82 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
 #if (!IS_MASTER)
     m_world.emplace_or_replace<ReplayedActionsDebugComponent>(*entity, acMessage.ActionsToReplay);
 #endif
+}
+
+// An NPC another player sees can be somewhere else in this game: it followed someone out, or was moved when the place was last
+// left. It used to be invisible here, while it could still hit this player. Something that looks the same takes its place.
+void CharacterService::ProcessMissingSpawns() noexcept
+{
+    if (m_missingSpawns.empty())
+        return;
+    const auto cNow = std::chrono::steady_clock::now();
+    Vector<CharacterSpawnRequest> due;
+    for (auto it = m_missingSpawns.begin(); it != m_missingSpawns.end();)
+    {
+        if (cNow < it->second.At)
+        {
+            ++it;
+            continue;
+        }
+        due.push_back(it->second.Message);
+        it = m_missingSpawns.erase(it);
+    }
+
+    auto& modSystem = m_world.GetModSystem();
+    for (auto& message : due)
+    {
+        const uint32_t cFormId = modSystem.GetGameId(message.FormId);
+        const auto cEntity = Utils::FindEntityByServerId(message.ServerId);
+        if (cFormId == 0 || (cEntity && m_world.any_of<LocalComponent, RemoteComponent>(*cEntity)))
+            continue;
+        if (TESForm::GetById(cFormId))
+        {
+            // It's here now. When it was found the usual way, that asked the server already.
+            const auto view = m_world.view<FormIdComponent>();
+            if (std::none_of(view.begin(), view.end(), [view, cFormId](auto aEntity) { return view.get<FormIdComponent>(aEntity).Id == cFormId; }))
+                OnCharacterSpawn(message);
+            continue;
+        }
+
+        const GameId cLooks = message.LeveledNpcPickId != GameId{} ? message.LeveledNpcPickId : message.BaseId;
+        const auto* pNpc = cLooks != GameId{} ? Cast<TESNPC>(TESForm::GetById(modSystem.GetGameId(cLooks))) : nullptr;
+        constexpr uint32_t kUnique = 1 << 5;
+        if (!pNpc || (pNpc->actorData.actorBaseFlags & kUnique))
+        {
+            spdlog::warn("Actor {:X} isn't in this game and nothing can take its place, server id: {:X}", cFormId, message.ServerId);
+            continue;
+        }
+        spdlog::info("Actor {:X} is somewhere else in this game, another {:X} takes its place, server id: {:X}", cFormId, pNpc->formID, message.ServerId);
+        message.FormId = {};
+        message.BaseId = cLooks;
+        message.AppearanceBuffer.clear();
+        message.ChangeFlags = 0;
+        m_standIns[cFormId] = message.ServerId;
+        OnCharacterSpawn(message);
+    }
+}
+
+// The real one turned up
+void CharacterService::RemoveStandIn(const uint32_t aFormId) noexcept
+{
+    const auto it = m_standIns.find(aFormId);
+    if (it == m_standIns.end())
+        return;
+    const uint32_t cServerId = it->second;
+    m_standIns.erase(it);
+    const auto cEntity = Utils::FindEntityByServerId(cServerId);
+    if (!cEntity || !m_world.any_of<LocalComponent, RemoteComponent>(*cEntity))
+        return;
+    const auto* pFormIdComponent = m_world.try_get<FormIdComponent>(*cEntity);
+    const uint32_t cStandIn = pFormIdComponent ? pFormIdComponent->Id : 0;
+    if (cStandIn < 0xFF000000)
+        return;
+    spdlog::info("Actor {:X} is here now, removing {:X} that took its place", aFormId, cStandIn);
+    if (m_world.all_of<LocalComponent>(*cEntity))
+        CancelServerAssignment(*cEntity, cStandIn);
+    else
+        DeleteRemoteEntityComponents(*cEntity);
+    DeleteTempActor(cStandIn);
 }
 
 void CharacterService::OnReferencesMoveRequest(const ServerReferencesMoveRequest& acMessage) const noexcept
@@ -818,6 +934,15 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
     const bool isLocalOwner = acMessage.OwnerPlayerId == m_transport.GetLocalPlayerId();
     if (!entity)
     {
+        if (const auto it = m_missingSpawns.find(acMessage.ServerId); it != m_missingSpawns.end())
+        {
+            auto& spawn = it.value().Message;
+            spawn.OwnershipEpoch = acMessage.OwnershipEpoch;
+            spawn.InitialActorValues = acMessage.CurrentActorData.InitialActorValues;
+            spawn.InventoryContent = acMessage.CurrentActorData.InitialInventory;
+            spawn.IsDead = acMessage.CurrentActorData.IsDead;
+            spawn.IsWeaponDrawn = acMessage.CurrentActorData.IsWeaponDrawn;
+        }
         // A transfer does not contain enough form data to recreate an unknown actor. Decline so the server can try another loaded client.
         if (isLocalOwner)
             DeclineOwnership(acMessage.ServerId, acMessage.OwnershipEpoch);
@@ -863,6 +988,7 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
 
         ReconcileActorData(cEntity, pActor, acMessage.OwnershipEpoch, acMessage.CurrentActorData, true, true);
         ApplyLeveledNpcPick(pActor, acMessage.LeveledNpcPickId);
+        PlaceLikeServer(pActor, acMessage.WorldSpaceId, acMessage.CellId, acMessage.Position);
 
         DeleteRemoteEntityComponents(cEntity);
         CacheSystem::Setup(m_world, cEntity, pActor);
@@ -873,6 +999,7 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
 
         // LocalComponent is installed only after canonical reconciliation is complete.
         pActor->GetExtension()->SetRemote(false);
+        m_newlyOwned[pActor->formID] = std::chrono::steady_clock::now();
         spdlog::info("Gained ownership of actor {:X} at epoch {}", acMessage.ServerId, acMessage.OwnershipEpoch);
         return;
     }
@@ -914,6 +1041,7 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
 
 void CharacterService::OnRemoveCharacter(const NotifyRemoveCharacter& acMessage) const noexcept
 {
+    m_missingSpawns.erase(acMessage.ServerId);
     const auto entity = Utils::FindEntityByServerId(acMessage.ServerId);
     if (!entity || !m_world.any_of<LocalComponent, RemoteComponent>(*entity))
         return;
@@ -1337,6 +1465,16 @@ void CharacterService::OnPartyJoinedEvent(const PartyJoinedEvent& acEvent) noexc
     }
 }
 
+// An actor this game runs from now on goes on from where the server has it. Small differences are only the delay.
+void CharacterService::PlaceLikeServer(Actor* apActor, const GameId& acWorldSpaceId, const GameId& acCellId, const Vector3_NetQuantize& acPosition) const noexcept
+{
+    const float cX = apActor->position.x - acPosition.x, cY = apActor->position.y - acPosition.y, cZ = apActor->position.z - acPosition.z;
+    if ((!acWorldSpaceId && !acCellId) || cX * cX + cY * cY + cZ * cZ < 100.f * 100.f || apActor->IsMount())
+        return;
+    spdlog::info("Actor {:X} goes to where the server has it, {:.0f} units away", apActor->formID, std::sqrt(cX * cX + cY * cY + cZ * cZ));
+    MoveActor(apActor, acWorldSpaceId, acCellId, acPosition);
+}
+
 void CharacterService::MoveActor(const Actor* apActor, const GameId& acWorldSpaceId, const GameId& acCellId, const Vector3_NetQuantize& acPosition) const noexcept
 {
     TESObjectCELL* pCell = nullptr;
@@ -1353,7 +1491,7 @@ void CharacterService::MoveActor(const Actor* apActor, const GameId& acWorldSpac
         if (pWorldSpace)
         {
             GridCellCoords coordinates = GridCellCoords::CalculateGridCellCoords(acPosition);
-            pCell = pWorldSpace->LoadCell(coordinates.X, coordinates.Y);
+            pCell = pWorldSpace->GetCellForMove(coordinates.X, coordinates.Y);
         }
     }
 
@@ -1402,6 +1540,27 @@ void CharacterService::ProcessNewEntity(entt::entity aEntity) const noexcept
     CacheSystem::Setup(World::Get(), aEntity, pActor);
 
     RequestServerAssignment(aEntity);
+}
+
+// A stored world can carry the correction another player's game made to an enemy's health (see ProcessLeveledConforms), on
+// top of a base that isn't the same any more: rabbits with -12 health, bandits twice as tough. An ordinary enemy's most
+// health is its base; the few named ones a quest changed on purpose are only touched when it makes no sense at all.
+static void RepairMaxValues(Actor* apActor) noexcept
+{
+    constexpr uint32_t kUnique = 1 << 5;
+    const auto* pNpc = Cast<TESNPC>(apActor->baseForm);
+    if (!pNpc || apActor->IsDead())
+        return;
+    for (uint32_t id : {ActorValueInfo::kHealth, ActorValueInfo::kMagicka, ActorValueInfo::kStamina})
+    {
+        const float cBase = apActor->actorValueOwner.GetBaseValue(id), cMax = apActor->GetActorPermanentValue(id);
+        if (cBase <= 0.f || std::abs(cMax - cBase) < 0.5f)
+            continue;
+        if ((pNpc->actorData.actorBaseFlags & kUnique) && cMax > 0.f)
+            continue;
+        spdlog::info("Shared world: actor {:X} had at most {} of value {}, its base is {}", apActor->formID, cMax, id, cBase);
+        apActor->ForceActorValue(ActorValueOwner::ForceMode::PERMANENT, id, cBase);
+    }
 }
 
 void CharacterService::RequestServerAssignment(const entt::entity aEntity) const noexcept
@@ -1512,6 +1671,8 @@ void CharacterService::RequestServerAssignment(const entt::entity aEntity) const
         questLog.resize(std::distance(questLog.begin(), ip));
     }
 
+    if (!isPlayer)
+        RepairMaxValues(pActor);
     message.CurrentActorData = BuildActorData(pActor);
 
     message.FactionsContent = pActor->GetFactions();
@@ -1543,6 +1704,11 @@ void CharacterService::RequestServerAssignment(const entt::entity aEntity) const
             return;
         }
     }
+    else if (!isPlayer && pNpc && !pNpc->IsTemporary())
+        m_world.GetModSystem().GetServerModId(pNpc->formID, message.FormId); // who it is, for games that don't have it loaded
+
+    if (isTemporary)
+        message.SpawnTag = m_world.ctx().at<WorldActorsService>().GetSpawnTag(formIdComponent.Id);
 
     // Serialize actions
     auto* const pExtension = pActor->GetExtension();
@@ -1819,6 +1985,21 @@ void CharacterService::ProcessLeveledConforms() noexcept
             if (pActor->baseForm && pActor->baseForm->IsTemporary() && pActor->GetLeveledPick() == pPick)
             {
                 spdlog::info("Completed leveled NPC reconciliation for actor {:X}, base: {:X}, pick: {:X}", it->first, pActor->baseForm->formID, cPickFormId);
+                if (const auto cValues = m_leveledConformValues.find(it->first); cValues != m_leveledConformValues.end())
+                {
+                    const auto cMaxHealth = cValues->second.ActorMaxValuesList.find(ActorValueInfo::kHealth);
+                    if (cMaxHealth != cValues->second.ActorMaxValuesList.end() && std::abs(pActor->GetActorPermanentValue(ActorValueInfo::kHealth) - cMaxHealth->second) > 0.5f)
+                        pActor->SetActorValues(cValues->second);
+                    // Rebuilt as the body it was in this game's own save. Bodies can have health left, so that alone says nothing.
+                    const auto cDead = m_deadThere.find(it->first);
+                    const auto cHealth = cValues->second.ActorValuesList.find(ActorValueInfo::kHealth);
+                    if (pActor->IsDead() && cDead != m_deadThere.end() && !cDead->second && cHealth != cValues->second.ActorValuesList.end() && cHealth->second > 0.f)
+                    {
+                        spdlog::info("Actor {:X} is alive for the others, getting it up", it->first);
+                        pActor->Resurrect(false);
+                    }
+                    m_leveledConformValues.erase(cValues);
+                }
                 stage = ReconciliationStage::None;
                 it = m_pendingLeveledConforms.erase(it);
                 continue;
@@ -1838,6 +2019,9 @@ void CharacterService::ProcessLeveledConforms() noexcept
                 continue;
             }
 
+            // Its health is the owner's, kept as a difference to the base it has now: on another base the same difference makes
+            // a rabbit with -12 health or a bandit with twice as much, and the world save would keep that
+            const ActorValues cValues = pActor->GetEssentialActorValues();
             if (!LeveledNpcSystem::ApplyPick(pActor, pPick))
             {
                 spdlog::warn("Could not rebuild leveled actor {:X} from its original base and pick {:X}, keeping local base", it->first, cPickFormId);
@@ -1846,6 +2030,9 @@ void CharacterService::ProcessLeveledConforms() noexcept
                 it = m_pendingLeveledConforms.erase(it);
                 continue;
             }
+
+            pActor->SetActorValues(cValues);
+            m_leveledConformValues[it->first] = cValues;
 
             // Recompute the graph descriptor after changing picks; stale variable indices can cause out-of-bounds writes.
             pActor->GetExtension()->GraphDescriptorHash = 0;
@@ -1872,6 +2059,112 @@ void CharacterService::ProcessLeveledConforms() noexcept
         pActor->DisableImpl();
         stage = ReconciliationStage::WaitingForDisable;
         ++it;
+    }
+}
+
+// While another game ran an NPC, this one only put that game's packages on it, without what comes with them. It would go on
+// with such a copy, and a scene waiting for the NPC would wait forever (Borri bowing at High Hrothgar, 24/12). So it chooses
+// again once this game runs it.
+void CharacterService::ProcessNewlyOwned() noexcept
+{
+    if (m_newlyOwned.empty())
+        return;
+    UI* pUI = UI::Get();
+    if (pUI && pUI->GetMenuOpen(BSFixedString("Loading Menu")))
+        return;
+    const auto cNow = std::chrono::steady_clock::now();
+    for (auto it = m_newlyOwned.begin(); it != m_newlyOwned.end();)
+    {
+        if (cNow - it->second < 1500ms)
+        {
+            ++it;
+            continue;
+        }
+        Actor* pActor = Cast<Actor>(TESForm::GetById(it->first));
+        if (pActor && pActor != PlayerCharacter::Get() && pActor->GetNiNode() && !pActor->IsDeleted() && !pActor->IsDisabled() && !pActor->IsDead() && !pActor->IsInCombat() && !pActor->GetExtension()->IsRemote() &&
+            !pActor->GetExtension()->IsPlayer() && pActor->GetExtension()->Reconciliation == ActorExtension::ReconciliationStage::None)
+            SharedCharacter::Reconsider(pActor);
+        it = m_newlyOwned.erase(it);
+    }
+}
+
+void CharacterService::CheckRemoteInventories() noexcept
+{
+    static std::chrono::steady_clock::time_point s_next{};
+    const auto cNow = std::chrono::steady_clock::now();
+    if (cNow < s_next)
+        return;
+    s_next = cNow + 100ms;
+    UI* pUI = UI::Get();
+    if (pUI && pUI->GetMenuOpen(BSFixedString("Loading Menu")))
+        return;
+
+    const auto cCount = [](const Inventory& acInventory, const bool aWorn)
+    {
+        std::map<std::pair<uint32_t, uint32_t>, int32_t> counts;
+        for (const auto& entry : acInventory.Entries)
+        {
+            // Home-made ones have another number in every game
+            if (entry.Count > 0 && !entry.IsQuestItem && entry.BaseId.ModId != std::numeric_limits<uint32_t>::max() && (!aWorn || entry.IsWorn()))
+                counts[{entry.BaseId.ModId, entry.BaseId.BaseId}] += aWorn ? 1 : entry.Count;
+        }
+        return counts;
+    };
+
+    Vector<entt::entity> settled;
+    const auto cLocalView = m_world.view<RemoteInventoryComponent, LocalComponent, FormIdComponent>();
+    for (auto entity : cLocalView)
+    {
+        auto& expected = cLocalView.get<RemoteInventoryComponent>(entity);
+        const uint32_t cFormId = cLocalView.get<FormIdComponent>(entity).Id;
+        Actor* pActor = Cast<Actor>(TESForm::GetById(cFormId));
+        const bool cPending = m_pendingLeveledConforms.find(cFormId) != m_pendingLeveledConforms.end();
+        if (pActor && (cPending || !pActor->GetNiNode()))
+        {
+            expected.CheckAt = cNow + 300ms;
+            if (cNow - expected.Since > (cPending ? 30s : 10s))
+                settled.push_back(entity);
+            continue;
+        }
+        if (pActor && cNow < expected.CheckAt)
+            continue;
+        settled.push_back(entity);
+        if (pActor && cCount(pActor->GetActorInventory(), false) != cCount(expected.Content, false))
+        {
+            spdlog::info("Actor {:X}, just taken over, doesn't carry what it did, putting that right", cFormId);
+            pActor->SetActorInventory(expected.Content);
+        }
+    }
+    for (auto entity : settled)
+        m_world.remove<RemoteInventoryComponent>(entity);
+
+    uint32_t checked = 0;
+    auto view = m_world.view<RemoteInventoryComponent, RemoteComponent, FormIdComponent>(entt::exclude<WaitingFor3D, PlayerComponent>);
+    for (auto entity : view)
+    {
+        auto& expected = view.get<RemoteInventoryComponent>(entity);
+        if (cNow < expected.CheckAt)
+            continue;
+        const uint32_t cFormId = view.get<FormIdComponent>(entity).Id;
+        Actor* pActor = Cast<Actor>(TESForm::GetById(cFormId));
+        if (!pActor || !pActor->GetNiNode() || m_pendingLeveledConforms.find(cFormId) != m_pendingLeveledConforms.end())
+        {
+            expected.CheckAt = cNow + 2s;
+            expected.Tries = 0;
+            continue;
+        }
+        if (++checked > 3)
+            break;
+        expected.CheckAt = cNow + 5s;
+        if (expected.Tries >= 3)
+            continue;
+        const Inventory cCurrent = pActor->GetActorInventory();
+        if (cCount(cCurrent, false) == cCount(expected.Content, false) && (!expected.WornKnown || pActor->IsDead() || cCount(cCurrent, true) == cCount(expected.Content, true)))
+            continue;
+        ++expected.Tries;
+        expected.CheckAt = cNow + 2s;
+        spdlog::info("Actor {:X} doesn't carry what it does in its owner's game, putting that right", cFormId);
+        pActor->SetActorInventory(expected.Content);
     }
 }
 
@@ -2009,6 +2302,7 @@ void CharacterService::RunRemoteUpdates() noexcept
         // By now, the actor has materialized in the world and is ready for further setup
 
         pActor->SetActorInventory(waitingFor3D.SpawnRequest.InventoryContent);
+        InventoryService::Expect(m_world, entity, waitingFor3D.SpawnRequest.InventoryContent);
         pActor->SetFactions(waitingFor3D.SpawnRequest.FactionsContent);
 
         const auto& inventoryEntries = waitingFor3D.SpawnRequest.InventoryContent.Entries;
@@ -2176,7 +2470,9 @@ void CharacterService::ApplyCachedWeaponDraws(const UpdateEvent& acUpdateEvent) 
             continue;
         }
 
-        pActor->SetWeaponDrawnEx(data.m_drawWeapon);
+        // It is put away already. Doing it once more would leave it stuck on its way back, and drawing it later wouldn't show.
+        if (data.m_drawWeapon || pActor->actorState.GetWeaponState() != 0)
+            pActor->SetWeaponDrawnEx(data.m_drawWeapon);
 
         if (!data.m_isFirstPass)
             toRemove.push_back(cId);

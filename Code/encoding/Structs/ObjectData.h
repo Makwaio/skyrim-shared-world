@@ -24,4 +24,6 @@ struct ObjectData
     LockData CurrentLockData{};
     Inventory CurrentInventory{};
     bool IsSenderFirst{};
+    // From the server: its time is up, fill it again and ask once more. From a game: it did
+    bool Refill{};
 };

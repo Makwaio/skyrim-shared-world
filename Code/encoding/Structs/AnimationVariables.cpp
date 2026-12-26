@@ -1,3 +1,4 @@
+#include <Structs/ReadCount.h>
 #include <Structs/AnimationVariables.h>
 #include <TiltedCore/Serialization.hpp>
 #include <iostream>
@@ -36,7 +37,7 @@ void AnimationVariables::String_to_VectorBool(const TiltedPhoques::String& chars
 
     auto citer = chars.begin();
     auto biter = bools.begin();
-    for (uint32_t mask = 1; biter < bools.end(); mask = 1, citer++)
+    for (uint32_t mask = 1; biter < bools.end() && citer < chars.end(); mask = 1, citer++)
         for (; mask < 0x100 && biter < bools.end(); mask <<= 1)
             *biter++ = (*citer & mask) ? true : false;
 }
@@ -110,9 +111,9 @@ void AnimationVariables::GenerateDiff(const AnimationVariables& aPrevious, Tilte
 // 
 void AnimationVariables::ApplyDiff(TiltedPhoques::Buffer::Reader& aReader)
 {
-    size_t booleansSize = TiltedPhoques::Serialization::ReadVarInt(aReader);
-    size_t integersSize = TiltedPhoques::Serialization::ReadVarInt(aReader);
-    size_t floatsSize   = TiltedPhoques::Serialization::ReadVarInt(aReader);
+    size_t booleansSize = ReadCount(aReader, 8);
+    size_t integersSize = ReadCount(aReader, 8);
+    size_t floatsSize   = ReadCount(aReader, 8);
     if (Integers.size() != integersSize)
         Integers.assign(integersSize, 0);
     if (Floats.size() != floatsSize)

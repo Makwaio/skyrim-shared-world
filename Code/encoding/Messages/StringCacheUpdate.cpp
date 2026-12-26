@@ -1,3 +1,4 @@
+#include <Structs/ReadCount.h>
 #include <Messages/StringCacheUpdate.h>
 
 void StringCacheUpdate::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
@@ -14,7 +15,7 @@ void StringCacheUpdate::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) n
 {
     StartId = Serialization::ReadVarInt(aReader) & 0xFFFF;
 
-    const auto count = Serialization::ReadVarInt(aReader) & 0xFFFF;
+    const auto count = ReadCount(aReader) & 0xFFFF;
     Values.resize(count);
 
     for (auto i = 0ull; i < count; ++i)

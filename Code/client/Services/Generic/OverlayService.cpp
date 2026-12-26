@@ -434,7 +434,7 @@ void OverlayService::OnNotifyTeleport(const NotifyTeleport& acMessage) noexcept
         if (pWorldSpace)
         {
             GridCellCoords coordinates = GridCellCoords::CalculateGridCellCoords(acMessage.Position);
-            pCell = pWorldSpace->LoadCell(coordinates.X, coordinates.Y);
+            pCell = pWorldSpace->GetCellForMove(coordinates.X, coordinates.Y);
         }
 
         if (!pCell)

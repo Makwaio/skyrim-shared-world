@@ -1,3 +1,4 @@
+#include <Structs/ReadCount.h>
 #include <Messages/NotifyActionEvents.h>
 #include <TiltedCore/Serialization.hpp>
 
@@ -19,14 +20,14 @@ void NotifyActionEvents::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) 
 {
     ServerMessage::DeserializeRaw(aReader);
 
-    const auto count = Serialization::ReadVarInt(aReader);
+    const auto count = ReadCount(aReader);
 
     for (auto i = 0u; i < count; ++i)
     {
         const uint32_t cServerId = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
         auto& actions = Actions[cServerId];
 
-        actions.resize(Serialization::ReadVarInt(aReader));
+        actions.resize(ReadCount(aReader));
 
         for (auto& action : actions)
             action.ApplyDifferential(aReader);

@@ -113,6 +113,39 @@ private:
     Console::ConsoleRegistry& m_commands;
 
     TiltedPhoques::Set<ConnectionId_t> m_adminSessions;
+
+    // Players with an older version, who are being sent this one
+    struct UpdateDownload
+    {
+        std::shared_ptr<const std::string> Package;
+        uint32_t NextIndex{};
+        std::chrono::steady_clock::time_point Since{};
+    };
+    bool OfferUpdate(ConnectionId_t aConnectionId, const String& acVersion) noexcept;
+    void SendUpdates() noexcept;
+    std::map<ConnectionId_t, UpdateDownload> m_updates;
+
+    // Players who don't have the other mods this server uses yet, and what their game said about that
+    struct ModPackDownload
+    {
+        std::shared_ptr<std::ifstream> File;
+        uint64_t Size{};
+        uint32_t Number{};
+        std::vector<uint32_t> Pieces; // the ones this game doesn't have
+        size_t Next{};
+        std::chrono::steady_clock::time_point Since{}; // the last piece
+    };
+    struct ModPackState
+    {
+        uint32_t Number{};
+        uint32_t PartNumber{};
+        uint64_t PartSize{};
+        std::vector<std::string> Have;
+    };
+    bool OfferModPack(ConnectionId_t aConnectionId) noexcept;
+    void SendModPacks() noexcept;
+    std::map<ConnectionId_t, ModPackDownload> m_modPacks;
+    std::map<ConnectionId_t, ModPackState> m_modPackStates;
     TiltedPhoques::Map<ConnectionId_t, entt::entity> m_connectionToEntity;
 
     UniquePtr<World> m_pWorld;

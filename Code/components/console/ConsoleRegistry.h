@@ -44,6 +44,14 @@ public:
 
     template <typename... Ts> inline void RegisterCommand(const char* acName, const char* acDesc, std::function<void(ArgStack&)> func) { AddCommand(TiltedPhoques::CastUnique<CommandBase>(TiltedPhoques::MakeUnique<Command<Ts...>>(acName, acDesc, func))); }
 
+    // The handler pops one string: everything typed after the command, spaces included
+    inline void RegisterLineCommand(const char* acName, const char* acDesc, std::function<void(ArgStack&)> func)
+    {
+        auto pCommand = TiltedPhoques::CastUnique<CommandBase>(TiltedPhoques::MakeUnique<Command<std::string>>(acName, acDesc, func));
+        pCommand->m_takesLine = true;
+        AddCommand(std::move(pCommand));
+    }
+
     inline void RegisterSetting(const char* acName, const char* acDesc, const char* acString) { AddSetting(TiltedPhoques::CastUnique<SettingBase>(TiltedPhoques::MakeUnique<StringSetting>(acName, acDesc, acString))); }
 
     template <typename T> inline void RegisterSetting(const char* acName, const char* acDesc, const T acDefault) { AddSetting(TiltedPhoques::CastUnique<SettingBase>(TiltedPhoques::MakeUnique<Setting<T>>(acName, acDesc, acDefault))); }

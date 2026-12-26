@@ -162,8 +162,6 @@ void DebugService::OnUpdate(const UpdateEvent& acUpdateEvent) noexcept
     }
 
     static std::atomic<bool> s_f8Pressed = false;
-    static std::atomic<bool> s_f7Pressed = false;
-    static std::atomic<bool> s_f6Pressed = false;
 
     if (GetAsyncKeyState(VK_F3) & 0x01)
     {
@@ -171,37 +169,6 @@ void DebugService::OnUpdate(const UpdateEvent& acUpdateEvent) noexcept
     }
 
 #if (!IS_MASTER)
-    if (GetAsyncKeyState(VK_F6))
-    {
-        if (!s_f6Pressed)
-        {
-            s_f6Pressed = true;
-
-            static char s_address[256] = "127.0.0.1:10578";
-            if (!m_transport.IsOnline())
-                m_transport.Connect(s_address);
-            else
-                m_transport.Close();
-        }
-    }
-    else
-        s_f6Pressed = false;
-
-    if (GetAsyncKeyState(VK_F7))
-    {
-        if (!s_f7Pressed)
-        {
-            s_f7Pressed = true;
-
-            if (!m_world.GetPartyService().IsInParty())
-                m_transport.Send(PartyCreateRequest{});
-            else
-                m_transport.Send(PartyLeaveRequest{});
-        }
-    }
-    else
-        s_f7Pressed = false;
-
     if (GetAsyncKeyState(VK_F8) & 0x01)
     {
         if (!s_f8Pressed)

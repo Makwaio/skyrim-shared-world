@@ -5,6 +5,8 @@
 
 #include <Services/OverlayClient.h>
 #include <Services/TransportService.h>
+#include <Services/NpcTalkService.h>
+#include <Services/WorldActorsService.h>
 
 #include <Messages/SendChatMessageRequest.h>
 #include <Messages/TeleportRequest.h>
@@ -121,15 +123,27 @@ void OverlayClient::ProcessRevealPlayersMessage()
 void OverlayClient::ProcessChatMessage(CefRefPtr<CefListValue> aEventArgs)
 {
     std::string contents = aEventArgs->GetString(1).ToString();
+    // Shared world: gold for another player (the give menu leaves it out)
+    if (contents.rfind("!gold", 0) == 0)
+    {
+        World::Get().GetRunner().Queue([contents]() { World::Get().ctx().at<WorldActorsService>().GiveGold(contents.substr(5)); });
+        return;
+    }
     if (!contents.empty())
     {
         SendChatMessageRequest messageRequest;
         messageRequest.MessageType = static_cast<ChatMessageType>(aEventArgs->GetInt(0));
         messageRequest.ChatMessage = contents;
 
-        spdlog::info(L"Send chat message of type {}: '{}' ", messageRequest.MessageType, aEventArgs->GetString(1).ToWString());
+        // Server commands (!login, !register) carry the password, which has no place in a log file
+        const std::wstring cLogged = contents[0] == '!' ? std::wstring(L"<server command>") : aEventArgs->GetString(1).ToWString();
+        spdlog::info(L"Send chat message of type {}: '{}' ", messageRequest.MessageType, cLogged);
 
         m_transport.Send(messageRequest);
+
+        // Someone standing in front of the player hears it too
+        if (contents[0] != '!' && contents[0] != '/' && messageRequest.MessageType != kPartyChat)
+            World::Get().GetRunner().Queue([contents]() { World::Get().ctx().at<NpcTalkService>().Say(contents); });
     }
 }
 

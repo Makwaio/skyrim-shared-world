@@ -35,8 +35,11 @@ public:
     // returns dd/mm/yy
     TDate GetDate() const noexcept;
 
+    [[nodiscard]] float GetDays() const noexcept { return m_dateTime.GetTimeInDays(); }
     float GetTimeScale() const noexcept { return m_dateTime.m_timeModel.TimeScale; }
     bool SetTimeScale(float aScale) noexcept;
+    // Shared world: a player has loaded it. The one furthest along is right, it only goes forward.
+    void OnWorldTime(double aDaysPassed, uint32_t aDay, uint32_t aMonth, uint32_t aYear) noexcept;
 
 private:
     void OnUpdate(const UpdateEvent&) noexcept;
@@ -48,6 +51,7 @@ private:
 
     DateTime m_dateTime;
     uint64_t m_lastTick = 0;
+    double m_daysPassed = 0.0;
     bool m_timeSetFromFirstPlayer = false;
     TiltedPhoques::Map<Player*, float> m_timeSkipRequests;
 

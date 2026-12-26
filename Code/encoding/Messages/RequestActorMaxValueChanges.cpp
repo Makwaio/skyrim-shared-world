@@ -1,3 +1,4 @@
+#include <Structs/ReadCount.h>
 #include <Messages/RequestActorMaxValueChanges.h>
 
 void RequestActorMaxValueChanges::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
@@ -20,7 +21,7 @@ void RequestActorMaxValueChanges::DeserializeRaw(TiltedPhoques::Buffer::Reader& 
     Id = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
     OwnershipEpoch = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
 
-    auto count = Serialization::ReadVarInt(aReader);
+    auto count = ReadCount(aReader);
     for (decltype(count) i = 0; i < count; i++)
     {
         uint32_t key = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;

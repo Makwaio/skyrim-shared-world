@@ -38,6 +38,11 @@ struct PartyService
     bool IsPlayerLeader(const Player* const apPlayer) const noexcept;
     Party* GetPlayerParty(Player* const apPlayer) noexcept;
 
+    // Shared world: everyone whose game has the server's world plays in one party, so quests and the rest sync
+    // between them. Joins the party there is (or starts it); the world holder leads it.
+    void JoinSharedParty(Player* apPlayer, bool aMakeLeader) noexcept;
+    void SetPartyLeader(Player* apPlayer) noexcept;
+
 protected:
     void OnUpdate(const UpdateEvent& acEvent) noexcept;
     void OnPlayerJoin(const PlayerJoinEvent& acEvent) noexcept;

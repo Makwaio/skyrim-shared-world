@@ -18,6 +18,7 @@
 #include "utils/Registry.h"
 
 #include <BranchInfo.h>
+#include <ModPack.h>
 
 // These symbols are defined within the client code skyrimtogetherclient
 extern void InstallStartHook();
@@ -70,6 +71,21 @@ void SetMaxstdio()
 
 int StartUp(int argc, char** argv)
 {
+    // Started by the version before an update (UpdateService): it has to be gone first
+    wchar_t waitFor[16]{};
+    if (GetEnvironmentVariableW(L"STR_WAIT_FOR", waitFor, _countof(waitFor)))
+    {
+        if (HANDLE hOther = OpenProcess(SYNCHRONIZE, FALSE, wcstoul(waitFor, nullptr, 10)))
+        {
+            WaitForSingleObject(hOther, 60000);
+            CloseHandle(hOther);
+        }
+        SetEnvironmentVariableW(L"STR_WAIT_FOR", nullptr);
+        Sleep(1000);
+    }
+    // Mods by others that came from a server, while no game has them open
+    ModPack::OnStart();
+
     bool askSelect = (GetAsyncKeyState(VK_SPACE) & 0x8000);
     if (!HandleArguments(argc, argv, askSelect))
         return -1;

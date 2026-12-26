@@ -3,8 +3,11 @@
 #include <World.h>
 #include <Events/EventDispatcher.h>
 #include <Games/Events.h>
+#include <Forms/TESQuest.h>
 
 struct NotifyQuestUpdate;
+struct NotifyQuestState;
+struct PartyJoinedEvent;
 struct DisconnectedEvent;
 struct PartyLeftEvent;
 struct UpdateEvent;
@@ -44,6 +47,7 @@ public:
     ~QuestService() = default;
 
     static bool IsNonSyncableQuest(TESQuest* apQuest);
+    static TESQuest::Type GetSharedType(TESQuest* apQuest) noexcept;
     static void DebugDumpQuests();
     static bool StopQuest(uint32_t aformId);
 
@@ -53,6 +57,7 @@ public:
         Vector<uint16_t> Stages{};
         // A stage per log entry of the applied stages whose fragment hasn't run yet
         Vector<uint16_t> PendingItems{};
+        std::chrono::steady_clock::time_point Since{std::chrono::steady_clock::now()};
     };
 
 private:
@@ -70,6 +75,13 @@ private:
     BSTEventResult OnEvent(const TESTopicInfoEvent*, const EventDispatcher<TESTopicInfoEvent>*) override;
 
     void OnQuestUpdate(const NotifyQuestUpdate&) noexcept;
+    // Shared world: once a quest has been quiet for a while, the server hears how far it is here and sends what's missing
+    void OnPartyJoined(const PartyJoinedEvent&) noexcept;
+    void OnQuestState(const NotifyQuestState&) noexcept;
+    void ReportSoon(uint32_t aQuestFormId) noexcept;
+    void SendReports() noexcept;
+    // Logs what a scene next to the player is waiting for when it hasn't moved for a while
+    void WatchScenes() noexcept;
     void HoldStage(TESQuest* apQuest, uint16_t aStage) noexcept;
     // The quest's held stages, while it has stages to apply or fragments to wait for. Drops the stages that can't be
     // applied anymore.
@@ -79,10 +91,24 @@ private:
     World& m_world;
     // Keyed by quest form ID
     Map<uint32_t, HeldStages> m_heldStages{};
+    Map<uint32_t, std::chrono::steady_clock::time_point> m_reportAt{};
+    bool m_reportAll{};
+
+    struct WatchedScene
+    {
+        uint32_t Phase{};
+        std::chrono::steady_clock::time_point Since{};
+        bool Reported{};
+    };
+    // Keyed by scene form ID
+    Map<uint32_t, WatchedScene> m_watchedScenes{};
+    std::chrono::steady_clock::time_point m_nextSceneCheck{};
 
     entt::scoped_connection m_joinedConnection;
     entt::scoped_connection m_updateConnection;
     entt::scoped_connection m_disconnectedConnection;
     entt::scoped_connection m_leftConnection;
     entt::scoped_connection m_questUpdateConnection;
+    entt::scoped_connection m_questStateConnection;
+    entt::scoped_connection m_partyJoinedConnection;
 };

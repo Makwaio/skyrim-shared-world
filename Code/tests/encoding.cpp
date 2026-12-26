@@ -360,6 +360,306 @@ TEST_CASE("Packets", "[encoding.packets]")
         REQUIRE(sendMessage == recvMessage);
     }
 
+    SECTION("RequestQuestRewards")
+    {
+        Buffer buff(1000);
+
+        RequestQuestRewards sendMessage, recvMessage;
+        QuestReward claw{};
+        claw.RewardKind = QuestReward::kQuestItem;
+        claw.Quest = GameId(0, 0x39645);
+        claw.Stage = 7;
+        claw.Form = GameId(0, 0x39647);
+        claw.QuestName = "The Golden Claw";
+        sendMessage.Found.push_back(claw);
+        sendMessage.Received.push_back(16);
+
+        Buffer::Writer writer(&buff);
+        sendMessage.Serialize(writer);
+
+        Buffer::Reader reader(&buff);
+
+        uint64_t trash;
+        reader.ReadBits(trash, 8); // pop opcode
+
+        recvMessage.DeserializeRaw(reader);
+
+        REQUIRE(sendMessage == recvMessage);
+        REQUIRE(recvMessage.Found[0].RewardKind == QuestReward::kQuestItem);
+    }
+
+    SECTION("RequestMapUpdate")
+    {
+        Buffer buff(1000);
+
+        RequestMapUpdate sendMessage, recvMessage;
+        sendMessage.Found.push_back({GameId(0, 0x17731), true});
+        sendMessage.Found.push_back({GameId(4, 0x1A4E2), false});
+        sendMessage.HasPosition = true;
+        sendMessage.MapWorld = GameId(0, 0x3C);
+        sendMessage.Position.x = -110592.f;
+        sendMessage.Position.y = 129433.f;
+        sendMessage.Position.z = -4096.f;
+
+        Buffer::Writer writer(&buff);
+        sendMessage.Serialize(writer);
+
+        Buffer::Reader reader(&buff);
+
+        uint64_t trash;
+        reader.ReadBits(trash, 8); // pop opcode
+
+        recvMessage.DeserializeRaw(reader);
+
+        REQUIRE(sendMessage == recvMessage);
+        REQUIRE(std::abs(recvMessage.Position.x + 110592.f) < 2.f);
+        REQUIRE(std::abs(recvMessage.Position.y - 129433.f) < 2.f);
+    }
+
+    SECTION("NotifySpawnEnemies")
+    {
+        Buffer buff(1000);
+
+        NotifySpawnEnemies sendMessage, recvMessage;
+        sendMessage.Tag = GameId(0xFFFFFFF0, 77);
+        sendMessage.WorldSpaceId = GameId(0, 0x3C);
+        sendMessage.Position.x = -20480.f;
+        sendMessage.Position.y = 5000.f;
+        sendMessage.Position.z = -300.f;
+        sendMessage.WaitForCombat = true;
+        sendMessage.Members.push_back({GameId(0, 0x3053F), 2});
+
+        Buffer::Writer writer(&buff);
+        sendMessage.Serialize(writer);
+
+        Buffer::Reader reader(&buff);
+
+        uint64_t trash;
+        reader.ReadBits(trash, 8); // pop opcode
+
+        recvMessage.DeserializeRaw(reader);
+
+        REQUIRE(sendMessage == recvMessage);
+    }
+
+    SECTION("NotifyWorldMarks")
+    {
+        Buffer buff(1000);
+
+        NotifyWorldMarks sendMessage, recvMessage;
+        sendMessage.Marks.push_back({GameId(0, 0xD1EF4), WorldMark::kTaken, true, false});
+        sendMessage.Marks.push_back({GameId(4, 0x13482), WorldMark::kOpen, false, true});
+        sendMessage.Marks.push_back({GameId(0, 0xB71B1), WorldMark::kRolled, false, true, 0, GameId(0, 0x3EADD)});
+        sendMessage.Marks.push_back({GameId(0, 0xFE3B3), WorldMark::kTaken, false, true});
+
+        Buffer::Writer writer(&buff);
+        sendMessage.Serialize(writer);
+
+        Buffer::Reader reader(&buff);
+
+        uint64_t trash;
+        reader.ReadBits(trash, 8); // pop opcode
+
+        recvMessage.DeserializeRaw(reader);
+
+        REQUIRE(sendMessage == recvMessage);
+    }
+
+    SECTION("NotifyQuestState")
+    {
+        Buffer buff(1000);
+
+        NotifyQuestState sendMessage, recvMessage;
+        sendMessage.State.Id = GameId(0, 0x46EF2);
+        sendMessage.State.QuestType = 1;
+        sendMessage.State.Running = true;
+        sendMessage.State.Stages = {10, 30, 200};
+        sendMessage.State.Objectives.push_back({10, 3});
+        sendMessage.State.Objectives.push_back({400, 1});
+        sendMessage.State.Roles.push_back({33, GameId(0, 0x1B136)});
+
+        Buffer::Writer writer(&buff);
+        sendMessage.Serialize(writer);
+
+        Buffer::Reader reader(&buff);
+
+        uint64_t trash;
+        reader.ReadBits(trash, 8); // pop opcode
+
+        recvMessage.DeserializeRaw(reader);
+
+        REQUIRE(sendMessage == recvMessage);
+    }
+
+    SECTION("NotifyWorldDrops")
+    {
+        Buffer buff(1000);
+
+        NotifyWorldDrops sendMessage, recvMessage;
+        WorldDrop drop{};
+        drop.Id = 0xF1234567;
+        drop.Kind = WorldDrop::kWasThere;
+        drop.Cell = GameId(0, 0xB6BE6);
+        drop.From = GameId(0, 0xB6FEE);
+        drop.Position[1] = -3873.5f;
+        drop.Rotation[2] = 1.5f;
+        drop.Item.BaseId = GameId(0, 0x13987);
+        drop.Item.Count = 1;
+        drop.Item.ExtraPoisonId = GameId(0xFFFFFFFF, 0xF8C);
+        drop.Item.ExtraPoisonCount = 2;
+        drop.Item.PoisonEffects.push_back({7.f, 0, 3, 11.f, GameId(0, 0x3EB42)});
+        sendMessage.Drops.push_back(drop);
+        WorldDrop gone{};
+        gone.Id = 5;
+        gone.Kind = WorldDrop::kGone;
+        sendMessage.Drops.push_back(gone);
+
+        Buffer::Writer writer(&buff);
+        sendMessage.Serialize(writer);
+
+        Buffer::Reader reader(&buff);
+
+        uint64_t trash;
+        reader.ReadBits(trash, 8); // pop opcode
+
+        recvMessage.DeserializeRaw(reader);
+
+        REQUIRE(sendMessage == recvMessage);
+        REQUIRE(recvMessage.Drops[0].Item.PoisonEffects.size() == 1);
+    }
+
+    SECTION("NotifyWorldAreas")
+    {
+        Buffer buff(10000);
+        NotifyWorldAreas sendMessage, recvMessage;
+        AreaChange moved{};
+        moved.Id = GameId(2, 0x1234);
+        moved.Kind = AreaChange::kMoved;
+        moved.Keep = true;
+        moved.Position[0] = -1534.5f;
+        moved.Rotation[2] = 3.f;
+        AreaChange cleared{};
+        cleared.Id = GameId(0, 0x5678);
+        cleared.Kind = AreaChange::kCleared;
+        cleared.Interior = true;
+        sendMessage.Changes = {moved, cleared};
+
+        Buffer::Writer writer(&buff);
+        sendMessage.Serialize(writer);
+        Buffer::Reader reader(&buff);
+        uint64_t trash;
+        reader.ReadBits(trash, 8);
+        recvMessage.DeserializeRaw(reader);
+        REQUIRE(sendMessage == recvMessage);
+    }
+
+    SECTION("NotifyActorsKilled")
+    {
+        Buffer buff(1000);
+
+        NotifyActorsKilled sendMessage, recvMessage;
+        sendMessage.Actors.push_back({GameId(0, 0xDC551), true});
+        sendMessage.Actors.push_back({GameId(4, 0x13482), false});
+        NotifyActorsKilled::Entry body{GameId(0, 0x1A0BF), true, true};
+        Inventory::Entry gold{};
+        gold.BaseId = GameId(0, 0xF);
+        gold.Count = 28;
+        body.Body.Entries.push_back(gold);
+        sendMessage.Actors.push_back(body);
+        sendMessage.Actors.push_back({GameId(0, 0x1A0C3), false});
+
+        Buffer::Writer writer(&buff);
+        sendMessage.Serialize(writer);
+
+        Buffer::Reader reader(&buff);
+
+        uint64_t trash;
+        reader.ReadBits(trash, 8); // pop opcode
+
+        recvMessage.DeserializeRaw(reader);
+
+        REQUIRE(sendMessage == recvMessage);
+    }
+
+    SECTION("RequestTradeItem")
+    {
+        Buffer buff(1000);
+
+        RequestTradeItem sendMessage, recvMessage;
+        sendMessage.TargetServerId = 0x40001;
+        sendMessage.Item.BaseId = GameId(0, 0x12EB7);
+        sendMessage.Item.Count = 3;
+        sendMessage.Item.ExtraHealth = 1.5f;
+        sendMessage.Item.ExtraEnchantId = GameId(0xFFFFFFFF, 0x1234);
+        sendMessage.Item.EnchantData.Effects.push_back({10.f, 0, 5, 1.f, GameId(0, 0x4605A)});
+
+        Buffer::Writer writer(&buff);
+        sendMessage.Serialize(writer);
+
+        Buffer::Reader reader(&buff);
+
+        uint64_t trash;
+        reader.ReadBits(trash, 8); // pop opcode
+
+        recvMessage.DeserializeRaw(reader);
+
+        REQUIRE(sendMessage == recvMessage);
+    }
+
+    SECTION("NotifyTradeItem")
+    {
+        Buffer buff(1000);
+
+        NotifyTradeItem sendMessage, recvMessage;
+        sendMessage.PlayerName = "PlayerName";
+        sendMessage.Returned = true;
+        sendMessage.Item.BaseId = GameId(0, 0x12EB7);
+        sendMessage.Item.Count = 3;
+        sendMessage.Item.ExtraHealth = 1.5f;
+        sendMessage.Item.ExtraEnchantId = GameId(0xFFFFFFFF, 0x1234);
+        sendMessage.Item.EnchantData.Effects.push_back({10.f, 0, 5, 1.f, GameId(0, 0x4605A)});
+
+        Buffer::Writer writer(&buff);
+        sendMessage.Serialize(writer);
+
+        Buffer::Reader reader(&buff);
+
+        uint64_t trash;
+        reader.ReadBits(trash, 8); // pop opcode
+
+        recvMessage.DeserializeRaw(reader);
+
+        REQUIRE(sendMessage == recvMessage);
+    }
+
+    SECTION("NotifyMapUpdate")
+    {
+        Buffer buff(1000);
+
+        NotifyMapUpdate sendMessage, recvMessage;
+        sendMessage.Locations.push_back({GameId(0, 0x17731), true});
+        sendMessage.HasPlayers = true;
+        NotifyMapUpdate::PlayerSpot spot{};
+        spot.Name = "PlayerName";
+        spot.MapWorld = GameId(0, 0x3C);
+        spot.Position.x = 14105.f;
+        spot.Position.y = -61438.f;
+        spot.Position.z = 5774.f;
+        sendMessage.Players.push_back(spot);
+
+        Buffer::Writer writer(&buff);
+        sendMessage.Serialize(writer);
+
+        Buffer::Reader reader(&buff);
+
+        uint64_t trash;
+        reader.ReadBits(trash, 8); // pop opcode
+
+        recvMessage.DeserializeRaw(reader);
+
+        REQUIRE(sendMessage == recvMessage);
+    }
+
     SECTION("RequestTimeSkip")
     {
         Buffer buff(1000);
@@ -655,4 +955,55 @@ TEST_CASE("StringCache", "[encoding.string_cache]")
 
         REQUIRE(update == recvUpdate);
     }
+}
+
+TEST_CASE("Damaged messages", "[encoding.damaged]")
+{
+    // A count that says far more follows than the message has: it used to end the server (an exception out of a
+    // noexcept function, no memory, or a loop that never ends)
+    Buffer buff(200);
+    {
+        Buffer::Writer writer(&buff);
+        for (int i = 0; i < 20; ++i)
+            Serialization::WriteVarInt(writer, 0xFFFFFFFFFFull);
+    }
+    {
+        Buffer::Reader reader(&buff);
+        Factions factions;
+        factions.Deserialize(reader);
+        REQUIRE(factions.NpcFactions.size() <= 200);
+    }
+    {
+        Buffer::Reader reader(&buff);
+        ActorValues values;
+        values.Deserialize(reader);
+        REQUIRE(values.ActorValuesList.size() <= 200);
+    }
+    {
+        Buffer::Reader reader(&buff);
+        AnimationVariables variables;
+        variables.ApplyDiff(reader);
+        REQUIRE(variables.Integers.size() <= 1600);
+    }
+    {
+        Buffer::Reader reader(&buff);
+        Inventory inventory;
+        inventory.Deserialize(reader);
+        REQUIRE(inventory.Entries.size() <= 200);
+    }
+
+    // As many as there really are still arrive
+    Factions many;
+    for (uint32_t i = 0; i < 600; ++i)
+    {
+        many.NpcFactions.emplace_back();
+        many.NpcFactions.back().Id = GameId(0, i);
+    }
+    Buffer big(20000);
+    Buffer::Writer writer(&big);
+    many.Serialize(writer);
+    Buffer::Reader reader(&big);
+    Factions back;
+    back.Deserialize(reader);
+    REQUIRE(back == many);
 }

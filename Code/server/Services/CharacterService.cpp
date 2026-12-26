@@ -328,6 +328,8 @@ void CharacterService::OnOwnershipTransferEvent(const OwnershipTransferEvent& ac
 
 void CharacterService::OnCharacterRemoveEvent(const CharacterRemoveEvent& acEvent) const noexcept
 {
+    m_world.GetWorldMemoryService().KeepBody(static_cast<entt::entity>(acEvent.ServerId));
+    m_world.GetWorldMemoryService().KeepNpc(static_cast<entt::entity>(acEvent.ServerId));
     const auto view = m_world.view<OwnerComponent>();
     const auto it = view.find(static_cast<entt::entity>(acEvent.ServerId));
     if (it == view.end())
@@ -370,6 +372,13 @@ void CharacterService::OnOwnershipClaimRequest(const PacketEvent<RequestOwnershi
         notify.OwnershipEpoch = ownerComponent.OwnershipEpoch;
         notify.CurrentActorData = BuildActorData(cEntity);
         notify.LeveledNpcPickId = view.get<CharacterComponent>(*it).LeveledNpcPickId.Id;
+        if (const auto* pMovement = m_world.try_get<MovementComponent>(cEntity))
+            notify.Position = pMovement->Position;
+        if (const auto* pCell = m_world.try_get<CellIdComponent>(cEntity))
+        {
+            notify.CellId = pCell->Cell;
+            notify.WorldSpaceId = pCell->WorldSpaceId;
+        }
         acMessage.pPlayer->Send(notify);
         return;
     }
@@ -691,6 +700,8 @@ void CharacterService::CreateCharacter(const PacketEvent<AssignCharacterRequest>
     characterComponent.SetDragon(message.IsDragon);
     characterComponent.SetMount(message.IsMount);
     characterComponent.SetPlayerSummon(message.IsPlayerSummon);
+    if (isTemporary)
+        characterComponent.SpawnTag = message.SpawnTag;
 
     auto& inventoryComponent = m_world.emplace<InventoryComponent>(cEntity);
     inventoryComponent.Content = message.CurrentActorData.InitialInventory;
@@ -723,6 +734,8 @@ void CharacterService::CreateCharacter(const PacketEvent<AssignCharacterRequest>
     AssignCharacterResponse response{};
     response.Cookie = message.Cookie;
     response.Owner = true;
+    // Nobody was near it: the last ones to see it decide what and where it is, not this game
+    response.Restored = m_world.GetWorldMemoryService().RecallNpc(acMessage.pPlayer, cEntity);
     PopulateAssignmentResponse(cEntity, response);
 
     pServer->Send(acMessage.pPlayer->GetConnectionId(), response);
@@ -790,6 +803,8 @@ const char* CharacterService::GetOwnershipTransferReasonName(const OwnershipTran
         return "owner relinquished control";
     case OwnershipTransferReason::OwnerUnavailable:
         return "owner became unavailable";
+    case OwnershipTransferReason::Follower:
+        return "following them";
     }
 
     return "unknown reason";
@@ -833,6 +848,13 @@ bool CharacterService::CanClaimOwnership(Player* apPlayer, const entt::entity aE
     if (!apPlayer->GetCellComponent().IsInRange(cellIdComponent, characterComponent.IsDragon()))
         return reject("the actor is out of range");
 
+    // In anyone else's game a follower has a home to go to, and would leave
+    const Player* const pFollowed = m_world.GetWorldMemoryService().GetFollowed(view.get<FormIdComponent>(*it).Id);
+    if (pFollowed == apPlayer)
+        return true;
+    if (pFollowed && pFollowed->GetCellComponent().IsInRange(cellIdComponent, false))
+        return reject("the actor follows another player");
+
     auto& partyService = m_world.GetPartyService();
     if (!partyService.IsPlayerInParty(apPlayer) || !partyService.IsPlayerLeader(apPlayer))
         return reject("the player is not the party leader");
@@ -872,6 +894,13 @@ bool CharacterService::TransferOwnership(Player* apPlayer, const entt::entity aE
     notify.OwnershipEpoch = newEpoch;
     notify.CurrentActorData = BuildActorData(aEntity);
     notify.LeveledNpcPickId = view.get<CharacterComponent>(*it).LeveledNpcPickId.Id;
+    if (const auto* pMovement = m_world.try_get<MovementComponent>(aEntity))
+        notify.Position = pMovement->Position;
+    if (const auto* pCell = m_world.try_get<CellIdComponent>(aEntity))
+    {
+        notify.CellId = pCell->Cell;
+        notify.WorldSpaceId = pCell->WorldSpaceId;
+    }
 
     ownerComponent.SetOwner(apPlayer);
     ownerComponent.OwnershipEpoch = newEpoch;
@@ -890,6 +919,39 @@ bool CharacterService::TransferOwnership(Player* apPlayer, const entt::entity aE
         notify.ServerId, oldOwnerId, notify.OwnerPlayerId, pReasonName, oldEpoch, newEpoch);
 
     return true;
+}
+
+void CharacterService::CorrectOwner(Player* apPlayer, const entt::entity aEntity) const noexcept
+{
+    auto* pOwner = m_world.try_get<OwnerComponent>(aEntity);
+    const auto* pCharacter = m_world.try_get<CharacterComponent>(aEntity);
+    if (!pOwner || !pCharacter || pOwner->GetOwner() != apPlayer)
+        return;
+    if (++pOwner->OwnershipEpoch == 0)
+        pOwner->OwnershipEpoch = 1;
+    NotifyOwnershipTransfer notify{};
+    notify.ServerId = World::ToInteger(aEntity);
+    notify.OwnerPlayerId = apPlayer->GetId();
+    notify.OwnershipEpoch = pOwner->OwnershipEpoch;
+    notify.CurrentActorData = BuildActorData(aEntity);
+    notify.LeveledNpcPickId = pCharacter->LeveledNpcPickId.Id;
+    if (const auto* pMovement = m_world.try_get<MovementComponent>(aEntity))
+        notify.Position = pMovement->Position;
+    if (const auto* pCell = m_world.try_get<CellIdComponent>(aEntity))
+    {
+        notify.CellId = pCell->Cell;
+        notify.WorldSpaceId = pCell->WorldSpaceId;
+    }
+    if (!GameServer::Get()->SendToPlayersInRange(notify, aEntity, apPlayer))
+        spdlog::error("Failed to broadcast the correction of actor {:X}", notify.ServerId);
+    apPlayer->Send(notify);
+}
+
+void CharacterService::GiveFollower(Player* apPlayer, const entt::entity aEntity) const noexcept
+{
+    const auto* pOwner = m_world.try_get<OwnerComponent>(aEntity);
+    if (pOwner && CanClaimOwnership(apPlayer, aEntity, pOwner->OwnershipEpoch, OwnershipTransferReason::Follower))
+        TransferOwnership(apPlayer, aEntity, OwnershipTransferReason::Follower);
 }
 
 void CharacterService::TransferToNextOwner(const entt::entity aEntity, const OwnershipTransferReason aReason) const noexcept

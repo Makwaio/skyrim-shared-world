@@ -1,3 +1,4 @@
+#include <Structs/ReadCount.h>
 #include <Structs/Inventory.h>
 #include <TiltedCore/Serialization.hpp>
 
@@ -40,6 +41,9 @@ void Inventory::Entry::Serialize(TiltedPhoques::Buffer::Writer& aWriter) const n
 
     ExtraPoisonId.Serialize(aWriter);
     Serialization::WriteVarInt(aWriter, ExtraPoisonCount);
+    Serialization::WriteVarInt(aWriter, PoisonEffects.size());
+    for (const EffectItem& effect : PoisonEffects)
+        effect.Serialize(aWriter);
 
     Serialization::WriteVarInt(aWriter, ExtraSoulLevel);
 
@@ -48,6 +52,9 @@ void Inventory::Entry::Serialize(TiltedPhoques::Buffer::Writer& aWriter) const n
     Serialization::WriteBool(aWriter, ExtraWorn);
     Serialization::WriteBool(aWriter, ExtraWornLeft);
     Serialization::WriteBool(aWriter, IsQuestItem);
+    Serialization::WriteBool(aWriter, !CustomName.empty());
+    if (!CustomName.empty())
+        Serialization::WriteString(aWriter, CustomName);
 }
 
 void Inventory::Entry::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept
@@ -59,7 +66,7 @@ void Inventory::Entry::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexc
 
     ExtraEnchantId.Deserialize(aReader);
     ExtraEnchantCharge = Serialization::ReadVarInt(aReader) & 0xFFFF;
-    uint64_t effectCount = Serialization::ReadVarInt(aReader);
+    uint64_t effectCount = ReadCount(aReader);
     for (uint64_t i = 0; i < effectCount; i++)
     {
         EffectItem effect;
@@ -71,6 +78,13 @@ void Inventory::Entry::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexc
 
     ExtraPoisonId.Deserialize(aReader);
     ExtraPoisonCount = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
+    const uint32_t cPoisonEffects = ReadCount(aReader);
+    for (uint32_t i = 0; i < cPoisonEffects; i++)
+    {
+        EffectItem effect;
+        effect.Deserialize(aReader);
+        PoisonEffects.push_back(effect);
+    }
 
     ExtraSoulLevel = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
 
@@ -79,6 +93,7 @@ void Inventory::Entry::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexc
     ExtraWorn = Serialization::ReadBool(aReader);
     ExtraWornLeft = Serialization::ReadBool(aReader);
     IsQuestItem = Serialization::ReadBool(aReader);
+    CustomName = Serialization::ReadBool(aReader) ? Serialization::ReadString(aReader) : String{};
 }
 
 bool Inventory::operator==(const Inventory& acRhs) const noexcept
@@ -114,7 +129,7 @@ void Inventory::Serialize(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
 
 void Inventory::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept
 {
-    uint32_t count = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
+    uint32_t count = ReadCount(aReader) & 0xFFFFFFFF;
     for (uint32_t i = 0; i < count; i++)
     {
         Entry entry;

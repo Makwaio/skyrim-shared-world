@@ -18,6 +18,7 @@
 #include <World.h>
 
 #include <Messages/AuthenticationRequest.h>
+#include <Services/UpdateService.h>
 #include <Messages/ServerMessageFactory.h>
 #include <Messages/NotifySettingsChange.h>
 #include <Packet.hpp>
@@ -112,12 +113,15 @@ void TransportService::OnConsume(const void* apData, uint32_t aSize)
 
 void TransportService::OnConnected()
 {
+    m_world.ctx().at<UpdateService>().SendModPackState();
+
     AuthenticationRequest request{};
     request.Version = BUILD_COMMIT;
     request.SKSEActive = IsScriptExtenderLoaded();
     request.MO2Active = GetModuleHandleW(kMO2DllName);
 
     request.Token = m_serverPassword;
+    m_lastServerPassword = m_serverPassword;
     m_serverPassword = "";
 
     PlayerCharacter* pPlayer = PlayerCharacter::Get();
@@ -152,7 +156,9 @@ void TransportService::OnConnected()
     if (pPlayer->GetWorldSpace())
         modSystem.GetServerModId(pPlayer->GetWorldSpace()->formID, request.WorldSpaceId);
 
-    modSystem.GetServerModId(pPlayer->parentCell->formID, request.CellId);
+    // No cell in the middle of a load
+    if (pPlayer->parentCell)
+        modSystem.GetServerModId(pPlayer->parentCell->formID, request.CellId);
 
     request.Level = pPlayer->GetLevel();
 
@@ -172,7 +178,7 @@ void TransportService::OnDisconnected(EDisconnectReason aReason)
 
     spdlog::warn("Disconnected from server {}", aReason);
 
-    m_dispatcher.trigger(DisconnectedEvent());
+    m_dispatcher.trigger(DisconnectedEvent(aReason != kAborted && aReason != kNormal));
 }
 
 void TransportService::OnUpdate()

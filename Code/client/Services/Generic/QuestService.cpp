@@ -2,6 +2,7 @@
 
 #include <Events/ConnectedEvent.h>
 #include <Events/DisconnectedEvent.h>
+#include <Events/PartyJoinedEvent.h>
 #include <Events/PartyLeftEvent.h>
 #include <Events/UpdateEvent.h>
 
@@ -16,11 +17,17 @@
 #include <Forms/TESQuest.h>
 #include <Games/TES.h>
 #include <Games/Overrides.h>
+#include <Games/ActorExtension.h>
 
 #include <Events/EventDispatcher.h>
 
 #include <Messages/RequestQuestUpdate.h>
 #include <Messages/NotifyQuestUpdate.h>
+#include <Messages/RequestQuestState.h>
+#include <Messages/NotifyQuestState.h>
+#include <Services/PapyrusService.h>
+#include <Services/SceneLocks.h>
+#include <Games/Skyrim/ExtraData/ExtraAliasInstanceArray.h>
 
 static TESQuest* FindQuestByNameId(const String& name)
 {
@@ -32,6 +39,7 @@ static TESQuest* FindQuestByNameId(const String& name)
 
 using HeldStages = QuestService::HeldStages;
 
+static void ApplyHeldStages(TESQuest* apQuest, HeldStages& aHeld, size_t aCount) noexcept;
 static void ReleaseStagesForWaitingPhases(TESQuest* apQuest, HeldStages& aHeld) noexcept;
 static void ReleaseUncheckedStages(TESQuest* apQuest, HeldStages& aHeld) noexcept;
 
@@ -43,6 +51,8 @@ QuestService::QuestService(World& aWorld, entt::dispatcher& aDispatcher)
     m_disconnectedConnection = aDispatcher.sink<DisconnectedEvent>().connect<&QuestService::OnDisconnected>(this);
     m_leftConnection = aDispatcher.sink<PartyLeftEvent>().connect<&QuestService::OnPartyLeft>(this);
     m_questUpdateConnection = aDispatcher.sink<NotifyQuestUpdate>().connect<&QuestService::OnQuestUpdate>(this);
+    m_questStateConnection = aDispatcher.sink<NotifyQuestState>().connect<&QuestService::OnQuestState>(this);
+    m_partyJoinedConnection = aDispatcher.sink<PartyJoinedEvent>().connect<&QuestService::OnPartyJoined>(this);
 
     // Game events:
     // Starts, stops and stages are sent from TESQuestStartStopEvent and TESQuestStageEvent, which fire while the quest
@@ -78,6 +88,10 @@ void QuestService::OnConnected(const ConnectedEvent&) noexcept
 
 void QuestService::OnUpdate(const UpdateEvent&) noexcept
 {
+    SendReports();
+    WatchScenes();
+    SceneLocks::OnUpdate(m_world);
+
     if (m_heldStages.empty())
         return;
 
@@ -94,22 +108,51 @@ void QuestService::OnUpdate(const UpdateEvent&) noexcept
         {
             ReleaseStagesForWaitingPhases(pQuest, *pHeld);
             ReleaseUncheckedStages(pQuest, *pHeld);
+            // Whatever it's waiting for isn't going to happen any more
+            if (!pHeld->Stages.empty() && std::chrono::steady_clock::now() - pHeld->Since > 3min)
+            {
+                spdlog::info("Applying {} member quest stages for {:X} that were held for 3 minutes", pHeld->Stages.size(), questFormId);
+                ApplyHeldStages(pQuest, *pHeld, pHeld->Stages.size());
+            }
         }
     }
 }
 
 void QuestService::OnDisconnected(const DisconnectedEvent&) noexcept
 {
+    m_reportAt.clear();
+    m_reportAll = false;
     m_heldStages.clear();
 }
 
 void QuestService::OnPartyLeft(const PartyLeftEvent&) noexcept
 {
+    m_reportAt.clear();
+    m_reportAll = false;
     m_heldStages.clear();
+}
+
+// What the server is told a quest is. It shares everything that can show in the journal: a misc quest counts when it has
+// objectives, with or without a name (courier letters, rumours and dungeon notes have none), and so does a named quest the
+// game leaves without a type (The Heart of Dibella). The rest are helpers every game runs on its own and go out as None,
+// which the server keeps to itself.
+TESQuest::Type QuestService::GetSharedType(TESQuest* apQuest) noexcept
+{
+    const bool cHasObjectives = !apQuest->objectives.Empty();
+    if (apQuest->type == TESQuest::Type::Miscellaneous)
+        return cHasObjectives ? TESQuest::Type::Miscellaneous : TESQuest::Type::None;
+    if (apQuest->type == TESQuest::Type::None)
+    {
+        const char* cpName = apQuest->fullName.value.AsAscii();
+        return cHasObjectives && cpName && *cpName ? TESQuest::Type::Miscellaneous : TESQuest::Type::None;
+    }
+    return apQuest->type;
 }
 
 BSTEventResult QuestService::OnEvent(const TESQuestStartStopEvent* apEvent, const EventDispatcher<TESQuestStartStopEvent>*)
 {
+    m_world.GetRunner().Queue([this, formId = apEvent->formId]() { ReportSoon(formId); });
+
     if (ScopedQuestOverride::IsOverriden())
         return BSTEventResult::kOk;
 
@@ -147,7 +190,7 @@ BSTEventResult QuestService::OnEvent(const TESQuestStartStopEvent* apEvent, cons
         }
         
         m_world.GetRunner().Queue(
-            [&, formId = pQuest->formID, stageId = pQuest->currentStage, stopped = pQuest->IsStopped(), type = pQuest->type]()
+            [&, formId = pQuest->formID, stageId = pQuest->currentStage, stopped = pQuest->IsStopped(), type = GetSharedType(pQuest)]()
             {
                 GameId Id;
                 auto& modSys = m_world.GetModSystem();
@@ -169,6 +212,8 @@ BSTEventResult QuestService::OnEvent(const TESQuestStartStopEvent* apEvent, cons
 
 BSTEventResult QuestService::OnEvent(const TESQuestStageEvent* apEvent, const EventDispatcher<TESQuestStageEvent>*)
 {
+    m_world.GetRunner().Queue([this, formId = apEvent->formId]() { ReportSoon(formId); });
+
     if (ScopedQuestOverride::IsOverriden())
         return BSTEventResult::kOk;
 
@@ -203,7 +248,7 @@ BSTEventResult QuestService::OnEvent(const TESQuestStageEvent* apEvent, const Ev
         }
 
         m_world.GetRunner().Queue(
-            [&, formId = apEvent->formId, stageId = apEvent->stageId, type = pQuest->type]()
+            [&, formId = apEvent->formId, stageId = apEvent->stageId, type = GetSharedType(pQuest)]()
             {
                 GameId Id;
                 auto& modSys = m_world.GetModSystem();
@@ -376,9 +421,26 @@ static bool IsPhaseWaitingOnConditions(BGSScene* apScene, uint32_t aPhaseIndex) 
 // (a phase waiting on GetStage == N). Scenes that only end or repeat on it don't count (MQ105's sprint trial).
 static bool IsCheckedByPlayingScene(TESQuest* apQuest, uint16_t aStage) noexcept
 {
+    // Shared world: a scene whose actors aren't around this player waits forever, so it can't be cut short either. The
+    // stage has to come through now, or a player who is somewhere else never gets the end of the quest.
+    const auto cIsSomewhereElse = [apQuest](const BGSScene* apScene)
+    {
+        bool others = false;
+        for (const uint32_t alias : apScene->actorIds)
+        {
+            TESObjectREFR* pActor = apQuest->GetAliasedRef(alias);
+            if (pActor == PlayerCharacter::Get())
+                continue;
+            if (pActor && pActor->GetNiNode())
+                return false;
+            others = true;
+        }
+        return others;
+    };
+
     for (BGSScene* pScene : apQuest->scenes)
     {
-        if (!pScene)
+        if (!pScene || !pScene->isPlaying || cIsSomewhereElse(pScene))
             continue;
 
         for (uint32_t i = pScene->GetNextPhaseIndex(); i < pScene->phases.length; ++i)
@@ -413,6 +475,7 @@ void QuestService::HoldStage(TESQuest* apQuest, uint16_t aStage) noexcept
 static void ApplyHeldStages(TESQuest* apQuest, HeldStages& aHeld, size_t aCount) noexcept
 {
     ScopedQuestOverride _;
+    SceneLocks::OnRemoteStage(World::Get());
 
     // In order, a later stage's scripts can rely on the earlier ones
     for (size_t i = 0; i < aCount; ++i)
@@ -517,6 +580,8 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
         return;
     }
 
+    ReportSoon(formId);
+
     if (aUpdate.Status == NotifyQuestUpdate::StageUpdate && pQuest->IsStageReached(aUpdate.Stage))
     {
         spdlog::info("Remote quest {:X} already reached stage {}, current stage: {}", formId, aUpdate.Stage, pQuest->currentStage);
@@ -549,14 +614,21 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
 
     // The quest events fire synchronously while the stage is set, don't send them back
     ScopedQuestOverride _;
+    SceneLocks::OnRemoteStage(m_world);
 
     bool bResult = false;
     switch (aUpdate.Status)
     {
     case NotifyQuestUpdate::Started:
     {
+        // Stage 0 counts as reached before it ever ran, and so does any stage from the last time a quest was done.
+        // Setting it wouldn't start the quest. What's missing after that comes with the next NotifyQuestState.
+        const bool cIsStopped = pQuest->IsStopped();
+        if (bool started = false; cIsStopped && pQuest->IsStageReached(aUpdate.Stage))
+            pQuest->EnsureQuestStarted(started, true);
         pQuest->ScriptSetStage(aUpdate.Stage);
-        pQuest->SetActive(true);
+        if (cIsStopped)
+            pQuest->SetActive(true);
         bResult = true;
         spdlog::info("Remote quest started: {:X}, stage: {}", formId, aUpdate.Stage);
         break;
@@ -575,6 +647,298 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
 
     if (!bResult)
         spdlog::error("Failed to update the client quest state, quest: {:X}, stage: {}, status: {}", formId, aUpdate.Stage, aUpdate.Status);
+}
+
+void QuestService::OnPartyJoined(const PartyJoinedEvent&) noexcept
+{
+    // Everything that's running, once this game has caught up with the world
+    m_reportAll = true;
+    m_reportAt.clear();
+    m_reportAt[0] = std::chrono::steady_clock::now() + 40s;
+}
+
+void QuestService::ReportSoon(uint32_t aQuestFormId) noexcept
+{
+    if (m_world.GetPartyService().IsInParty())
+        m_reportAt[aQuestFormId] = std::chrono::steady_clock::now() + 12s;
+}
+
+namespace
+{
+using ReferenceAlias = BGSBaseAlias;
+using LocationAlias = BGSBaseAlias;
+
+bool IsPlaceRole(BGSBaseAlias* apAlias) noexcept
+{
+    const char* cpType = apAlias->GetTypeName().AsAscii();
+    return cpType && std::string_view(cpType) == "Loc";
+}
+
+TESForm* GetRole(TESQuest* apQuest, BGSBaseAlias* apAlias) noexcept
+{
+    if (!IsPlaceRole(apAlias))
+        return apQuest->GetAliasedRef(apAlias->aliasId);
+    PAPYRUS_FUNCTION(TESForm*, LocationAlias, GetLocation);
+    return s_pGetLocation(apAlias);
+}
+
+// Not a player, and not something that only exists in this game
+bool IsSharedRole(const TESForm* apForm) noexcept
+{
+    return apForm && apForm->formID != 0x14 && apForm->formID < 0xFF000000;
+}
+
+// Each player has their own follower
+bool HasSharedRoles(const TESQuest* apQuest) noexcept
+{
+    constexpr uint32_t cFollowerQuest = 0x750BA;
+    return apQuest->formID != cFollowerQuest;
+}
+} // namespace
+
+void QuestService::WatchScenes() noexcept
+{
+    const auto cNow = std::chrono::steady_clock::now();
+    if (cNow < m_nextSceneCheck || !m_world.GetTransport().IsOnline())
+        return;
+    m_nextSceneCheck = cNow + 5s;
+
+    const PlayerCharacter* pPlayer = PlayerCharacter::Get();
+    Map<uint32_t, WatchedScene> watched;
+    for (TESQuest* pQuest : ModManager::Get()->quests)
+    {
+        if (!pQuest || pQuest->IsStopped())
+            continue;
+        for (BGSScene* pScene : pQuest->scenes)
+        {
+            if (!pScene || !pScene->isPlaying || pScene->currentPhaseIndex >= pScene->phases.length)
+                continue;
+
+            String actors;
+            bool here = false;
+            for (const uint32_t alias : pScene->actorIds)
+            {
+                TESObjectREFR* pRef = pQuest->GetAliasedRef(alias);
+                Actor* pActor = Cast<Actor>(pRef);
+                if (!pActor || pActor == pPlayer)
+                    continue;
+                here |= pActor->GetNiNode() != nullptr;
+                const auto& cPos = pActor->position;
+                actors += spdlog::fmt_lib::format(
+                    " [{} {:X} {}{} at {:.0f} {:.0f} {:.0f}]", alias, pActor->formID, pActor->GetExtension()->IsRemote() ? "remote" : "local", pActor->GetNiNode() ? "" : " not loaded", cPos.x, cPos.y,
+                    cPos.z);
+            }
+            if (!here)
+                continue;
+
+            WatchedScene entry{pScene->currentPhaseIndex, cNow, false};
+            if (const auto it = m_watchedScenes.find(pScene->formID); it != m_watchedScenes.end() && it->second.Phase == entry.Phase)
+                entry = it->second;
+            if (!entry.Reported && cNow - entry.Since > 40s)
+            {
+                entry.Reported = true;
+                String actions;
+                for (BGSSceneAction* pAction : pScene->actions)
+                {
+                    if (pAction && pAction->IsInPhase(entry.Phase))
+                        actions += spdlog::fmt_lib::format(" [{} type {} alias {} {}]", pAction->GetIndex(), static_cast<uint32_t>(pAction->GetType()), pAction->actorId, pAction->IsComplete() ? "complete" : pAction->IsRunning() ? "running" : "waiting");
+                }
+                const BGSScenePhase* pPhase = pScene->phases[entry.Phase];
+                spdlog::warn(
+                    "Scene {:X} of quest {:X} stage {} hasn't moved for 40 seconds: phase {}{}, actions:{}, actors:{}, player at {:.0f} {:.0f} {:.0f}", pScene->formID, pQuest->formID, pQuest->currentStage, entry.Phase,
+                    pPhase && pPhase->HasCompletionConditions() ? " with conditions" : "", actions, actors, pPlayer->position.x, pPlayer->position.y, pPlayer->position.z);
+            }
+            watched[pScene->formID] = entry;
+        }
+    }
+    m_watchedScenes = std::move(watched);
+}
+
+void QuestService::SendReports() noexcept
+{
+    if (m_reportAt.empty() || !m_world.GetTransport().IsOnline())
+        return;
+
+    const auto cNow = std::chrono::steady_clock::now();
+    const auto dueIt = std::find_if(m_reportAt.begin(), m_reportAt.end(), [cNow](const auto& acEntry) { return acEntry.second <= cNow; });
+    if (dueIt == m_reportAt.end())
+        return;
+    const uint32_t cFormId = dueIt->first;
+    m_reportAt.erase(dueIt);
+
+    if (cFormId == 0)
+    {
+        if (!std::exchange(m_reportAll, false))
+            return;
+        auto at = cNow;
+        for (TESQuest* pQuest : ModManager::Get()->quests)
+        {
+            if (pQuest && !pQuest->IsStopped() && !IsNonSyncableQuest(pQuest) && GetSharedType(pQuest) != TESQuest::Type::None && !m_reportAt.contains(pQuest->formID))
+                m_reportAt[pQuest->formID] = at += 100ms;
+        }
+        return;
+    }
+
+    if (m_heldStages.contains(cFormId))
+    {
+        ReportSoon(cFormId); // stages are waiting for a scene here
+        return;
+    }
+    TESQuest* pQuest = Cast<TESQuest>(TESForm::GetById(cFormId));
+    if (!pQuest || IsNonSyncableQuest(pQuest) || GetSharedType(pQuest) == TESQuest::Type::None)
+        return;
+
+    RequestQuestState request{};
+    QuestState& state = request.State;
+    if (!m_world.GetModSystem().GetServerModId(cFormId, state.Id))
+        return;
+    state.QuestType = static_cast<uint8_t>(GetSharedType(pQuest));
+    state.Running = !pQuest->IsStopped();
+    state.Completed = pQuest->flags & (TESQuest::Completed | TESQuest::Failed);
+    for (TESQuest::Stage* pStage : pQuest->stages)
+    {
+        if (pStage && pStage->IsDone())
+            state.Stages.push_back(pStage->stageIndex);
+    }
+    for (const TESQuest::Objective* pObjective : pQuest->objectives)
+    {
+        if (pObjective && pObjective->state)
+            state.Objectives.push_back({pObjective->stageId, pObjective->state});
+    }
+    if (state.Running && HasSharedRoles(pQuest))
+    {
+        for (void* pEntry : pQuest->aliases)
+        {
+            auto* pAlias = static_cast<BGSBaseAlias*>(pEntry);
+            const TESForm* pTarget = pAlias ? GetRole(pQuest, pAlias) : nullptr;
+            GameId target{};
+            if (IsSharedRole(pTarget) && m_world.GetModSystem().GetServerModId(pTarget->formID, target))
+                state.Roles.push_back({static_cast<uint16_t>(pAlias->aliasId), target});
+        }
+    }
+    m_world.GetTransport().Send(request);
+}
+
+void QuestService::OnQuestState(const NotifyQuestState& acMessage) noexcept
+{
+    const QuestState& cState = acMessage.State;
+    const uint32_t cFormId = m_world.GetModSystem().GetGameId(cState.Id);
+    TESQuest* pQuest = Cast<TESQuest>(TESForm::GetById(cFormId));
+    if (!pQuest || IsNonSyncableQuest(pQuest))
+        return;
+    if (pQuest->IsStopped())
+    {
+        if (cState.Running)
+        {
+            spdlog::info("Quest {:X} runs for the others, starting it", cFormId);
+            ScopedQuestOverride _;
+            SceneLocks::OnRemoteStage(m_world);
+            bool started = false;
+            pQuest->EnsureQuestStarted(started, true);
+            ReportSoon(cFormId);
+        }
+        else if (!cState.Stages.empty() && !(pQuest->flags & (TESQuest::Completed | TESQuest::Failed)) && !pQuest->IsStageReached(cState.Stages.back()))
+        {
+            // The saved world is from before it was done. It stops with the next report, if it doesn't by itself.
+            spdlog::info("Quest {:X} was done after this world was saved, catching up with {} stages", cFormId, cState.Stages.size());
+            ScopedQuestOverride _;
+            SceneLocks::OnRemoteStage(m_world);
+            for (const uint16_t cStage : cState.Stages)
+                pQuest->ScriptSetStage(cStage);
+            ReportSoon(cFormId);
+        }
+        return;
+    }
+
+    Vector<uint16_t> missing;
+    for (const uint16_t cStage : cState.Stages)
+    {
+        if (cStage && !pQuest->IsStageReached(cStage))
+            missing.push_back(cStage);
+    }
+
+    if (!cState.Running)
+    {
+        spdlog::info("Quest {:X} is over, catching up with {} stages", cFormId, missing.size());
+        ScopedQuestOverride _;
+        SceneLocks::OnRemoteStage(m_world);
+        for (const uint16_t cStage : missing)
+            pQuest->ScriptSetStage(cStage);
+        StopQuest(cFormId);
+        return;
+    }
+    if (pQuest->flags & (TESQuest::Completed | TESQuest::Failed))
+        return;
+
+    // The same people and places as in the other games. Only what's filled here too: an empty one can be on purpose. All of
+    // them or none, and not once the quest has put things of its own in the world: they'd stay where they are.
+    bool canChangeRoles = HasSharedRoles(pQuest);
+    Vector<std::pair<BGSBaseAlias*, TESForm*>> changes;
+    for (void* pEntry : pQuest->aliases)
+    {
+        auto* pAlias = static_cast<BGSBaseAlias*>(pEntry);
+        const TESForm* pCurrent = pAlias && canChangeRoles ? GetRole(pQuest, pAlias) : nullptr;
+        if (pCurrent && pCurrent->formID >= 0xFF000000)
+            canChangeRoles = false;
+        const auto roleIt = std::find_if(cState.Roles.begin(), cState.Roles.end(), [pAlias](const QuestState::Role& acRole) { return pAlias && acRole.Index == pAlias->aliasId; });
+        if (!IsSharedRole(pCurrent) || roleIt == cState.Roles.end())
+            continue;
+        const uint32_t cTargetId = m_world.GetModSystem().GetGameId(roleIt->Target);
+        if (cTargetId == pCurrent->formID)
+            continue;
+        TESForm* pTarget = TESForm::GetById(cTargetId);
+        if (!pTarget)
+            canChangeRoles = false; // it isn't loaded here
+        changes.push_back({pAlias, pTarget});
+    }
+    for (auto& [pAlias, pTarget] : changes)
+    {
+        if (!canChangeRoles)
+        {
+            spdlog::info("Quest {:X}: role {} is someone or something else here, leaving it", cFormId, pAlias->aliasId);
+            continue;
+        }
+        spdlog::info("Quest {:X}: role {} goes from {:X} to {:X}", cFormId, pAlias->aliasId, GetRole(pQuest, pAlias)->formID, pTarget->formID);
+        if (IsPlaceRole(pAlias))
+        {
+            PAPYRUS_FUNCTION(void, LocationAlias, ForceLocationTo, TESForm*);
+            s_pForceLocationTo(pAlias, pTarget);
+        }
+        else if (auto* pReference = Cast<TESObjectREFR>(pTarget))
+        {
+            PAPYRUS_FUNCTION(void, ReferenceAlias, ForceRefTo, TESObjectREFR*);
+            s_pForceRefTo(pAlias, pReference);
+        }
+    }
+
+    if (!missing.empty())
+    {
+        spdlog::info("Quest {:X} is behind here, catching up with {} stages", cFormId, missing.size());
+        for (const uint16_t cStage : missing)
+        {
+            NotifyQuestUpdate update{};
+            update.Id = cState.Id;
+            update.Stage = cStage;
+            update.Status = NotifyQuestUpdate::StageUpdate;
+            update.ClientQuestType = cState.QuestType;
+            OnQuestUpdate(update);
+        }
+        ReportSoon(cFormId); // the stages' own scripts come first, then the journal
+        return;
+    }
+
+    for (const QuestState::Objective& objective : cState.Objectives)
+    {
+        for (const TESQuest::Objective* pObjective : pQuest->objectives)
+        {
+            if (!pObjective || pObjective->stageId != objective.Index || objective.GetRank() <= QuestState::Objective{objective.Index, pObjective->state}.GetRank())
+                continue;
+            spdlog::info("Quest {:X}: objective {} goes from {} to {}", cFormId, objective.Index, pObjective->state, objective.State);
+            pQuest->SetObjectiveState(objective.Index, objective.State);
+            break;
+        }
+    }
+    ReportSoon(cFormId);
 }
 
 void QuestService::NotifyOverlayOfQuestUpdate(uint32_t aFormId) noexcept
@@ -616,7 +980,21 @@ static constexpr std::array kNonSyncableQuestIds = std::to_array<uint32_t>({
     0x20071D0, // Vampire transformation quest
     0x3AC44,   // MS13BleakFallsBarrowLeverScene
     // 0xFE014801,  // Unknown dynamic ID, kept as note, maybe lookup correct ID this game?
-    0xF2593 // Skill experience quest
+    0xF2593, // Skill experience quest
+    // Each player's own business
+    0x10D9F4, // JailQuest: serving a sentence
+    0x105A60, // TutorialEnchanting
+    0x10557C, // TutorialAlchemy
+    0x105385, // TutorialBlacksmithing
+    0xDBA41, // DialogueTutorial
+    0x4B869, // WIGamesHideAndSeek: games with children
+    0xAE004, // WIGamesTag
+    0x21382, // RelationshipMarriageFIN: being married
+    0x750BA, // DialogueFollower: followers
+    0x74793, // RelationshipMarriage: courting
+    0x3004291, // BYOHRelationshipAdoptable: adoption
+    0x201909F, // DLC1VampireTutorial
+    0x200697C, // DLC1Surgery
 });
 
 bool QuestService::IsNonSyncableQuest(TESQuest* apQuest)

@@ -1,4 +1,5 @@
 #include <Services/PartyService.h>
+#include <Services/WorldStoreService.h>
 #include <Components.h>
 #include <GameServer.h>
 
@@ -212,7 +213,8 @@ void PartyService::OnPlayerJoin(const PlayerJoinEvent& acEvent) noexcept
 
     GameServer::Get()->SendToPlayers(notify, acEvent.pPlayer);
 
-    if (m_parties.size() == 1 && GameServer::Get()->AllowsAutoPartyJoin())
+    // With the shared world on, players join once they have the world (JoinSharedParty), not when they connect
+    if (m_parties.size() == 1 && GameServer::Get()->AllowsAutoPartyJoin() && !m_world.GetWorldStoreService().IsEnabled())
     {
         for (Player* player : m_world.GetPlayerManager())
         {
@@ -440,4 +442,51 @@ void PartyService::SendPartyJoinedEvent(Party& aParty, Player* aPlayer) noexcept
     }
     spdlog::debug("[PartyService]: Sending party join event to player");
     aPlayer->Send(joinedMessage);
+}
+
+void PartyService::JoinSharedParty(Player* apPlayer, bool aMakeLeader) noexcept
+{
+    auto& partyComponent = apPlayer->GetParty();
+    if (!partyComponent.JoinedPartyId)
+    {
+        uint32_t partyId = 0;
+        if (!m_parties.empty())
+        {
+            // There's normally only the one; with more, the oldest
+            partyId = m_parties.begin()->first;
+            for (auto it = m_parties.begin(); it != m_parties.end(); ++it)
+                partyId = std::min(partyId, it->first);
+        }
+        else
+        {
+            partyId = m_nextId++;
+            m_parties[partyId].LeaderPlayerId = apPlayer->GetId();
+        }
+
+        Party& party = m_parties[partyId];
+        party.Members.push_back(apPlayer);
+        partyComponent.JoinedPartyId = partyId;
+        spdlog::info("[PartyService]: {} joined the shared world party {}", apPlayer->GetUsername().c_str(), partyId);
+        SendPartyJoinedEvent(party, apPlayer);
+    }
+
+    if (aMakeLeader)
+        SetPartyLeader(apPlayer);
+    else
+        BroadcastPartyInfo(*partyComponent.JoinedPartyId);
+}
+
+void PartyService::SetPartyLeader(Player* apPlayer) noexcept
+{
+    auto& partyComponent = apPlayer->GetParty();
+    if (!partyComponent.JoinedPartyId)
+        return;
+
+    Party& party = m_parties[*partyComponent.JoinedPartyId];
+    if (party.LeaderPlayerId != apPlayer->GetId())
+    {
+        party.LeaderPlayerId = apPlayer->GetId();
+        spdlog::info("[PartyService]: {} now leads party {}", apPlayer->GetUsername().c_str(), *partyComponent.JoinedPartyId);
+    }
+    BroadcastPartyInfo(*partyComponent.JoinedPartyId);
 }

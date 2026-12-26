@@ -10,6 +10,7 @@
 #include <Services/PapyrusService.h>
 #include <Services/DiscordService.h>
 #include <Services/ObjectService.h>
+#include <Services/ModEffectService.h>
 #include <Services/QuestService.h>
 #include <Services/ActorValueService.h>
 #include <Services/InventoryService.h>
@@ -21,6 +22,15 @@
 #include <Services/CombatService.h>
 #include <Services/WeatherService.h>
 #include <Services/MapService.h>
+#include <Services/SharedWorldService.h>
+#include <Services/SharedMapService.h>
+#include <Services/WorldActorsService.h>
+#include <Services/WorldMarksService.h>
+#include <Services/WorldDropsService.h>
+#include <Services/WorldAreaService.h>
+#include <Services/UpdateService.h>
+#include <Services/NpcTalkService.h>
+#include <Services/VoiceService.h>
 
 #include <Events/PreUpdateEvent.h>
 #include <Events/UpdateEvent.h>
@@ -42,6 +52,7 @@ World::World()
     ctx().emplace<PapyrusService>(m_dispatcher);
     ctx().emplace<DiscordService>(m_dispatcher);
     ctx().emplace<ObjectService>(*this, m_dispatcher, m_transport);
+    ctx().emplace<ModEffectService>(*this, m_dispatcher, m_transport);
     ctx().emplace<CalendarService>(*this, m_dispatcher, m_transport);
     ctx().emplace<QuestService>(*this, m_dispatcher);
     ctx().emplace<PartyService>(*this, m_dispatcher, m_transport);
@@ -54,6 +65,15 @@ World::World()
     ctx().emplace<CombatService>(*this, m_transport, m_dispatcher);
     ctx().emplace<WeatherService>(*this, m_transport, m_dispatcher);
     ctx().emplace<MapService>(*this, m_dispatcher, m_transport);
+    ctx().emplace<SharedWorldService>(*this, m_dispatcher, m_transport);
+    ctx().emplace<SharedMapService>(*this, m_dispatcher, m_transport, ctx().at<ImguiService>());
+    ctx().emplace<WorldActorsService>(*this, m_dispatcher, m_transport);
+    ctx().emplace<WorldMarksService>(*this, m_dispatcher, m_transport);
+    ctx().emplace<WorldDropsService>(*this, m_dispatcher, m_transport);
+    ctx().emplace<WorldAreaService>(*this, m_dispatcher, m_transport);
+    ctx().emplace<UpdateService>(m_dispatcher, m_transport);
+    ctx().emplace<NpcTalkService>(*this, m_dispatcher, m_transport, ctx().at<ImguiService>());
+    ctx().emplace<VoiceService>(*this, m_dispatcher, m_transport, ctx().at<ImguiService>());
 
     BehaviorVar::Get()->Init();
 }

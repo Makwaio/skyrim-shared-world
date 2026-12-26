@@ -111,6 +111,18 @@ void ActorValueService::OnDeathStateChange(const PacketEvent<RequestDeathStateCh
         return;
 
     auto& characterComponent = characterView.get<CharacterComponent>(*it);
+    // Up again. The next game to load it would otherwise get the health of the body, and have it fall over once more.
+    if (!message.IsDead && characterComponent.IsDead())
+    {
+        constexpr uint32_t kHealth = 24;
+        if (auto* pValues = m_world.try_get<ActorValuesComponent>(*it))
+        {
+            auto& values = pValues->CurrentActorValues;
+            const auto max = values.ActorMaxValuesList.find(kHealth);
+            if (max != values.ActorMaxValuesList.end() && max->second > 0.f && values.ActorValuesList[kHealth] <= 0.f)
+                values.ActorValuesList[kHealth] = max->second;
+        }
+    }
     characterComponent.SetDead(message.IsDead);
     spdlog::debug("Updating death state {:x}:{}", message.Id, message.IsDead);
 

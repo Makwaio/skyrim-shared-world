@@ -1,55 +1,59 @@
-# Skyrim Together
-#### codename "TiltedEvolution"
-[![GitHub release](https://img.shields.io/github/v/release/tiltedphoques/TiltedEvolution?color=23314E)](https://github.com/tiltedphoques/TiltedEvolution/releases)
-[![Nexus Mods](https://img.shields.io/badge/Nexus%20Mods-download-FB923C?logo=nexusmods&logoColor=white)](https://www.nexusmods.com/skyrimspecialedition/mods/69993)
-[![Language](https://img.shields.io/github/languages/top/tiltedphoques/TiltedEvolution?logo=cplusplus&color=F34B7D&logoColor=white)](https://github.com/tiltedphoques/TiltedEvolution)
-[![Build status](https://github.com/tiltedphoques/TiltedEvolution/actions/workflows/windows.yml/badge.svg)](https://github.com/tiltedphoques/TiltedEvolution/actions/workflows/windows.yml)
-[![Build linux](https://github.com/tiltedphoques/TiltedEvolution/actions/workflows/linux.yml/badge.svg)](https://github.com/tiltedphoques/TiltedEvolution/actions/workflows/linux.yml)
-[![Discord](https://img.shields.io/discord/247835175860305931.svg?label=&logo=discord&logoColor=ffffff&color=7389D8&labelColor=6A7EC2)](https://discord.gg/skyrimtogether)
+# Skyrim Together: Shared World
 
-<img src="https://avatars.githubusercontent.com/u/52131158?s=200&v=4" align="right"
-     alt="Size Limit logo by Anton Lovchikov" width="110" height="100">
+An unofficial fork of [Skyrim Together Reborn](https://github.com/tiltedphoques/TiltedEvolution) in which the **server keeps one world for everybody**, the way TES3MP does for Morrowind. You log in with a name and a password, your character comes from the server, and nobody passes save files around.
 
-TiltedEvolution is a framework created to enable multiplayer in Bethesda games, currently supporting **Skyrim Special Edition**.
+This is not made or supported by the Together Team. Please report problems with this version here, not to them.
 
-## Getting started
-To play Skyrim Together, go to the [nexus page](https://www.nexusmods.com/skyrimspecialedition/mods/69993).
+## What is different
 
-For general information, go to the [TiltedEvolution Wiki](https://wiki.tiltedphoques.com/tilted-online/).
+- **One world on the server.** Quests, killed enemies, looted chests, doors, levers, picked plants, dropped items, map markers and fast travel spots are stored on the server. Players who join later get the same world.
+- **Accounts.** Type `!register <name> <password>` once in the chat, then `!login <name> <password>`. Looks, level, skills, perks, spells, items, favorites and position are saved on the server.
+- **Same people in the same places.** The server remembers where NPCs are, their health and what they carry.
+- **Quests stay in step.** The server compares quest stages and catches up whoever is behind.
+- **Split up and meet again.** Two players can do different things in different places, and both find the same world when they meet.
+- **More enemies outdoors**, optional and set on the server. They stay away from towns and never appear next to a player.
+- **Giving items and gold.** Activate another player to trade, or type `!gold 100`.
+- **Updates through the server.** A server can send players a newer version of the mod when they join. Only updates signed with the private key that belongs to the public key in `Code/client/Services/Generic/UpdateService.cpp` are accepted. If you make your own builds and want this, put your own public key there.
+- **Mods through the server.** A server can also send its players the files of extra mods, signed the same way.
+- **NPCs that talk**, optional. Type to an NPC, or hold V and say it, and it answers in character, remembers you and can follow, fight or refuse, the same on every screen. Needs the helper in `npc` running next to the server, with [Player2](https://player2.game) or a small AI on the graphics card behind it, and whisper.cpp for speech, and `uHelperPort=8350` under `[TalkingNpcs]` in `STServer.ini`.
+- Many crash and sync fixes.
 
-Check out the [build guide](https://wiki.tiltedphoques.com/tilted-online/technical-documentation/build-guide) for setup and development info on the project. When writing code, check the CODE_GUIDELINES.md and make sure to run clang-format!
+## Status
 
-## Reporting bugs
-If you would like to report a bug please report them in the "Issues" tab on this page. Detailed and reproducible bug reports are of great importance for the development of the project.
+Built for a small group and mostly tested with two players on Skyrim SE 1.7.104 (Steam). Expect bugs, and back up your saves. Everyone on a server needs the same version of this mod. It does not work together with servers or clients of the normal Skyrim Together.
 
-## Contributing
-Have some experience in C++, and want to help advance the project faster? Contribute!
-- Check the issues, it's a good place to start when you don't know what to do.
-- Fork the repository and create pull requests to this repository.
-- Create pull requests to the "dev" branch, not to master.
-- Try to keep your code clean, following the code guidelines.
+## Install
 
-## Main project source tree
+1. Close Skyrim and download the zip from the Releases page.
+2. Unpack it and double click `INSTALL - double click me.bat`. Everything is in the zip: Skyrim Together 1.8.4, this version on top of it, and the Address Library. You only need Skyrim Special Edition 1.7.104 from Steam.
+3. Double click **Skyrim Together** on your desktop. The first time it asks for the join code of the server and for a name and password of your own. After that the icon gets you in the world by itself.
 
-* [**client/**](./Code/client): Skyrim SE client: engine hooks, reverse-engineered game types and the sync logic.
-* [**immersive_launcher/**](./Code/immersive_launcher): `SkyrimTogether.exe`, which starts the game with the client loaded.
-* [**immersive_elf/**](./Code/immersive_elf): `EarlyLoad.dll` helper DLL for the launcher. Detects if Mod Organizer 2 was injected first.
-* [**tp_process/**](./Code/tp_process): Worker for the CEF (Chromium Embedded Framework) overlay.
-* [**skyrim_ui/**](./Code/skyrim_ui): In-game UI, written in Angular/TypeScript.
-* [**server/**](./Code/server): Game server (`STServer.dll`).
-* [**server_runner/**](./Code/server_runner): Dedicated server executable that hosts the server DLL.
-* [**encoding/**](./Code/encoding): Network message and struct definitions shared by the client and server.
-* [**common/**](./Code/common), [**base/**](./Code/base): Shared utilities.
-* [**components/**](./Code/components): Shared modules (console/settings, ESP loader, resources, ImGui).
-* [**tests/**](./Code/tests): Unit tests.
-* [**GameFiles/**](./GameFiles): Plugins, scripts and assets shipped with the mod.
-* [**Libraries/**](./Libraries): Networking, hooking, reverse-engineering and UI libraries (git submodules).
-* [**Tools/**](./Tools): Reverse-engineering and address scripts.
+## Host a server
+
+Run `SkyrimTogetherServer.exe` in `Data\SkyrimTogetherReborn`. The world is kept in the `world` folder next to it, so that is the folder to back up. The first player who logs in brings the world: the save they are playing becomes the shared one. Settings such as the port and the password are in `config\STServer.ini`.
+
+The join code for your friends is the text `STR|address:port|password` in Base64. They can also type just `address:port`.
+
+## Build
+
+You need Visual Studio 2022 with C++, [xmake](https://xmake.io) and git.
+
+```
+git clone --recursive <address of this repository>
+xmake config -m release
+xmake build -y
+```
+
+The Together Team's [build guide](https://wiki.tiltedphoques.com/tilted-online/technical-documentation/build-guide) has the details. `Libraries/TiltedConnect` has a small change in this fork, so it is included here as normal files instead of a submodule.
+
+## Credits
+
+- **The Together Team and everyone who contributed to [TiltedEvolution](https://github.com/tiltedphoques/TiltedEvolution)**, who made Skyrim Together. Nearly everything here stands on their work, and their full history is in this repository. Play the original from their [Nexus page](https://www.nexusmods.com/skyrimspecialedition/mods/69993).
+- **meh321**, for the [Address Library](https://www.nexusmods.com/skyrimspecialedition/mods/32444), included unchanged in the download.
+- **TES3MP**, for the idea of a world that lives on the server.
+- The changes in this fork were written with an AI (Claude) and tested in the game.
 
 ## License
-[![GNU GPLv3 Image](https://www.gnu.org/graphics/gplv3-127x51.png)](http://www.gnu.org/licenses/gpl-3.0.en.html)
 
-TiltedEvolution is free software: you can redistribute it and/or modify
-it under the terms of the GNU General Public License as published by
-the Free Software Foundation, either version 3 of the License, or
-(at your option) any later version.
+[GNU General Public License v3](LICENSE) or later, the same as the original. Parts with their own license keep it.
+Skyrim is a trademark of Bethesda Softworks. You need your own copy of the game.

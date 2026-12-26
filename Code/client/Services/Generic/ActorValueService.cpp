@@ -133,7 +133,11 @@ void ActorValueService::BroadcastActorValues() noexcept
         {
             if (isPlayer && i == ActorValueInfo::kDragonSouls)
                 continue;
-            
+
+            // Not made yet: a random enemy that is just being swapped has no health at all for a moment
+            if (!isPlayer && i == ActorValueInfo::kHealth && pActor->GetActorPermanentValue(i) <= 0.f)
+                continue;
+
             float newValue = pActor->GetActorValue(i);
             float oldValue = actorValuesComponent.CurrentActorValues.ActorValuesList[i];
             if (newValue != oldValue)
@@ -358,6 +362,9 @@ void ActorValueService::OnActorMaxValueChanges(const NotifyActorMaxValueChanges&
     for (const auto& [key, value] : acMessage.Values)
     {
         if (key == ActorValueInfo::kDragonSouls)
+            continue;
+
+        if (key == ActorValueInfo::kHealth && value <= 0.f)
             continue;
 
         spdlog::debug("Actor max value update, server ID: {:X}, key: {}, value: {}", acMessage.Id, key, value);

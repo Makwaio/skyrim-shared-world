@@ -1,0 +1,29 @@
+{
+  "about": "Who sounds like what. A voice is a name and how high it is: 'vera' or 'vera 0.9' (lower) or 'vera 1.1' (higher). Names: men javert marius jean charles paul george michael bill_boerst peter_yearsley stuart_bell, women alba anna azelma caro_davy cosette eponine eve fantine jane mary vera. Saved changes count from the next sentence.",
+  "npcs": {
+    "Lydia": "vera 0.97",
+    "Hulda": "caro_davy",
+    "Uthgerd the Unbroken": "eponine 0.92",
+    "Irileth": "fantine 0.94",
+    "Aela the Huntress": "alba 0.95",
+    "Farengar Secret-Fire": "peter_yearsley 1.02",
+    "Jarl Balgruuf the Greater": "bill_boerst 0.93",
+    "General Tullius": "stuart_bell 0.96",
+    "Ulfric Stormcloak": "bill_boerst 0.88",
+    "Paarthurnax": "bill_boerst 0.75"
+  },
+  "child": {"men": ["eve 1.25", "anna 1.27"], "women": ["cosette 1.25", "eve 1.28"]},
+  "guard": {"men": ["bill_boerst 0.95", "stuart_bell 0.95", "javert 0.92", "michael 0.92"], "women": ["vera 0.95", "eponine 0.96"]},
+  "Nord": {"men": ["javert 0.95", "bill_boerst", "michael 0.94", "george 0.93", "paul 0.94"], "women": ["eponine 0.97", "alba 0.97", "vera", "caro_davy", "azelma"]},
+  "Orc": {"men": ["bill_boerst 0.84", "michael 0.83", "george 0.84"], "women": ["eponine 0.86", "vera 0.86"]},
+  "Khajiit": {"men": ["javert 0.9", "peter_yearsley 0.9"], "women": ["cosette 0.93", "azelma 0.92"]},
+  "Argonian": {"men": ["jean 0.86", "marius 0.86"], "women": ["mary 0.88", "jane 0.88"]},
+  "Dark Elf": {"men": ["charles 0.93", "paul 0.92"], "women": ["fantine 0.94", "jane 0.95"]},
+  "High Elf": {"men": ["peter_yearsley 1.04", "charles 1.05"], "women": ["fantine 1.04", "anna 1.04"]},
+  "Wood Elf": {"men": ["marius 1.05", "jean 1.05"], "women": ["mary 1.05", "cosette 1.04"]},
+  "Elder": {"men": ["peter_yearsley 0.93", "stuart_bell 0.92"], "women": ["caro_davy 0.88"]},
+  "anyone": {
+    "men": ["javert", "marius", "jean", "charles", "paul", "george", "michael", "bill_boerst", "peter_yearsley", "stuart_bell"],
+    "women": ["alba", "anna", "azelma", "caro_davy", "cosette", "eponine", "eve", "fantine", "jane", "mary", "vera"]
+  }
+}

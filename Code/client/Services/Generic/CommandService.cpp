@@ -48,7 +48,7 @@ void CommandService::OnTeleportCommandResponse(const TeleportCommandResponse& ac
         if (pWorldSpace)
         {
             GridCellCoords coordinates = GridCellCoords::CalculateGridCellCoords(acMessage.Position);
-            pCell = pWorldSpace->LoadCell(coordinates.X, coordinates.Y);
+            pCell = pWorldSpace->GetCellForMove(coordinates.X, coordinates.Y);
         }
 
         if (!pCell)

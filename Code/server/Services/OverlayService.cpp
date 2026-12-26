@@ -61,6 +61,14 @@ void sendPlayerMessage(const ChatMessageType acType, const String acContent, Pla
 
 void OverlayService::HandleChatMessage(const PacketEvent<SendChatMessageRequest>& acMessage) const noexcept
 {
+    // Shared world account commands (!register, !login...) are answered privately and never broadcast
+    if (m_world.GetWorldStoreService().HandleChatCommand(acMessage.pPlayer, acMessage.Packet.ChatMessage))
+        return;
+
+    // Nobody to say it yet
+    if (!acMessage.pPlayer->GetCharacter())
+        return;
+
     auto [canceled, reason] = m_world.GetScriptService().HandleChatMessage(*acMessage.pPlayer->GetCharacter(), acMessage.Packet.ChatMessage);
     if (canceled)
         return;

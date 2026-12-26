@@ -243,6 +243,18 @@ ConsoleRegistry::ExecutionResult ConsoleRegistry::TryExecuteCommand(const Tilted
         return ExecutionResult::kFailure;
     }
 
+    if (pCommand->m_takesLine && tokenCount == 1)
+    {
+        m_out->error("{}", pCommand->m_desc);
+        return ExecutionResult::kFailure;
+    }
+    if (pCommand->m_takesLine && tokenCount > 2)
+    {
+        for (size_t i = 2; i < tokenCount; ++i)
+            tokens[1] += " " + tokens[i];
+        tokenCount = 2;
+    }
+
     // Must subtract one, since the first is the literal command.
     tokenCount -= 1;
 

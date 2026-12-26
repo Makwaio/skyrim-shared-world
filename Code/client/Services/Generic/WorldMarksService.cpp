@@ -1,0 +1,1057 @@
+#include <TiltedOnlinePCH.h>
+
+#include <Services/WorldMarksService.h>
+#include <Services/PapyrusService.h>
+#include <Services/OverlayService.h>
+#include <Services/SharedCharacter.h>
+#include <Services/SharedWorldService.h>
+#include <Services/TransportService.h>
+
+#include <Events/ActivateEvent.h>
+#include <Events/DisconnectedEvent.h>
+#include <Events/LockChangeEvent.h>
+#include <Events/UpdateEvent.h>
+
+#include <Messages/NotifyWorldMarks.h>
+#include <Messages/RequestWorldMarks.h>
+
+#include <Forms/BGSEncounterZone.h>
+#include <Components/TESFullName.h>
+#include <Forms/TESGlobal.h>
+#include <Forms/TESNPC.h>
+#include <Forms/TESObjectCELL.h>
+#include <Games/References.h>
+#include <Games/TES.h>
+#include <Interface/UI.h>
+#include <Misc/GameVM.h>
+#include <PlayerCharacter.h>
+#include <World.h>
+
+void QueueMainLoopTask(std::function<void()> aTask) noexcept;
+
+namespace
+{
+constexpr auto kCheckInterval = 500ms;
+constexpr auto kSettle = 1500ms; // a door swings, a plant is picked
+constexpr uint32_t kHarvestedFlag = 1 << 13;
+constexpr uint32_t kHarvestedChange = 1 << 21;
+constexpr uint32_t kBaseChange = 1 << 7;
+constexpr uint32_t kNoRespawnFlag = 1 << 30;
+constexpr uint32_t kNeverResets = 0xF90B1; // encounter zone of player homes
+// Numbers about one player, not about the world: vampire and werewolf, perks and their timers, followers, survival mode.
+// And the clock, which the server keeps already.
+constexpr uint32_t kOwnValues[] = {
+    0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x10C1CB, 0xAEFFA, 0x424EA, 0x424E1, 0x4B6ED, 0xCDA4A, 0xF69CF, 0xED06D, 0xED06C, 0x2BA19, 0x21CDB, 0xE0CDC,
+    0xE0C32, 0xAFB80, 0xBCC98, 0x5C84A, 0xE6806, 0x70786, 0x100F19, 0xB8EC1, 0x25D04, 0x100314A, 0x1002EE0, 0x1002EDF, 0x1002EDE, 0x1002EDD,
+    0x2014CBC, 0x201462B, 0x2014629, 0x2014628, 0x2014627, 0x200E8F7, 0x200E8D9, 0x2017E91, 0x2017E90, 0x2015FC8, 0x2014199, 0x2014198, 0x20071D5,
+    0x200693D, 0x200693C, 0x200693B, 0x200693A, 0x2006939, 0x2006938, 0x2004244, 0x20169DD, 0x20250EA, 0x20250EB, 0x20250EC, 0x203D12B, 0x203D129};
+constexpr uint32_t kConstantFlag = 1 << 6;
+constexpr auto kLeverDelay = 3s;
+constexpr auto kSpringBack = 8s;
+constexpr auto kActivator = static_cast<FormType>(24);
+constexpr auto kBook = static_cast<FormType>(27);
+constexpr auto kTree = static_cast<FormType>(38);
+constexpr auto kFlora = static_cast<FormType>(39);
+
+void SetOpen(TESObjectREFR* apDoor, bool aOpen) noexcept
+{
+    using ObjectReference = TESObjectREFR;
+    PAPYRUS_FUNCTION(void, ObjectReference, SetOpen, bool);
+    s_pSetOpen(apDoor, aOpen);
+}
+
+// Things that go into a bag when used
+bool IsItem(const TESForm* apBase) noexcept
+{
+    switch (static_cast<int>(apBase->formType))
+    {
+    case 23: // scroll
+    case 26: // armor
+    case 27: // book
+    case 30: // ingredient
+    case 31: // torch
+    case 32: // misc
+    case 41: // weapon
+    case 42: // ammo
+    case 45: // key
+    case 46: // potion, food
+    case 52: // soul gem
+        return true;
+    default: return false;
+    }
+}
+
+bool IsOpen(TESObjectREFR* apDoor) noexcept
+{
+    const auto cState = apDoor->GetOpenState();
+    return cState == TESObjectREFR::kOpen || cState == TESObjectREFR::kOpening;
+}
+
+bool IsPillar(const TESForm* apBase) noexcept
+{
+    switch (apBase->formID)
+    {
+    case 0x1717B: // RuinsPuzzlePillar01 and the others like it
+    case 0x6D38A:
+    case 0xAA8CE:
+    case 0xAB239:
+    case 0xAB23E:
+    case 0xF13AE: return true;
+    default: return false;
+    }
+}
+
+bool IsMoving(TESObjectREFR* apDoor) noexcept
+{
+    const auto cState = apDoor->GetOpenState();
+    return cState == TESObjectREFR::kOpening || cState == TESObjectREFR::kClosing;
+}
+
+// Veins of ore are damaged by their script once they're empty
+int32_t GetDamage(TESObjectREFR* apObject) noexcept
+{
+    using ObjectReference = TESObjectREFR;
+    PAPYRUS_FUNCTION(int32_t, ObjectReference, GetCurrentDestructionStage);
+    return s_pGetCurrentDestructionStage(apObject);
+}
+
+// The scripts a placed thing runs, as the game keeps them: a table from the thing to its script objects
+struct ScriptType
+{
+    uint32_t References;
+    const char* Name; // from the game's string table: the same text is the same pointer, whatever its capitals
+    ScriptType* pParent;
+};
+
+struct ScriptObject
+{
+    uint64_t Flags;
+    ScriptType* pType;
+    BSFixedString State;
+    void* pLock;
+    uint64_t Handle;
+    uint64_t References;
+    BSScript::Variable Variables[1];
+};
+static_assert(offsetof(ScriptObject, Handle) == 0x20);
+static_assert(offsetof(ScriptObject, Variables) == 0x30);
+
+struct ScriptEntry
+{
+    uint64_t Handle;
+    uint32_t Count;
+    union
+    {
+        uint64_t Single;
+        uint64_t* pMany;
+    };
+    ScriptEntry* pNext; // 0: this one is free
+};
+static_assert(sizeof(ScriptEntry) == 0x20);
+
+struct ScriptTable
+{
+    uint32_t pad0[3];
+    uint32_t Capacity;
+    uint64_t pad10[3];
+    ScriptEntry* pEntries;
+};
+static_assert(offsetof(ScriptTable, pEntries) == 0x28);
+
+// What to look at: the variable that counts how often it went off, or says it's open
+struct KnownScript
+{
+    const char* Name;
+    int32_t Variable; // -1: only its state. In a script's memory they are sorted by name
+    BSScript::Variable::Type Type;
+    bool Gate;
+};
+constexpr KnownScript kScripts[] = {
+    {"TrapLever", -2, BSScript::Variable::kEmpty, false}, // a lever, those are handled as such
+    {"TrapTriggerBase", 3, BSScript::Variable::kInteger, false}, // plates, wires, triggers of all kinds
+    {"TrapBear", -1, BSScript::Variable::kEmpty, false},
+    {"PhysicsTrap", -1, BSScript::Variable::kEmpty, false},
+    {"TrapFallingOilLampColLayer", -1, BSScript::Variable::kEmpty, false},
+    {"TrapRockfallEffects", -1, BSScript::Variable::kEmpty, false},
+    {"TrapRiggedRockfall", -1, BSScript::Variable::kEmpty, false},
+    {"TrapExplosiveGas", -1, BSScript::Variable::kEmpty, false},
+    {"NorSarcophagusTopAnim01SCRIPT", 0, BSScript::Variable::kBoolean, false}, // the lid of a coffin
+    {"default2StateActivator", -1, BSScript::Variable::kEmpty, true},
+    {"NorPortcullisSCRIPT", -1, BSScript::Variable::kEmpty, true},
+};
+
+const KnownScript* FindKnownScript(const ScriptType* apType) noexcept
+{
+    static const auto s_names = []()
+    {
+        std::array<BSFixedString, std::size(kScripts)> names;
+        for (size_t i = 0; i < names.size(); ++i)
+            names[i].Set(kScripts[i].Name);
+        return names;
+    }();
+    static TiltedPhoques::Map<const char*, const KnownScript*> s_known;
+    if (!apType || !apType->Name)
+        return nullptr;
+    if (const auto it = s_known.find(apType->Name); it != s_known.end())
+        return it->second;
+    const KnownScript* pFound = nullptr;
+    int depth = 0;
+    for (const ScriptType* pType = apType; pType && !pFound && depth < 12; pType = pType->pParent, ++depth)
+    {
+        for (size_t i = 0; i < s_names.size(); ++i)
+        {
+            if (pType->Name == s_names[i].data)
+            {
+                pFound = &kScripts[i];
+                break;
+            }
+        }
+    }
+    if (pFound && pFound->Variable == -2)
+        pFound = nullptr;
+    s_known[apType->Name] = pFound;
+    return pFound;
+}
+
+// Between two frames only. The scripts' own threads wait at the lock meanwhile, a few milliseconds.
+void ForEachScript(const std::function<void(uint32_t, const KnownScript&, ScriptObject&)>& acVisit) noexcept
+{
+    auto* pVM = GameVM::Get() ? reinterpret_cast<uint8_t*>(GameVM::Get()->virtualMachine) : nullptr;
+    auto* pPolicy = BSScript::IObjectHandlePolicy::Get();
+    PlayerCharacter* pPlayer = PlayerCharacter::Get();
+    if (!pVM || !pPolicy || !pPlayer)
+        return;
+    const uint64_t cHigh = pPolicy->GetHandleForObject(61, pPlayer) >> 32;
+    BSSpinLockGuard guard(*reinterpret_cast<BSSpinLock*>(pVM + 0x93A0));
+    const auto* pTable = reinterpret_cast<const ScriptTable*>(pVM + 0x93A8);
+    for (uint32_t i = 0; pTable->pEntries && i < pTable->Capacity; ++i)
+    {
+        const ScriptEntry& entry = pTable->pEntries[i];
+        if (!entry.pNext || entry.Handle >> 32 != cHigh || entry.Count > 64)
+            continue;
+        for (uint32_t j = 0; j < entry.Count; ++j)
+        {
+            auto* pObject = reinterpret_cast<ScriptObject*>((entry.Count > 1 ? entry.pMany[j] : entry.Single) & ~1ull);
+            if (!pObject || (pObject->Handle & 0xFFFFFFFF) != (entry.Handle & 0xFFFFFFFF))
+                continue;
+            if (const KnownScript* pKnown = FindKnownScript(pObject->pType))
+            {
+                acVisit(static_cast<uint32_t>(entry.Handle), *pKnown, *pObject);
+                break;
+            }
+        }
+    }
+}
+
+thread_local bool s_applying = false;
+
+// Those that lead somewhere else only play their animation
+bool IsPlainDoor(const TESObjectREFR* apObject) noexcept
+{
+    return apObject->baseForm && apObject->baseForm->formType == FormType::Door && !apObject->extraData.Contains(ExtraDataType::Teleport);
+}
+} // namespace
+
+void WorldMarksService::RunScript(const TESObjectREFR* apObject, const char* apFunction) noexcept
+{
+    struct NoArguments
+    {
+        virtual ~NoArguments() {}
+        virtual bool Prepare(void*) { return true; }
+    };
+    static NoArguments s_none;
+    constexpr uint32_t kReference = 61;
+
+    auto* pVM = GameVM::Get() ? GameVM::Get()->virtualMachine : nullptr;
+    auto* pPolicy = BSScript::IObjectHandlePolicy::Get();
+    if (!pVM || !pPolicy || !apObject)
+        return;
+    const uint64_t cHandle = pPolicy->GetHandleForObject(kReference, apObject);
+    pVM->SendEvent(cHandle, BSFixedString(apFunction), reinterpret_cast<BSScript::IFunctionArguments*>(&s_none));
+}
+
+bool WorldMarksService::IsApplying() noexcept
+{
+    return s_applying;
+}
+
+WorldMarksService::WorldMarksService(World& aWorld, entt::dispatcher& aDispatcher, TransportService& aTransport) noexcept
+    : m_world(aWorld)
+    , m_transport(aTransport)
+{
+    m_updateConnection = aDispatcher.sink<UpdateEvent>().connect<&WorldMarksService::OnUpdate>(this);
+    m_disconnectedConnection = aDispatcher.sink<DisconnectedEvent>().connect<&WorldMarksService::OnDisconnected>(this);
+    m_activateConnection = aDispatcher.sink<ActivateEvent>().connect<&WorldMarksService::OnActivate>(this);
+    m_lockConnection = aDispatcher.sink<LockChangeEvent>().connect<&WorldMarksService::OnLockChange>(this);
+    m_marksConnection = aDispatcher.sink<NotifyWorldMarks>().connect<&WorldMarksService::OnMarks>(this);
+}
+
+void WorldMarksService::OnDisconnected(const DisconnectedEvent&) noexcept
+{
+    m_marks.clear();
+    m_look.clear();
+    m_levers.clear();
+    m_before.clear();
+    m_rolled.clear();
+    m_values.clear();
+    m_valuesFromServer.clear();
+    m_scripts.clear();
+    m_scriptsFromServer.clear();
+    m_followers[0] = m_followers[1] = 0;
+}
+
+void WorldMarksService::Report(const TESObjectREFR* apObject, uint8_t aKind, bool aMoved) noexcept
+{
+    if (!apObject || apObject->IsTemporary() || !m_transport.IsOnline())
+        return;
+    auto& known = m_marks[apObject->formID];
+    const bool cNew = known.Kind != aKind || !known.Applied;
+    known = {aKind, true, {}, aMoved};
+    if (!cNew)
+        return;
+
+    // What went into the bag isn't in a cell any more, but it was next to the player
+    const TESObjectCELL* pCell = apObject->parentCell ? apObject->parentCell : PlayerCharacter::Get()->parentCell;
+    WorldMark mark{};
+    if (!m_world.GetModSystem().GetServerModId(apObject->formID, mark.Id))
+        return;
+    mark.Kind = aKind;
+    mark.Turns = aMoved ? 1 : 0;
+    mark.Interior = pCell && !pCell->worldspace;
+    mark.Keep = (apObject->flags & kNoRespawnFlag) != 0 || (pCell && pCell->loadedCellData && pCell->loadedCellData->encounterZone && pCell->loadedCellData->encounterZone->formID == kNeverResets);
+    RequestWorldMarks request{};
+    request.Marks.push_back(mark);
+    m_transport.Send(request);
+    spdlog::info("Shared world: thing {:X} is now {}", apObject->formID, aKind);
+}
+
+void WorldMarksService::OnBookOpened(uint32_t aFormId) noexcept
+{
+    if (m_transport.IsOnline())
+        m_look[aFormId] = std::chrono::steady_clock::now();
+}
+
+void WorldMarksService::OnActivate(const ActivateEvent& acEvent) noexcept
+{
+    if (!m_transport.IsOnline() || !acEvent.pObject || !acEvent.pObject->baseForm || acEvent.pObject->IsTemporary())
+        return;
+    const auto cType = acEvent.pObject->baseForm->formType;
+    const auto cNow = std::chrono::steady_clock::now();
+    const uint32_t cFormId = acEvent.pObject->formID;
+    if (cType == kActivator && IsPillar(acEvent.pObject->baseForm))
+    {
+        auto& pillar = m_pillars[cFormId];
+        if (!pillar.Known)
+        {
+            pillar.Known = true;
+            pillar.Open = acEvent.PreActivationOpenState == TESObjectREFR::kOpen || acEvent.PreActivationOpenState == TESObjectREFR::kOpening;
+        }
+        if (acEvent.pActivator == PlayerCharacter::Get())
+            pillar.Used = cNow;
+        return;
+    }
+    if (acEvent.pActivator == PlayerCharacter::Get())
+    {
+        m_lastActivated = cFormId;
+        m_lastActivatedAt = cNow;
+        // Things are in the bag right away. Seen soon, or it's forgotten when the player goes through a door next.
+        if (IsItem(acEvent.pObject->baseForm))
+            m_look[cFormId] = cNow - kSettle + 200ms;
+        // A door says where it's going right away, the player may be out of here before it's there
+        else if (IsPlainDoor(acEvent.pObject))
+            m_look[cFormId] = cNow - kSettle + 400ms;
+        else if (cType == kTree || cType == kFlora)
+            m_look[cFormId] = cNow;
+        else if (cType == kActivator)
+        {
+            const TESObjectCELL* pCell = acEvent.pObject->parentCell;
+            const bool cInterior = pCell && !pCell->worldspace;
+            if (acEvent.PreActivationOpenState != TESObjectREFR::kNone)
+                m_levers.emplace(cFormId, acEvent.PreActivationOpenState == TESObjectREFR::kOpen || acEvent.PreActivationOpenState == TESObjectREFR::kOpening);
+            else if (!cInterior)
+                return;
+            m_look[cFormId] = cNow;
+            // A button jumps back, and nothing about it says it was used. What it moved does.
+            if (cInterior && !m_before.count(cFormId))
+            {
+                auto& before = m_before[cFormId];
+                Vector<FormType> types;
+                types.push_back(FormType::Door);
+                types.push_back(kActivator);
+                for (TESObjectREFR* pRef : acEvent.pObject->parentCell->GetRefsByFormTypes(types))
+                {
+                    if (pRef == acEvent.pObject || pRef->IsTemporary() || pRef->IsDisabled() || pRef->IsDeleted() || !pRef->GetNiNode() || IsPillar(pRef->baseForm) || IsMoving(pRef))
+                        continue;
+                    if (pRef->baseForm->formType == FormType::Door ? IsPlainDoor(pRef) : pRef->GetOpenState() != TESObjectREFR::kNone)
+                        before.push_back({pRef->formID, IsOpen(pRef)});
+                }
+            }
+        }
+    }
+    // One of this game's NPCs going through a door that a player had used
+    else if (cType == FormType::Door && m_marks.count(cFormId))
+        m_look[cFormId] = cNow;
+}
+
+// Unlocked by the player, with a key or a pick. Not by the time of day or an NPC's routine.
+void WorldMarksService::OnLockChange(const LockChangeEvent& acEvent) noexcept
+{
+    const auto* pObject = Cast<TESObjectREFR>(TESForm::GetById(acEvent.FormId));
+    if (acEvent.IsLocked || !pObject || !pObject->baseForm || pObject->baseForm->formType != FormType::Door || m_lastActivated != acEvent.FormId)
+        return;
+    const auto cNow = std::chrono::steady_clock::now();
+    if (cNow - m_lastActivatedAt < 1s || cNow - m_lastLockpicking < 2s)
+        Report(pObject, WorldMark::kUnlocked);
+}
+
+void WorldMarksService::OnMarks(const NotifyWorldMarks& acMessage) noexcept
+{
+    for (const auto& mark : acMessage.Marks)
+    {
+        const uint32_t cFormId = m_world.GetModSystem().GetGameId(mark.Id);
+        if (cFormId && mark.Kind == WorldMark::kDismissed)
+            LetGo(cFormId);
+        else if (cFormId && mark.Kind == WorldMark::kScript)
+            m_scriptsFromServer[cFormId] = {mark.State.c_str(), mark.Value};
+        else if (cFormId && mark.Kind == WorldMark::kValue)
+            m_valuesFromServer[cFormId] = mark.Value;
+        else if (cFormId && (mark.Kind == WorldMark::kTurned || mark.Kind == WorldMark::kTurnedBefore))
+        {
+            const bool cNew = !m_pillars.count(cFormId);
+            auto& pillar = m_pillars[cFormId];
+            pillar.Wanted = mark.Turns;
+            pillar.WantedAt = std::chrono::steady_clock::now();
+            if (cNew && mark.Kind == WorldMark::kTurnedBefore)
+                pillar.Turns = mark.Turns;
+        }
+        else if (cFormId && mark.Kind == WorldMark::kRolled)
+        {
+            const uint32_t cBase = mark.Base ? m_world.GetModSystem().GetGameId(mark.Base) : 0;
+            if (cBase)
+                m_rolled[cFormId] = cBase;
+            else
+                m_rolled.erase(cFormId);
+        }
+        else if (cFormId)
+            m_marks[cFormId] = {mark.Kind, false, {}, mark.Turns == 1};
+    }
+    spdlog::info("Shared world: {} things changed by others", acMessage.Marks.size());
+}
+
+// A plate that was stepped on, a trap that fell, a coffin somebody climbed out of: only their scripts know. Whoever comes
+// later found them all untouched. The same for gates that a trigger or a fight opens and closes.
+void WorldMarksService::UpdateScripts() noexcept
+{
+    const auto cNow = std::chrono::steady_clock::now();
+    if (cNow - m_lastScripts < 2s || !m_world.ctx().at<SharedWorldService>().IsPlaying())
+        return;
+    m_lastScripts = cNow;
+    QueueMainLoopTask([this, cNow]() {
+        if (!m_transport.IsOnline() || SharedCharacter::IsLoadingScreenUp())
+            return;
+        std::vector<std::pair<uint32_t, bool>> gates;
+        std::vector<std::pair<uint32_t, const char*>> animations;
+        RequestWorldMarks request{};
+        ForEachScript([&](uint32_t aFormId, const KnownScript& acKnown, ScriptObject& aObject) {
+            if (aFormId >= 0xFF000000)
+                return;
+            auto* pObject = Cast<TESObjectREFR>(TESForm::GetById(aFormId));
+            if (!pObject || !pObject->baseForm || !pObject->parentCell || !pObject->parentCell->IsAttached() || pObject->IsDisabled() || pObject->IsDeleted())
+                return;
+            if (acKnown.Gate)
+            {
+                if (!pObject->parentCell->worldspace && pObject->GetNiNode() && !IsMoving(pObject))
+                    gates.push_back({aFormId, IsOpen(pObject)});
+                return;
+            }
+            m_marks.erase(aFormId); // plates were taken for levers before version -map13
+            BSScript::Variable* pVariable = acKnown.Variable >= 0 && aObject.Variables[acKnown.Variable].type == acKnown.Type ? &aObject.Variables[acKnown.Variable] : nullptr;
+            const std::string cState = aObject.State.data ? aObject.State.data : "";
+            const float cCount = !pVariable ? 0.f : acKnown.Type == BSScript::Variable::kBoolean ? (pVariable->data.b ? 1.f : 0.f) : static_cast<float>(pVariable->data.i);
+            const auto [it, cNew] = m_scripts.try_emplace(aFormId);
+            auto& script = it->second;
+            if (cNew || cNow - script.Seen > 5s) // its place just loaded
+                script = {cState, cState, cCount, cCount, cNow, cNow};
+            script.Seen = cNow;
+            if (script.State != cState || script.Count != cCount)
+            {
+                script.State = cState;
+                script.Count = cCount;
+                script.Since = cNow;
+                return;
+            }
+            if (cNow - script.Since < 5s)
+                return;
+            if (const auto wanted = m_scriptsFromServer.find(aFormId); wanted != m_scriptsFromServer.end())
+            {
+                const auto [state, count] = wanted->second;
+                m_scriptsFromServer.erase(wanted);
+                const bool cSame = _stricmp(state.c_str(), cState.c_str()) == 0 && count == cCount;
+                // Unless something happened to it here in the meantime, that's newer
+                if (cSame || (script.Known == script.State && script.KnownCount == script.Count))
+                {
+                    if (!cSame)
+                    {
+                        aObject.State.Set(state.c_str());
+                        if (pVariable && acKnown.Type == BSScript::Variable::kBoolean)
+                            pVariable->data.b = count != 0.f;
+                        else if (pVariable)
+                            pVariable->data.i = static_cast<int32_t>(count);
+                        if (_stricmp(aObject.pType->Name, "TrapBear") == 0)
+                            animations.push_back({aFormId, _stricmp(state.c_str(), "Open") == 0 ? "StartOpen" : "Trigger01"});
+                        else if (_stricmp(aObject.pType->Name, "Tripwire") == 0 && _stricmp(state.c_str(), "DoNothing") == 0)
+                            animations.push_back({aFormId, "Trigger"});
+                        else if (acKnown.Type == BSScript::Variable::kBoolean)
+                            animations.push_back({aFormId, count != 0.f ? "OpenStart" : "SnapClosed"});
+                        spdlog::info("Shared world: {} {:X} goes from '{}' {} to '{}' {}", aObject.pType->Name, aFormId, cState, cCount, state, count);
+                    }
+                    script.Known = script.State = state;
+                    script.KnownCount = script.Count = count;
+                    return;
+                }
+            }
+            if (script.Known == script.State && script.KnownCount == script.Count)
+                return;
+            script.Known = script.State;
+            script.KnownCount = script.Count;
+            WorldMark mark{};
+            if (!m_world.GetModSystem().GetServerModId(aFormId, mark.Id))
+                return;
+            mark.Kind = WorldMark::kScript;
+            mark.State = script.State.c_str();
+            mark.Value = script.Count;
+            mark.Interior = !pObject->parentCell->worldspace;
+            mark.Keep = (pObject->flags & kNoRespawnFlag) != 0;
+            request.Marks.push_back(mark);
+            spdlog::info("Shared world: {} {:X} is now '{}' {}", aObject.pType->Name, aFormId, script.State, script.Count);
+        });
+        if (!request.Marks.empty())
+            m_transport.Send(request);
+        for (const auto& [formId, pName] : animations)
+        {
+            auto* pObject = Cast<TESObjectREFR>(TESForm::GetById(formId));
+            if (pObject && pObject->GetNiNode())
+            {
+                BSFixedString name(pName);
+                pObject->PlayAnimation(&name);
+            }
+        }
+        for (const auto& [formId, isOpen] : gates)
+        {
+            const auto [it, cNew] = m_scripts.try_emplace(formId);
+            auto& gate = it->second;
+            const float cOpen = isOpen ? 1.f : 0.f;
+            if (cNew || cNow - gate.Seen > 5s)
+                gate = {"", "", cOpen, cOpen, cNow, cNow, true};
+            gate.Seen = cNow;
+            if (gate.Count != cOpen)
+            {
+                gate.Count = cOpen;
+                gate.Since = cNow;
+            }
+            // Long enough for the player's own levers and buttons to be dealt with first
+            else if (gate.Count != gate.KnownCount && cNow - gate.Since >= kSpringBack + 4s)
+            {
+                const auto mark = m_marks.find(formId);
+                if (mark != m_marks.end() && !mark->second.Applied)
+                    continue;
+                gate.KnownCount = gate.Count;
+                Report(Cast<TESObjectREFR>(TESForm::GetById(formId)), isOpen ? WorldMark::kOpen : WorldMark::kClosed, true);
+            }
+        }
+    });
+}
+
+bool WorldMarksService::IsScripted(uint32_t aFormId) const noexcept
+{
+    const auto it = m_scripts.find(aFormId);
+    return it != m_scripts.end() && !it->second.Gate;
+}
+
+std::string WorldMarksService::DescribeScripts() noexcept
+{
+    std::string text;
+    ForEachScript([&](uint32_t aFormId, const KnownScript& acKnown, ScriptObject& aObject) {
+        const auto* pObject = Cast<TESObjectREFR>(TESForm::GetById(aFormId));
+        const auto& variable = aObject.Variables[std::max(acKnown.Variable, 0)];
+        text += fmt::format("{:08X} {} '{}' type {} value {} {}\n", aFormId, aObject.pType->Name, aObject.State.data ? aObject.State.data : "", static_cast<uint64_t>(variable.type), variable.data.i, pObject && pObject->parentCell && pObject->parentCell->IsAttached() ? "here" : "");
+    });
+    return text;
+}
+
+// Quests count with global variables: tusks brought, favors done in a town. The scripts run in every game, but a game that
+// missed one, or counted twice, would be off for good. The server keeps them all and the last change counts for everyone.
+void WorldMarksService::UpdateValues() noexcept
+{
+    const auto cNow = std::chrono::steady_clock::now();
+    if (cNow - m_lastValues < 1s || !m_world.ctx().at<SharedWorldService>().IsPlaying())
+        return;
+    m_lastValues = cNow;
+    RequestWorldMarks request{};
+    const Mod* pSurvival = ModManager::Get()->GetByName("ccqdrsse001-survivalmode.esl");
+    for (TESGlobal* pGlobal : ModManager::Get()->globals)
+    {
+        if (!pGlobal || (pGlobal->flags & kConstantFlag) || pGlobal->IsTemporary() || std::find(std::begin(kOwnValues), std::end(kOwnValues), pGlobal->formID) != std::end(kOwnValues))
+            continue;
+        if (pSurvival && pSurvival->IsLoaded() && (pGlobal->formID & (pSurvival->IsLite() ? 0xFFFFF000 : 0xFF000000)) == pSurvival->GetFormId(0))
+            continue;
+        const auto [it, cNew] = m_values.try_emplace(pGlobal->formID, Value{pGlobal->f, pGlobal->f, cNow});
+        auto& value = it->second;
+        if (const auto wanted = m_valuesFromServer.find(pGlobal->formID); wanted != m_valuesFromServer.end())
+        {
+            if (pGlobal->f != wanted->second)
+            {
+                spdlog::info("Shared world: number {:X} goes from {} to {}", pGlobal->formID, pGlobal->f, wanted->second);
+                pGlobal->f = wanted->second;
+                pGlobal->MarkChanged(2);
+            }
+            value = {wanted->second, wanted->second, cNow};
+            m_valuesFromServer.erase(wanted);
+        }
+        if (pGlobal->f != value.Changed)
+        {
+            value.Changed = pGlobal->f;
+            value.Since = cNow;
+        }
+        else if (value.Changed != value.Known && cNow - value.Since >= 3s)
+        {
+            value.Known = value.Changed;
+            WorldMark mark{};
+            mark.Kind = WorldMark::kValue;
+            mark.Value = value.Known;
+            if (m_world.GetModSystem().GetServerModId(pGlobal->formID, mark.Id))
+                request.Marks.push_back(mark);
+            spdlog::info("Shared world: number {:X} is now {}", pGlobal->formID, value.Known);
+        }
+    }
+    m_valuesFromServer.clear();
+    if (!request.Marks.empty())
+        m_transport.Send(request);
+}
+
+// A potion on a shelf that's "some potion" to the game becomes another one in every game. The first player to see it
+// decides which one it is.
+void WorldMarksService::UpdateRolled() noexcept
+{
+    const auto cNow = std::chrono::steady_clock::now();
+    if (cNow - m_lastRolled < 500ms || !m_world.ctx().at<SharedWorldService>().IsPlaying())
+        return;
+    m_lastRolled = cNow;
+    QueueMainLoopTask([this, cTurn = m_nextCell++]() {
+        TES* pTES = TES::Get();
+        PlayerCharacter* pPlayer = PlayerCharacter::Get();
+        if (!pTES || !pPlayer || !pPlayer->parentCell)
+            return;
+        TESObjectCELL* pCell = pPlayer->parentCell;
+        const bool cInterior = !pCell->worldspace;
+        // Outdoors one of the cells around at a time, and the own one every other time
+        if (!cInterior && (cTurn & 1) && pTES->cells && pTES->cells->arr && pTES->cells->dimension)
+            pCell = pTES->cells->arr[(cTurn / 2) % (pTES->cells->dimension * pTES->cells->dimension)];
+        if (!pCell || !pCell->IsAttached())
+            return;
+        Vector<std::pair<uint32_t, uint32_t>> loaded;
+        Vector<FormType> types;
+        for (const int cType : {23, 26, 27, 30, 32, 41, 42, 46, 52})
+            types.push_back(static_cast<FormType>(cType));
+        for (const TESObjectREFR* pRef : pCell->GetRefsByFormTypes(types))
+        {
+            if (!pRef->IsTemporary() && !pRef->baseForm->IsTemporary() && !pRef->IsDisabled() && !pRef->IsDeleted() && pRef->extraData.Contains(ExtraDataType::LeveledItemBase) && !pRef->extraData.Contains(ExtraDataType::AliasInstanceArray))
+                loaded.push_back({pRef->formID, pRef->baseForm->formID});
+        }
+        Vector<uint32_t> empty;
+        Vector<FormType> activators;
+        activators.push_back(kActivator);
+        for (TESObjectREFR* pRef : pCell->GetRefsByFormTypes(activators))
+        {
+            if (!pRef->IsTemporary() && !pRef->IsDisabled() && !pRef->IsDeleted() && GetDamage(pRef) > 0)
+                empty.push_back(pRef->formID);
+        }
+        if (!empty.empty())
+            World::Get().GetRunner().Queue([this, empty]() {
+                for (const uint32_t cFormId : empty)
+                {
+                    // Not while it's about to be filled up again
+                    const auto it = m_marks.find(cFormId);
+                    if (it != m_marks.end() && (it->second.Kind == WorldMark::kMined || !it->second.Applied || std::chrono::steady_clock::now() - it->second.Due < 10s))
+                        continue;
+                    Report(Cast<TESObjectREFR>(TESForm::GetById(cFormId)), WorldMark::kMined);
+                }
+            });
+        if (!loaded.empty())
+            World::Get().GetRunner().Queue([this, loaded, cInterior]() { CompareRolled(loaded, cInterior); });
+    });
+}
+
+void WorldMarksService::CompareRolled(const Vector<std::pair<uint32_t, uint32_t>>& acLoaded, bool aInterior) noexcept
+{
+    if (!m_transport.IsOnline())
+        return;
+    const auto& modSystem = m_world.GetModSystem();
+    RequestWorldMarks request{};
+    for (const auto& [formId, baseId] : acLoaded)
+    {
+        const auto it = m_rolled.find(formId);
+        if (it != m_rolled.end() && it->second == baseId)
+            continue;
+        if (const auto markIt = m_marks.find(formId); markIt != m_marks.end() && markIt->second.Kind == WorldMark::kTaken)
+            continue; // about to be gone here too
+        if (it == m_rolled.end())
+        {
+            m_rolled[formId] = baseId;
+            WorldMark mark{};
+            mark.Kind = WorldMark::kRolled;
+            mark.Interior = aInterior;
+            if (const auto* pObject = Cast<TESObjectREFR>(TESForm::GetById(formId)))
+                mark.Keep = (pObject->flags & kNoRespawnFlag) != 0;
+            if (modSystem.GetServerModId(formId, mark.Id) && modSystem.GetServerModId(baseId, mark.Base))
+                request.Marks.push_back(mark);
+            continue;
+        }
+        QueueMainLoopTask([cFormId = formId, cBase = it->second]() {
+            auto* pObject = Cast<TESObjectREFR>(TESForm::GetById(cFormId));
+            auto* pBase = Cast<TESBoundObject>(TESForm::GetById(cBase));
+            if (!pObject || !pBase || !pObject->parentCell || pObject->IsDisabled() || pObject->IsDeleted())
+                return;
+            spdlog::info("Shared world: {:X} is {:X} here and {:X} for the others, changing it", cFormId, pObject->baseForm ? pObject->baseForm->formID : 0, cBase);
+            pObject->SetObjectReference(pBase);
+            pObject->MarkChanged(kBaseChange);
+            pObject->DisableImpl();
+            pObject->EnableImpl();
+        });
+    }
+    if (!request.Marks.empty())
+        m_transport.Send(request);
+}
+
+void WorldMarksService::UpdatePillars() noexcept
+{
+    const auto cNow = std::chrono::steady_clock::now();
+    for (auto& [formId, pillar] : m_pillars)
+    {
+        auto* pObject = Cast<TESObjectREFR>(TESForm::GetById(formId));
+        if (!pObject || !pObject->baseForm || !pObject->parentCell || !pObject->parentCell->IsAttached() || !pObject->GetNiNode())
+        {
+            pillar.Known = false;
+            pillar.Loaded = {};
+            continue;
+        }
+        if (pillar.Loaded == TimePoint{})
+            pillar.Loaded = cNow;
+        const bool cOpen = IsOpen(pObject);
+        if (!pillar.Known)
+        {
+            pillar.Known = true;
+            pillar.Open = cOpen;
+        }
+        if (cOpen != pillar.Open)
+        {
+            pillar.Open = cOpen;
+            pillar.Turns = (pillar.Turns + 1) % 3;
+            pillar.LastTurn = cNow;
+            if (cNow - pillar.Used < 3s)
+            {
+                pillar.Used = {};
+                pillar.Wanted = pillar.Turns;
+                pillar.WantedAt = cNow;
+                WorldMark mark{};
+                mark.Kind = WorldMark::kTurned;
+                mark.Interior = !pObject->parentCell->worldspace;
+                RequestWorldMarks request{};
+                if (m_world.GetModSystem().GetServerModId(formId, mark.Id))
+                {
+                    request.Marks.push_back(mark);
+                    m_transport.Send(request);
+                }
+                spdlog::info("Shared world: pillar {:X} turned, {} now", formId, pillar.Turns);
+            }
+            continue;
+        }
+        if (pillar.Turns == pillar.Wanted || cNow - pillar.LastTurn < 5s || cNow - pillar.WantedAt < 5s || cNow - pillar.Loaded < kLeverDelay)
+            continue;
+        pillar.LastTurn = cNow; // it says so itself once it moves, above
+        spdlog::info("Shared world: pillar {:X} is on {} here and on {} for the others, turning it", formId, pillar.Turns, pillar.Wanted);
+        QueueMainLoopTask([cFormId = formId]() {
+            auto* pLoaded = Cast<TESObjectREFR>(TESForm::GetById(cFormId));
+            if (!pLoaded || !pLoaded->baseForm || !pLoaded->parentCell)
+                return;
+            s_applying = true;
+            pLoaded->Activate(PlayerCharacter::Get(), 0, nullptr, 1, 0);
+            s_applying = false;
+        });
+    }
+}
+
+// Hired, or let go: the server knows who is whose, so no two players have the same one behind them
+void WorldMarksService::UpdateFollowers() noexcept
+{
+    if (!m_world.ctx().at<SharedWorldService>().IsPlaying())
+        return;
+    SharedCharacter::TakeBackGifts();
+    RequestWorldMarks request{};
+    for (uint32_t slot = 0; slot < 2; ++slot)
+    {
+        const uint32_t cFollower = SharedCharacter::GetFollower(slot);
+        if (cFollower == m_followers[slot])
+            continue;
+        WorldMark mark{};
+        if (m_followers[slot] && m_world.GetModSystem().GetServerModId(m_followers[slot], mark.Id))
+        {
+            mark.Kind = WorldMark::kDismissed;
+            request.Marks.push_back(mark);
+        }
+        if (cFollower && m_world.GetModSystem().GetServerModId(cFollower, mark.Id))
+        {
+            mark.Kind = WorldMark::kHired;
+            request.Marks.push_back(mark);
+        }
+        m_followers[slot] = cFollower;
+    }
+    if (!request.Marks.empty())
+        m_transport.Send(request);
+}
+
+void WorldMarksService::LetGo(uint32_t aFormId) noexcept
+{
+    SharedCharacter::Data keep{};
+    bool mine = false;
+    for (uint32_t slot = 0; slot < 2; ++slot)
+    {
+        const uint32_t cFollower = SharedCharacter::GetFollower(slot);
+        mine |= cFollower == aFormId;
+        keep.Followers[slot] = m_followers[slot] = cFollower == aFormId ? 0 : cFollower;
+    }
+    if (!mine)
+        return;
+    SharedCharacter::ApplyFollowers(keep);
+    const auto* pActor = Cast<TESObjectREFR>(TESForm::GetById(aFormId));
+    const auto* pName = pActor ? Cast<TESFullName>(pActor->baseForm) : nullptr;
+    m_world.GetOverlayService().SendSystemMessage(fmt::format("{} already follows another player.", pName && pName->value.AsAscii() ? pName->value.AsAscii() : "This follower"));
+}
+
+void WorldMarksService::ReportMoved(uint32_t aButton, bool aSprangBack) noexcept
+{
+    const auto it = m_before.find(aButton);
+    if (it == m_before.end())
+        return;
+    for (const auto& [formId, wasOpen] : it->second)
+    {
+        auto* pObject = Cast<TESObjectREFR>(TESForm::GetById(formId));
+        if (!pObject || !pObject->baseForm || !pObject->parentCell || !pObject->GetNiNode() || IsMoving(pObject) || IsOpen(pObject) == wasOpen || m_look.count(formId))
+            continue;
+        // A lever that stays moves it in the other games as well, once it's pulled there
+        if (aSprangBack || m_marks.count(formId))
+            Report(pObject, IsOpen(pObject) ? WorldMark::kOpen : WorldMark::kClosed, true);
+    }
+    m_before.erase(it);
+}
+
+// What became of something this player just used
+void WorldMarksService::Look(uint32_t aFormId) noexcept
+{
+    auto* pObject = Cast<TESObjectREFR>(TESForm::GetById(aFormId));
+    if (!pObject || !pObject->baseForm)
+        return;
+    if (pObject->baseForm->formType == FormType::Door)
+    {
+        // Left behind already. A door that isn't there says it's closed.
+        if (pObject->parentCell && pObject->parentCell->IsAttached())
+            Report(pObject, IsOpen(pObject) ? WorldMark::kOpen : WorldMark::kClosed);
+    }
+    else if (pObject->baseForm->formType == kActivator)
+    {
+        // Only those that stay the way they were put. A button jumps back.
+        const auto cBefore = m_levers.find(aFormId);
+        const bool cStayed = !IsScripted(aFormId) && cBefore != m_levers.end() && cBefore->second != IsOpen(pObject);
+        if (cStayed)
+            Report(pObject, IsOpen(pObject) ? WorldMark::kOpen : WorldMark::kClosed);
+        m_levers.erase(aFormId);
+        ReportMoved(aFormId, !cStayed);
+    }
+    else if (IsItem(pObject->baseForm))
+    {
+        // Books are read first, and put back or taken later
+        if (pObject->IsDeleted() || pObject->IsDisabled() || !pObject->parentCell)
+            Report(pObject, WorldMark::kTaken);
+    }
+    else if (pObject->flags & kHarvestedFlag)
+        Report(pObject, WorldMark::kHarvested);
+}
+
+void WorldMarksService::Apply(TESObjectREFR* apObject, uint8_t aKind, bool aAgain, bool aMoved) noexcept
+{
+    const auto cType = apObject->baseForm->formType;
+    const auto cSetHarvested = [apObject](bool aHarvested)
+    {
+        if (((apObject->flags & kHarvestedFlag) != 0) == aHarvested)
+            return;
+        if (aHarvested)
+            apObject->flags |= kHarvestedFlag;
+        else
+            apObject->flags &= ~kHarvestedFlag;
+        apObject->MarkChanged(kHarvestedChange);
+        if (!apObject->IsDisabled()) // the model is picked when it's built
+        {
+            apObject->DisableImpl();
+            apObject->EnableImpl();
+        }
+    };
+    switch (aKind)
+    {
+    case WorldMark::kTaken:
+        // Not deleted: the game may still want to know it, for a quest
+        if (!apObject->IsDisabled() && !apObject->IsDeleted())
+            aAgain ? apObject->DisableImpl() : apObject->Disable();
+        break;
+    case WorldMark::kHarvested:
+        cSetHarvested(true);
+        break;
+    case WorldMark::kMined:
+        // What the vein's own script does when nothing is left. It also remembers how much there was, so it has to do it itself.
+        if (cType == kActivator && GetDamage(apObject) <= 0)
+        {
+            RunScript(apObject, "depleteOreDueToFailure");
+            spdlog::info("Shared world: vein {:X} was mined empty by someone else", apObject->formID);
+        }
+        break;
+    case WorldMark::kBack:
+        if (cType == kTree || cType == kFlora)
+            cSetHarvested(false);
+        else if (cType == kActivator)
+        {
+            if (GetDamage(apObject) > 0)
+                RunScript(apObject, "onReset");
+        }
+        else if (cType != FormType::Door && apObject->IsDisabled() && !apObject->IsDeleted())
+        {
+            apObject->EnableImpl();
+        }
+        break;
+    case WorldMark::kUnlocked:
+    case WorldMark::kOpen:
+    case WorldMark::kClosed:
+        if (cType == kActivator && IsOpen(apObject) != (aKind == WorldMark::kOpen))
+        {
+            // Pulling it also moves what hangs on it: a bridge, a gate
+            s_applying = true;
+            // Many gates don't listen to a player
+            apObject->Activate(aMoved ? apObject : PlayerCharacter::Get(), 0, nullptr, 1, 0);
+            s_applying = false;
+            spdlog::info("Shared world: lever {:X} was used by someone else, doing it here too", apObject->formID);
+        }
+        if (cType != FormType::Door)
+            break;
+        if (Lock* pLock = apObject->GetLock(); pLock && pLock->IsLocked())
+        {
+            pLock->SetLock(false);
+            apObject->LockChange();
+        }
+        if (aKind != WorldMark::kUnlocked && IsPlainDoor(apObject) && IsOpen(apObject) != (aKind == WorldMark::kOpen))
+            SetOpen(apObject, aKind == WorldMark::kOpen);
+        break;
+    default: break;
+    }
+}
+
+void WorldMarksService::OnUpdate(const UpdateEvent&) noexcept
+{
+    const auto cNow = std::chrono::steady_clock::now();
+    if (cNow - m_lastCheck < kCheckInterval)
+        return;
+    m_lastCheck = cNow;
+    if (UI::Get() && UI::Get()->GetMenuOpen(BSFixedString("Lockpicking Menu")))
+        m_lastLockpicking = cNow;
+    if (!m_transport.IsOnline() || SharedCharacter::IsLoadingScreenUp())
+        return;
+    UpdateFollowers();
+    UpdatePillars();
+    UpdateRolled();
+    UpdateValues();
+    UpdateScripts();
+    // Still reading: whether the book is taken is decided at the end
+    if (UI::Get() && UI::Get()->GetMenuOpen(BSFixedString("Book Menu")))
+    {
+        for (auto& [formId, at] : m_look)
+        {
+            const auto* pObject = Cast<TESObjectREFR>(TESForm::GetById(formId));
+            if (pObject && pObject->baseForm && pObject->baseForm->formType == kBook && !pObject->IsDeleted())
+                at = cNow;
+        }
+    }
+
+    for (auto it = m_look.begin(); it != m_look.end();)
+    {
+        if (cNow - it->second < kSettle)
+        {
+            ++it;
+            continue;
+        }
+        auto* pObject = Cast<TESObjectREFR>(TESForm::GetById(it->first));
+        if (pObject && pObject->baseForm && (pObject->baseForm->formType == kActivator || pObject->baseForm->formType == FormType::Door) && IsMoving(pObject) && cNow - it->second < 10s)
+        {
+            if (pObject->baseForm->formType == FormType::Door)
+                Look(it->first);
+            ++it;
+            continue;
+        }
+        // Turning pillars and levers that spring back say they're open for as long as they move. Taken for a lever that
+        // stays, the later player's pillar turned once more each time the place loaded.
+        if (pObject && pObject->baseForm && pObject->baseForm->formType == kActivator && cNow - it->second < kSpringBack)
+        {
+            ++it;
+            continue;
+        }
+        Look(it->first);
+        it = m_look.erase(it);
+    }
+
+    for (auto& [formId, mark] : m_marks)
+    {
+        auto* pObject = Cast<TESObjectREFR>(TESForm::GetById(formId));
+        const bool cLoaded = pObject && pObject->parentCell && pObject->parentCell->IsAttached();
+        if (!cLoaded)
+        {
+            mark.Applied = false; // again when it loads the next time
+            mark.Due = {};
+        }
+        // Something brought it back, like the change to what it is for the others. Or it never went: the script way of
+        // disabling refuses things that come and go together with another one.
+        else if (mark.Applied && mark.Kind == WorldMark::kTaken && !m_look.count(formId) && !pObject->IsDisabled() && !pObject->IsDeleted() && cNow - mark.Due > 2s)
+        {
+            mark.Due = cNow;
+            QueueMainLoopTask([cFormId = formId]() {
+                auto* pLoaded = Cast<TESObjectREFR>(TESForm::GetById(cFormId));
+                if (pLoaded && pLoaded->baseForm && pLoaded->parentCell)
+                    Apply(pLoaded, WorldMark::kTaken, true);
+            });
+        }
+        else if (!mark.Applied && !m_look.count(formId) && pObject->baseForm && ((pObject->baseForm->formType != FormType::Door && pObject->baseForm->formType != kActivator) || pObject->GetNiNode()))
+        {
+            if (IsPillar(pObject->baseForm))
+            {
+                mark.Applied = true; // from version -map6, which took them for levers
+                continue;
+            }
+            if (pObject->baseForm->formType == kActivator)
+            {
+                if (mark.Due == TimePoint{})
+                    mark.Due = cNow + kLeverDelay + (mark.Moved ? kSpringBack + 2s : 0s);
+                if (cNow < mark.Due)
+                    continue;
+                // First the pillars, then the lever that checks them
+                if (std::any_of(m_pillars.begin(), m_pillars.end(), [](const auto& acPillar) { return acPillar.second.Loaded != TimePoint{} && acPillar.second.Turns != acPillar.second.Wanted; }))
+                {
+                    mark.Due = cNow + kLeverDelay;
+                    continue;
+                }
+            }
+            mark.Applied = true;
+            mark.Due = cNow;
+            // Between two frames: this runs on another thread, while the game may be drawing
+            QueueMainLoopTask([cFormId = formId, cKind = mark.Kind, cMoved = mark.Moved]() {
+                auto* pLoaded = Cast<TESObjectREFR>(TESForm::GetById(cFormId));
+                if (pLoaded && pLoaded->baseForm && pLoaded->parentCell)
+                    Apply(pLoaded, cKind, false, cMoved);
+            });
+        }
+    }
+}

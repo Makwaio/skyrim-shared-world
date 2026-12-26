@@ -1,6 +1,7 @@
 #include <Services/ObjectService.h>
 
 #include <World.h>
+#include <Services/PapyrusService.h>
 #include <Events/DisconnectedEvent.h>
 #include <Events/UpdateEvent.h>
 #include <Events/CellChangeEvent.h>
@@ -30,6 +31,7 @@ ObjectService::ObjectService(World& aWorld, entt::dispatcher& aDispatcher, Trans
     : m_world(aWorld)
     , m_transport(aTransport)
 {
+    m_updateConnection = aDispatcher.sink<UpdateEvent>().connect<&ObjectService::OnUpdate>(this);
     m_disconnectedConnection = aDispatcher.sink<DisconnectedEvent>().connect<&ObjectService::OnDisconnected>(this);
     m_cellChangeConnection = aDispatcher.sink<CellChangeEvent>().connect<&ObjectService::OnCellChange>(this);
     m_onActivateConnection = aDispatcher.sink<ActivateEvent>().connect<&ObjectService::OnActivate>(this);
@@ -110,7 +112,11 @@ bool ShouldSyncObject(const TESObjectREFR* apObject, const Set<const TESObjectRE
 
 void ObjectService::OnDisconnected(const DisconnectedEvent&) noexcept
 {
-    // TODO(cosideci): clear object components
+    // The server hands out new ids after this. Old ones could stand for another chest by then.
+    const auto cView = m_world.view<ObjectComponent>();
+    const Vector<entt::entity> cObjects(cView.begin(), cView.end());
+    for (const auto entity : cObjects)
+        m_world.destroy(entity);
 }
 
 void ObjectService::OnCellChange(const CellChangeEvent& acEvent) noexcept
@@ -162,27 +168,79 @@ void ObjectService::OnCellChange(const CellChangeEvent& acEvent) noexcept
         ObjectData objectData{};
         objectData.CellId = cellId;
         objectData.WorldSpaceId = worldSpaceId;
-        objectData.CurrentCoords = GridCellCoords::CalculateGridCellCoords(pObject->position.x, pObject->position.y);
-
-        if (!m_world.GetModSystem().GetServerModId(pObject->formID, objectData.Id))
-        {
-            spdlog::error("Server form id not found for object with form id {:X}", pObject->formID);
-            continue;
-        }
-
-        if (Lock* pLock = pObject->GetLock())
-        {
-            objectData.CurrentLockData.IsLocked = pLock->IsLocked();
-            objectData.CurrentLockData.LockLevel = pLock->lockLevel;
-        }
-
-        if (pObject->baseForm->formType == FormType::Container)
-            objectData.CurrentInventory = pObject->GetInventory();
-
-        request.Objects.push_back(objectData);
+        if (Describe(pObject, objectData))
+            request.Objects.push_back(objectData);
     }
 
     m_transport.Send(request);
+}
+
+bool ObjectService::Describe(TESObjectREFR* apObject, ObjectData& aData) const noexcept
+{
+    aData.CurrentCoords = GridCellCoords::CalculateGridCellCoords(apObject->position.x, apObject->position.y);
+
+    if (!m_world.GetModSystem().GetServerModId(apObject->formID, aData.Id))
+    {
+        spdlog::error("Server form id not found for object with form id {:X}", apObject->formID);
+        return false;
+    }
+
+    if (Lock* pLock = apObject->GetLock())
+    {
+        aData.CurrentLockData.IsLocked = pLock->IsLocked();
+        aData.CurrentLockData.LockLevel = pLock->lockLevel;
+    }
+
+    if (apObject->baseForm->formType == FormType::Container)
+        aData.CurrentInventory = apObject->GetInventory();
+    return true;
+}
+
+// The days are over in which the server keeps what players left in it. This game may still have it looted (it goes by its
+// own days since someone was here), so it gets new things first, like the game does it, and then counts for everybody.
+void ObjectService::Refill(TESObjectREFR* apObject) noexcept
+{
+    if (std::any_of(m_refills.begin(), m_refills.end(), [&](const auto& acOther) { return acOther.first == apObject->formID; }))
+        return;
+
+    constexpr uint32_t kBeacon = 0x4E4E6; // Meridia's, every big chest has one
+    Inventory content = apObject->GetInventory();
+    std::erase_if(content.Entries, [](const auto& acItem) { return acItem.BaseId.BaseId == kBeacon; });
+    if (apObject->baseForm->formType == FormType::Container && !content.ContainsQuestItems())
+    {
+        using ObjectReference = TESObjectREFR;
+        PAPYRUS_FUNCTION(void, ObjectReference, Reset, int, TESObjectREFR*);
+        s_pReset(apObject, 0, nullptr);
+        spdlog::info("Shared world: {:X} is filled again", apObject->formID);
+    }
+    m_refills.push_back({apObject->formID, std::chrono::steady_clock::now() + std::chrono::milliseconds(1500)});
+}
+
+void ObjectService::OnUpdate(const UpdateEvent&) noexcept
+{
+    if (m_refills.empty())
+        return;
+
+    AssignObjectsRequest request{};
+    const auto cNow = std::chrono::steady_clock::now();
+    std::erase_if(m_refills, [&](const auto& acRefill) {
+        if (cNow < acRefill.second)
+            return false;
+        TESObjectREFR* pObject = Cast<TESObjectREFR>(TESForm::GetById(acRefill.first));
+        if (!pObject || !pObject->parentCell || !m_transport.IsOnline())
+            return true;
+        ObjectData objectData{};
+        objectData.Refill = true;
+        if (!m_world.GetModSystem().GetServerModId(pObject->parentCell->formID, objectData.CellId))
+            return true;
+        if (TESWorldSpace* pWorldSpace = pObject->GetWorldSpace())
+            m_world.GetModSystem().GetServerModId(pWorldSpace->formID, objectData.WorldSpaceId);
+        if (Describe(pObject, objectData))
+            request.Objects.push_back(objectData);
+        return true;
+    });
+    if (!request.Objects.empty())
+        m_transport.Send(request);
 }
 
 void ObjectService::OnAssignObjectsResponse(const AssignObjectsResponse& acMessage) noexcept
@@ -197,12 +255,20 @@ void ObjectService::OnAssignObjectsResponse(const AssignObjectsResponse& acMessa
             continue;
         }
 
+        if (objectData.Refill)
+        {
+            Refill(pObject);
+            continue;
+        }
+
         CreateObjectEntity(pObject->formID, objectData.ServerId);
 
         if (objectData.IsSenderFirst)
             continue;
 
-        if (objectData.CurrentLockData != LockData{})
+        // "Unlocked, level 0" looks like no lock at all, but this game may still have it locked
+        const Lock* pOwnLock = pObject->GetLock();
+        if (objectData.CurrentLockData != LockData{} || (pOwnLock && pOwnLock->IsLocked()))
         {
             Lock* pLock = pObject->GetLock();
 
@@ -238,6 +304,14 @@ entt::entity ObjectService::CreateObjectEntity(const uint32_t acFormId, const ui
 
     if (it != view.end())
         return *it;
+
+    // Everyone had left, so the server made a new one for it
+    const auto cSame = std::find_if(view.begin(), view.end(), [acFormId, view](entt::entity entity) { return view.get<FormIdComponent>(entity).Id == acFormId; });
+    if (cSame != view.end())
+    {
+        view.get<ObjectComponent>(*cSame).Id = acServerId;
+        return *cSame;
+    }
 
     entt::entity entity = m_world.create();
     spdlog::info("Created object entity, server id: {:X}, form id {:X}", acServerId, acFormId);

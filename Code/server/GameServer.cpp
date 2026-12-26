@@ -1,4 +1,4 @@
-﻿#include <Components.h>
+#include <Components.h>
 #include <GameServer.h>
 #include <Packet.hpp>
 
@@ -16,6 +16,13 @@
 #include <Messages/NotifyPlayerJoined.h>
 #include <Messages/NotifyPlayerLeft.h>
 #include <Messages/NotifySettingsChange.h>
+#include <Messages/NotifyUpdateChunk.h>
+#include <Messages/NotifyModPackChunk.h>
+#include <Messages/RequestModPack.h>
+#include <ModPack.h>
+#include <UpdatePackage.h>
+#include <filesystem>
+#include <fstream>
 #include <console/ConsoleRegistry.h>
 #include <resources/ResourceCollection.h>
 
@@ -42,6 +49,7 @@ Console::Setting uTimeScale{"Gameplay:uTimeScale", "How many seconds pass ingame
 Console::Setting bSyncPlayerCalendar{"Gameplay:bSyncPlayerCalendar", "Syncs up all player calendars to be the same day, month, and year. This uses the date of the player with the furthest ahead date at connection.", false};
 Console::Setting bAutoPartyJoin{"Gameplay:bAutoPartyJoin", "Join parties automatically, as long as there is only one party in the server", true};
 Console::Setting bAllowConsoleCommands{"Gameplay:bAllowConsoleCommands", "Lets players run console commands they type while connected. Turn it off to stop console trolling such as spawning enemies or killing NPCs. The console still opens for reading ids, and mods can still run commands", true};
+Console::Setting uGoldDropMultiplier{"Gameplay:uGoldDropMultiplier", "Multiplies the gold found on bodies and in chests, urns and coin purses (1 to 20), since the players split it. Quest rewards and shopkeepers' gold stay the same", 1u};
 // ModPolicy Stuff
 Console::Setting bEnableModCheck{"ModPolicy:bEnableModCheck", "Refuse clients whose mods do not match Data/loadorder.txt", false, Console::SettingsFlags::kLocked};
 Console::Setting bAllowSKSE{"ModPolicy:bAllowSKSE", "Allow players using SKSE to join. Applies even when bEnableModCheck is off", true, Console::SettingsFlags::kLocked};
@@ -152,6 +160,7 @@ ServerSettings GetSettings()
     settings.SyncPlayerCalendar = bSyncPlayerCalendar;
     settings.AutoPartyJoin = bAutoPartyJoin;
     settings.ConsoleCommandsAllowed = bAllowConsoleCommands;
+    settings.GoldDropMultiplier = uGoldDropMultiplier.value_as<uint32_t>();
     return settings;
 }
 
@@ -271,8 +280,9 @@ void GameServer::BindMessageHandlers()
 
             if (!pPlayer)
             {
-                spdlog::error("Connection {:x} is not associated with a player.", aConnectionId);
-                Kick(aConnectionId);
+                // Something their game sent before it was let in, a line of dialogue for example. Kicking them for it broke off
+                // the update they were getting, and made joining fail now and then.
+                spdlog::debug("Connection {:x} is not associated with a player.", aConnectionId);
                 return;
             }
 
@@ -291,6 +301,13 @@ void GameServer::BindMessageHandlers()
     {
         const auto pRealMessage = CastUnique<AuthenticationRequest>(std::move(apMessage));
         HandleAuthenticationRequest(aConnectionId, pRealMessage);
+    };
+
+    // Comes before it
+    m_messageHandlers[RequestModPack::Opcode] = [this](UniquePtr<ClientMessage>& apMessage, ConnectionId_t aConnectionId)
+    {
+        const auto pRealMessage = CastUnique<RequestModPack>(std::move(apMessage));
+        m_modPackStates[aConnectionId] = {pRealMessage->Number, pRealMessage->PartNumber, pRealMessage->PartSize, {pRealMessage->Have.begin(), pRealMessage->Have.end()}};
     };
 }
 
@@ -358,6 +375,22 @@ void GameServer::BindServerCommands()
         });
 
     m_commands.RegisterCommand<>("quit", "Stop the server", [&](Console::ArgStack&) { Kill(); });
+
+    m_commands.RegisterLineCommand(
+        "give", "Put items in a player's bag: /give <player or all> <item name or id> [how many]",
+        [this](Console::ArgStack& aStack)
+        {
+            const auto cLine = aStack.Pop<String>();
+            m_pWorld->GetWorldStoreService().Give(std::string(cLine.c_str(), cLine.size()));
+        });
+
+    m_commands.RegisterLineCommand(
+        "revive", "Bring back someone who was killed: /revive <id> [plugin]",
+        [this](Console::ArgStack& aStack)
+        {
+            const auto cLine = aStack.Pop<String>();
+            m_pWorld->GetWorldMemoryService().Revive(std::string(cLine.c_str(), cLine.size()));
+        });
 
     m_commands.RegisterCommand<int64_t, int64_t>(
         "SetTime", "Set ingame hour and minute",
@@ -558,12 +591,160 @@ void GameServer::OnUpdate()
 
     dispatcher.trigger(UpdateEvent{cDeltaSeconds});
 
+    SendUpdates();
+    SendModPacks();
+
     if (m_requestStop)
         Close();
 }
 
+// update/update.pkg next to the server is this version, signed. Whoever has an older one gets it instead of a refusal.
+bool GameServer::OfferUpdate(const ConnectionId_t aConnectionId, const String& acVersion) noexcept
+{
+    if (m_updates.count(aConnectionId))
+        return true;
+    const uint32_t cOwn = UpdatePackage::NumberOf(BUILD_COMMIT);
+    const uint32_t cTheirs = UpdatePackage::NumberOf(acVersion.c_str());
+    if (cTheirs < UpdatePackage::kFirstWithUpdates || cTheirs >= cOwn || m_updates.size() >= 8)
+        return false;
+
+    std::ifstream file(std::filesystem::current_path() / "update" / "update.pkg", std::ios::binary);
+    if (!file)
+    {
+        spdlog::warn("There's no update to send, update/update.pkg is missing");
+        return false;
+    }
+    auto pPackage = std::make_shared<std::string>(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    if (UpdatePackage::NumberIn(*pPackage) != cOwn || pPackage->size() > UpdatePackage::kMaxSize)
+    {
+        spdlog::warn("update/update.pkg has number {}, this server is number {}: not sending it", UpdatePackage::NumberIn(*pPackage), cOwn);
+        return false;
+    }
+    spdlog::info("Sending version {} to {:x} ({} KB)", BUILD_COMMIT, aConnectionId, pPackage->size() / 1024);
+    m_updates[aConnectionId] = {std::move(pPackage), 0, std::chrono::steady_clock::now()};
+    return true;
+}
+
+void GameServer::SendUpdates() noexcept
+{
+    constexpr int kMaxInFlight = 192 * 1024; // like the world's download, the send buffer drops what doesn't fit
+    const auto cNow = std::chrono::steady_clock::now();
+    Vector<ConnectionId_t> tooLong;
+    for (auto& [id, download] : m_updates)
+    {
+        const auto cCount = static_cast<uint32_t>((download.Package->size() + UpdatePackage::kChunkSize - 1) / UpdatePackage::kChunkSize);
+        // The game closes the connection when it has everything
+        if (cNow - download.Since > std::chrono::minutes(30))
+        {
+            tooLong.push_back(id);
+            continue;
+        }
+        const auto cStatus = GetConnectionStatus(id);
+        if (download.NextIndex >= cCount || cStatus.m_cbPendingReliable + cStatus.m_cbSentUnackedReliable > kMaxInFlight)
+            continue;
+
+        NotifyUpdateChunk chunk{};
+        chunk.Number = UpdatePackage::NumberOf(BUILD_COMMIT);
+        chunk.Index = download.NextIndex++;
+        chunk.Count = cCount;
+        const size_t cOffset = static_cast<size_t>(chunk.Index) * UpdatePackage::kChunkSize;
+        chunk.Data = String(download.Package->data() + cOffset, std::min(UpdatePackage::kChunkSize, download.Package->size() - cOffset));
+        Send(id, chunk);
+        if (download.NextIndex == cCount)
+            spdlog::info("Sent all of version {} to {:x}", BUILD_COMMIT, id);
+    }
+    for (const ConnectionId_t id : tooLong)
+    {
+        m_updates.erase(id);
+        Kick(id);
+    }
+}
+
+// update/mods.pkg next to the server has the other mods everybody here plays with. Whoever doesn't have this one gets it
+// instead of being let in: their world would be another one.
+bool GameServer::OfferModPack(const ConnectionId_t aConnectionId) noexcept
+{
+    if (m_modPacks.count(aConnectionId))
+        return true;
+    const auto cPath = std::filesystem::current_path() / "update" / "mods.pkg";
+    const uint32_t cNumber = ModPack::NumberIn(cPath);
+    const auto cState = m_modPackStates.find(aConnectionId);
+    if (!cNumber || (cState != m_modPackStates.end() && cState->second.Number == cNumber))
+        return false;
+
+    auto pFile = std::make_shared<std::ifstream>(cPath, std::ios::binary);
+    std::error_code ec;
+    const uint64_t cSize = std::filesystem::file_size(cPath, ec);
+    auto pieces = ModPack::NeededPieces(cPath, cState != m_modPackStates.end() ? cState->second.Have : std::vector<std::string>{});
+    if (!*pFile || ec || cSize > ModPack::kMaxSize || pieces.empty())
+    {
+        spdlog::warn("update/mods.pkg can't be sent");
+        return false;
+    }
+    ModPackDownload download{std::move(pFile), cSize, cNumber, std::move(pieces), 0, std::chrono::steady_clock::now()};
+    if (cState != m_modPackStates.end() && cState->second.PartNumber == cNumber && cState->second.PartSize <= cSize)
+    {
+        // The same files are missing as before the download broke off, so everything before its end is in there. The last
+        // piece always comes again, it tells the game that this was all.
+        const auto it = std::lower_bound(download.Pieces.begin(), download.Pieces.end(), static_cast<uint32_t>(cState->second.PartSize / ModPack::kChunkSize));
+        download.Next = std::min<size_t>(it - download.Pieces.begin(), download.Pieces.size() - 1);
+    }
+    spdlog::info("Sending mod pack {} to {:x} ({} pieces of {}, from {})", cNumber, aConnectionId, download.Pieces.size(), (cSize + ModPack::kChunkSize - 1) / ModPack::kChunkSize, download.Next);
+    m_modPacks[aConnectionId] = std::move(download);
+    return true;
+}
+
+void GameServer::SendModPacks() noexcept
+{
+    constexpr int kMaxInFlight = 336 * 1024; // the send buffer holds 512 KB and drops what doesn't fit
+    const auto cNow = std::chrono::steady_clock::now();
+    Vector<ConnectionId_t> stuck;
+    for (auto& [id, download] : m_modPacks)
+    {
+        const auto cCount = static_cast<uint32_t>((download.Size + ModPack::kChunkSize - 1) / ModPack::kChunkSize);
+        for (int i = 0; i < 4 && download.Next < download.Pieces.size(); ++i)
+        {
+            const auto cStatus = GetConnectionStatus(id);
+            if (cStatus.m_cbPendingReliable + cStatus.m_cbSentUnackedReliable > kMaxInFlight)
+                break;
+            const uint32_t cIndex = download.Pieces[download.Next];
+            const uint64_t cOffset = static_cast<uint64_t>(cIndex) * ModPack::kChunkSize;
+            std::string data(static_cast<size_t>(std::min<uint64_t>(ModPack::kChunkSize, download.Size - cOffset)), '\0');
+            download.File->seekg(static_cast<std::streamoff>(cOffset));
+            if (!download.File->read(data.data(), static_cast<std::streamsize>(data.size())))
+            {
+                spdlog::error("update/mods.pkg can't be read");
+                stuck.push_back(id);
+                break;
+            }
+            NotifyModPackChunk chunk{};
+            chunk.Number = download.Number;
+            chunk.Index = cIndex;
+            chunk.Count = cCount;
+            chunk.Left = static_cast<uint32_t>(download.Pieces.size() - ++download.Next);
+            chunk.Data = String(data.data(), data.size());
+            Send(id, chunk);
+            download.Since = cNow;
+            if (!chunk.Left)
+                spdlog::info("Sent all of mod pack {} to {:x}", download.Number, id);
+        }
+        // The game closes the connection when it has everything
+        if (cNow - download.Since > std::chrono::minutes(5))
+            stuck.push_back(id);
+    }
+    for (const ConnectionId_t id : stuck)
+    {
+        m_modPacks.erase(id);
+        Kick(id);
+    }
+}
+
 void GameServer::OnConsume(const void* apData, const uint32_t aSize, const ConnectionId_t aConnectionId)
 {
+    // Kicked a moment ago, with more of its messages still in line: there's no player for them, and nothing can be answered
+    if (!IsAlive(aConnectionId))
+        return;
+
     ViewBuffer buf((uint8_t*)apData, aSize);
     Buffer::Reader reader(&buf);
 
@@ -587,6 +768,9 @@ void GameServer::OnConnection(const ConnectionId_t aHandle)
 void GameServer::OnDisconnection(const ConnectionId_t aConnectionId, EDisconnectReason aReason)
 {
     m_adminSessions.erase(aConnectionId);
+    m_updates.erase(aConnectionId);
+    m_modPacks.erase(aConnectionId);
+    m_modPackStates.erase(aConnectionId);
 
     auto* pPlayer = m_pWorld->GetPlayerManager().GetByConnectionId(aConnectionId);
 
@@ -610,7 +794,9 @@ void GameServer::OnDisconnection(const ConnectionId_t aConnectionId, EDisconnect
         notify.Username = pPlayer->GetUsername();
         SendToPlayers(notify);
 
-        entt::entity playerCharacter = pPlayer->GetCharacter().value_or(static_cast<entt::entity>(0));
+        // Not everyone who leaves had a character yet, and 0 is someone else's
+        const auto cCharacter = pPlayer->GetCharacter();
+        const entt::entity playerCharacter = cCharacter ? *cCharacter : static_cast<entt::entity>(entt::null);
 
         // Cleanup all entities that we own
         auto ownerView = m_pWorld->view<OwnerComponent>();
@@ -779,6 +965,10 @@ bool GameServer::ValidateAuthParams(ConnectionId_t aConnectionId, const UniquePt
 
 void GameServer::HandleAuthenticationRequest(const ConnectionId_t aConnectionId, const UniquePtr<AuthenticationRequest>& acRequest)
 {
+    // Already in: nothing to log in for (an empty message reads like one too)
+    if (m_pWorld->GetPlayerManager().GetByConnectionId(aConnectionId))
+        return;
+
     const auto info = GetConnectionInfo(aConnectionId);
 
     char remoteAddress[48]{};
@@ -800,6 +990,14 @@ void GameServer::HandleAuthenticationRequest(const ConnectionId_t aConnectionId,
     if (acRequest->Version != BUILD_COMMIT)
     {
         spdlog::info("New player {:x} '{}' tried to connect with client {} - Version mismatch", aConnectionId, remoteAddress, acRequest->Version.c_str());
+        // Not to just anyone who finds the server
+        if (m_isPasswordProtected && acRequest->Token != sPassword.value() && (sAdminPassword.empty() || acRequest->Token != sAdminPassword.value()))
+        {
+            sendKick(RT::kWrongPassword);
+            return;
+        }
+        if (OfferUpdate(aConnectionId, acRequest->Version))
+            return;
         sendKick(RT::kWrongVersion);
         return;
     }
@@ -840,6 +1038,9 @@ void GameServer::HandleAuthenticationRequest(const ConnectionId_t aConnectionId,
             m_adminSessions.insert(aConnectionId);
             spdlog::warn("New admin session for {:x} '{}'", aConnectionId, remoteAddress);
         }
+
+        if (OfferModPack(aConnectionId))
+            return;
 
         Mods& responseList = serverResponse.UserMods;
         auto& modsComponent = m_pWorld->ctx().at<ModsComponent>();

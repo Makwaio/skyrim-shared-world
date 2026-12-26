@@ -1,0 +1,257 @@
+#include <TiltedOnlinePCH.h>
+
+#include <Services/ImguiService.h>
+#include <Services/NpcTalkService.h>
+#include <Services/OverlayService.h>
+#include <Services/TransportService.h>
+#include <Services/VoiceService.h>
+
+#include <ChatMessageTypes.h>
+#include <Events/DisconnectedEvent.h>
+#include <Events/UpdateEvent.h>
+#include <Messages/NotifyVoiceText.h>
+#include <Messages/RequestVoice.h>
+#include <Messages/SendChatMessageRequest.h>
+#include <Structs/VoiceCodec.h>
+
+#include <Interface/UI.h>
+#include <PlayerCharacter.h>
+#include <World.h>
+
+#include <imgui.h>
+#include <mmsystem.h>
+#include <thread>
+
+#pragma comment(lib, "winmm.lib")
+
+namespace
+{
+constexpr int kTalkKey = 'V';
+constexpr size_t kLongest = VoiceCodec::kRate * 20;
+constexpr size_t kShortest = VoiceCodec::kRate * 4 / 10; // a tap on the key
+constexpr auto kTail = 250ms;                            // the last word isn't cut off
+constexpr auto kWait = 60s;                              // the helper may have to start its program first
+constexpr size_t kChunk = 32 * 1024;
+constexpr double kSilence = 120.; // the loudest tenth of a second is quieter than this: no speech in it
+
+bool HasSound(const std::vector<int16_t>& acSamples) noexcept
+{
+    constexpr size_t kPart = VoiceCodec::kRate / 10;
+    for (size_t i = 0; i + kPart <= acSamples.size(); i += kPart)
+    {
+        double sum = 0;
+        for (size_t j = i; j < i + kPart; ++j)
+            sum += static_cast<double>(acSamples[j]) * acSamples[j];
+        if (std::sqrt(sum / kPart) > kSilence)
+            return true;
+    }
+    return false;
+}
+} // namespace
+
+VoiceService::VoiceService(World& aWorld, entt::dispatcher& aDispatcher, TransportService& aTransport, ImguiService& aImgui) noexcept
+    : m_world(aWorld)
+    , m_transport(aTransport)
+{
+    m_drawConnection = aImgui.OnDraw.connect<&VoiceService::OnDraw>(this);
+    m_updateConnection = aDispatcher.sink<UpdateEvent>().connect<&VoiceService::OnUpdate>(this);
+    m_disconnectedConnection = aDispatcher.sink<DisconnectedEvent>().connect<&VoiceService::OnDisconnected>(this);
+    m_textConnection = aDispatcher.sink<NotifyVoiceText>().connect<&VoiceService::OnText>(this);
+}
+
+VoiceService::~VoiceService() noexcept
+{
+    if (m_recording)
+        m_recording->IsHeld = false;
+}
+
+// In a thread of its own: opening a microphone can take a while, some headsets switch over first
+void VoiceService::Record(std::shared_ptr<Recording> apRecording) noexcept
+{
+    WAVEFORMATEX format{};
+    format.wFormatTag = WAVE_FORMAT_PCM;
+    format.nChannels = 1;
+    format.nSamplesPerSec = VoiceCodec::kRate;
+    format.wBitsPerSample = 16;
+    format.nBlockAlign = 2;
+    format.nAvgBytesPerSec = VoiceCodec::kRate * 2;
+
+    std::vector<int16_t> samples(kLongest);
+    HWAVEIN device{};
+    MMRESULT result = waveInOpen(&device, WAVE_MAPPER, &format, 0, 0, CALLBACK_NULL);
+    if (result == MMSYSERR_NOERROR)
+    {
+        WAVEHDR header{};
+        header.lpData = reinterpret_cast<LPSTR>(samples.data());
+        header.dwBufferLength = static_cast<DWORD>(samples.size() * sizeof(int16_t));
+        result = waveInPrepareHeader(device, &header, sizeof(header));
+        if (result == MMSYSERR_NOERROR)
+            result = waveInAddBuffer(device, &header, sizeof(header));
+        if (result == MMSYSERR_NOERROR)
+            result = waveInStart(device);
+        if (result == MMSYSERR_NOERROR)
+        {
+            while (apRecording->IsHeld && !(header.dwFlags & WHDR_DONE))
+                std::this_thread::sleep_for(10ms);
+            std::this_thread::sleep_for(kTail);
+        }
+        waveInReset(device);
+        samples.resize(header.dwBytesRecorded / sizeof(int16_t));
+        waveInUnprepareHeader(device, &header, sizeof(header));
+        waveInClose(device);
+    }
+    if (result != MMSYSERR_NOERROR)
+    {
+        spdlog::warn("Microphone: error {}", result);
+        apRecording->HasFailed = true;
+        samples.clear();
+    }
+    apRecording->Samples = std::move(samples);
+    apRecording->IsDone = true;
+}
+
+// Not while something else gets the letters: another window, the F2 screen, the console, a name being typed
+bool VoiceService::IsKeyDown() noexcept
+{
+    if (!(GetAsyncKeyState(kTalkKey) & 0x8000) || World::Get().GetOverlayService().GetActive())
+        return false;
+    DWORD process = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &process);
+    if (process != GetCurrentProcessId())
+        return false;
+    const auto* pUi = UI::Get();
+    for (const char* cpMenu : {"Console", "RaceSex Menu", "Crafting Menu", "Loading Menu", "Main Menu"})
+    {
+        const BSFixedString cName(cpMenu);
+        if (pUi && pUi->GetMenuOpen(cName))
+            return false;
+    }
+    return true;
+}
+
+void VoiceService::OnUpdate(const UpdateEvent&) noexcept
+{
+    const bool cIsDown = m_transport.IsOnline() && IsKeyDown();
+    if (cIsDown && !m_wasDown && !m_recording)
+    {
+        m_recording = std::make_shared<Recording>();
+        std::thread(&VoiceService::Record, m_recording).detach();
+        m_state = State::kListening;
+    }
+    m_wasDown = cIsDown;
+
+    if (m_recording)
+    {
+        if (!cIsDown)
+            m_recording->IsHeld = false;
+        if (!m_recording->IsDone)
+            return;
+        const auto pRecording = std::move(m_recording);
+        m_recording.reset();
+        spdlog::info("Microphone: {} ms", pRecording->Samples.size() * 1000 / VoiceCodec::kRate);
+        if (pRecording->HasFailed)
+            Show(State::kNoMicrophone, 5s);
+        else if (pRecording->Samples.size() < kShortest)
+            Show(State::kIdle, 0s);
+        else if (!HasSound(pRecording->Samples))
+            Show(State::kNothing, 3s);
+        else
+            Send(pRecording->Samples);
+        return;
+    }
+
+    if (m_state != State::kIdle && Clock::now() > m_until)
+        m_state = State::kIdle;
+}
+
+void VoiceService::Show(State aState, std::chrono::milliseconds aFor) noexcept
+{
+    m_until = Clock::now() + aFor;
+    m_state = aState;
+}
+
+void VoiceService::Send(const std::vector<int16_t>& acSamples) noexcept
+{
+    if (!m_transport.IsOnline())
+        return Show(State::kIdle, 0s);
+
+    const std::string cData = VoiceCodec::Encode(acSamples.data(), acSamples.size());
+    const std::string cNames = m_world.ctx().at<NpcTalkService>().NamesAround();
+    ++m_id;
+    const auto cCount = static_cast<uint32_t>((cData.size() + kChunk - 1) / kChunk);
+    for (uint32_t i = 0; i < cCount; ++i)
+    {
+        RequestVoice request{};
+        request.Id = m_id;
+        request.Index = i;
+        request.Count = cCount;
+        request.Data = String(cData.data() + i * kChunk, std::min(kChunk, cData.size() - i * kChunk));
+        if (i == 0)
+            request.Names = cNames.c_str();
+        m_transport.Send(request);
+    }
+    Show(State::kWaiting, kWait);
+}
+
+void VoiceService::SendFile(const std::string& acPath) noexcept
+{
+    std::ifstream file(acPath, std::ios::binary);
+    const std::string cData((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    const size_t cAt = cData.find("data");
+    if (cAt == std::string::npos || cAt + 8 > cData.size())
+        return;
+    std::vector<int16_t> samples(std::min((cData.size() - cAt - 8) / 2, kLongest));
+    std::memcpy(samples.data(), cData.data() + cAt + 8, samples.size() * 2);
+    Send(samples);
+}
+
+void VoiceService::OnText(const NotifyVoiceText& acMessage) noexcept
+{
+    if (acMessage.Id != m_id)
+        return;
+    if (acMessage.HasFailed)
+        return Show(State::kNoHelper, 5s);
+    if (acMessage.Text.empty())
+        return Show(State::kNothing, 3s);
+
+    spdlog::info("Microphone: heard \"{}\"", acMessage.Text.c_str());
+    // From here on it is the same as typing it
+    if (!m_world.ctx().at<NpcTalkService>().Say(acMessage.Text.c_str()))
+        return Show(State::kNobody, 3s);
+    SendChatMessageRequest chat{};
+    chat.MessageType = kGlobalChat;
+    chat.ChatMessage = acMessage.Text;
+    m_transport.Send(chat);
+    Show(State::kIdle, 0s);
+}
+
+void VoiceService::OnDisconnected(const DisconnectedEvent&) noexcept
+{
+    if (m_recording)
+        m_recording->IsHeld = false;
+    Show(State::kIdle, 0s);
+}
+
+void VoiceService::OnDraw() noexcept
+{
+    const State cState = m_state;
+    const char* cpText = nullptr;
+    switch (cState)
+    {
+    case State::kListening: cpText = "Listening..."; break;
+    case State::kWaiting: cpText = "..."; break;
+    case State::kNothing: cpText = "Didn't catch that"; break;
+    case State::kNobody: cpText = "Nobody close enough to hear you"; break;
+    case State::kNoMicrophone: cpText = "No microphone, check the Windows sound and privacy settings"; break;
+    case State::kNoHelper: cpText = "The server can't understand speech right now, use F2 to type"; break;
+    default: return;
+    }
+    const auto& io = ImGui::GetIO();
+    ImFont* pFont = io.Fonts->Fonts.Size > 1 ? io.Fonts->Fonts[1] : ImGui::GetFont();
+    const float cFontSize = std::max(16.f, io.DisplaySize.y / 45.f);
+    const ImVec2 cSize = pFont->CalcTextSizeA(cFontSize, FLT_MAX, 0.f, cpText);
+    const ImVec2 cAt((io.DisplaySize.x - cSize.x) / 2.f, io.DisplaySize.y * 0.89f);
+    auto* pDrawList = ImGui::GetBackgroundDrawList();
+    pDrawList->AddText(pFont, cFontSize, ImVec2(cAt.x + 2.f, cAt.y + 2.f), IM_COL32(0, 0, 0, 230), cpText);
+    pDrawList->AddText(pFont, cFontSize, cAt, cState == State::kListening ? IM_COL32(255, 120, 100, 255) : IM_COL32(210, 210, 210, 255), cpText);
+}

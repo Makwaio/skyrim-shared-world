@@ -76,6 +76,45 @@ void Hook_StopTimer(int type)
     StopTimer(type);
 }
 
+// The game's texture, as far as we need it
+struct TextureData
+{
+    IUnknown* pTexture;
+    IUnknown* pSecond;
+    IUnknown* pView;
+    uint8_t pad18[0x8];
+    volatile long Uses;
+};
+static_assert(offsetof(TextureData, Uses) == 0x20);
+
+void (*ReleaseTexture)(Renderer*, TextureData*) = nullptr;
+
+// The game lets go of all three twice. A texture that is still bound at that moment then ends up with -1 uses, and
+// Direct3D never frees it: about 300 MB for every trip across the map and back. The second time also touches
+// something that may be gone already. So let go of it here, once, and leave the game nothing to let go of.
+void Hook_ReleaseTexture(Renderer* apRenderer, TextureData* apTexture)
+{
+    if (apTexture && apTexture->Uses == 1)
+    {
+        for (auto** ppPart : {&apTexture->pView, &apTexture->pTexture, &apTexture->pSecond})
+        {
+            // Still used after the first time: made with two uses, then the second time is right
+            if (*ppPart && (*ppPart)->Release() == 0)
+                *ppPart = nullptr;
+        }
+
+        // What is left has one use to give back, and the game would do that twice
+        for (auto** ppPart : {&apTexture->pView, &apTexture->pTexture, &apTexture->pSecond})
+        {
+            if (*ppPart)
+                (*ppPart)->Release();
+            *ppPart = nullptr;
+        }
+    }
+
+    ReleaseTexture(apRenderer, apTexture);
+}
+
 static TiltedPhoques::Initializer s_viewportHooks(
     []()
     {
@@ -100,5 +139,9 @@ static TiltedPhoques::Initializer s_viewportHooks(
         // Once we find a proper way to locate it for different versions, go back to swapcall
         // TiltedPhoques::SwapCall(mem::pointer(initLoc.GetPtr()) + 0xD1A, Renderer_Init, &Hook_Renderer_Init);
         TP_HOOK_IMMEDIATE(&Renderer_Init, &Hook_Renderer_Init);
+
+        const VersionDbPtr<void> releaseTexture(77322);
+        ReleaseTexture = static_cast<decltype(ReleaseTexture)>(releaseTexture.GetPtr());
+        TP_HOOK_IMMEDIATE(&ReleaseTexture, &Hook_ReleaseTexture);
     });
 } // namespace BSGraphics

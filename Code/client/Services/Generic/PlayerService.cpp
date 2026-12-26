@@ -1,4 +1,5 @@
 #include <Services/PlayerService.h>
+#include <Services/GoldDrops.h>
 
 #include <World.h>
 
@@ -100,6 +101,9 @@ void PlayerService::OnServerSettingsReceived(const ServerSettings& acSettings) n
     }
 
     ToggleDeathSystem(acSettings.DeathSystemEnabled);
+
+    // Stays on after disconnecting: the shared world is loaded offline, and its loot is generated then
+    GoldDrops::SetMultiplier(acSettings.GoldDropMultiplier);
 }
 
 void PlayerService::OnNotifyPlayerRespawn(const NotifyPlayerRespawn& acMessage) const noexcept

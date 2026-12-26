@@ -1,3 +1,4 @@
+#include <Structs/ReadCount.h>
 #include <Messages/NotifyPlayerList.h>
 #include <TiltedCore/Serialization.hpp>
 
@@ -16,7 +17,7 @@ void NotifyPlayerList::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) no
 {
     ServerMessage::DeserializeRaw(aReader);
 
-    auto count = Serialization::ReadVarInt(aReader) & 0xFFFF;
+    auto count = ReadCount(aReader) & 0xFFFF;
 
     for (auto i = 0u; i < count; ++i)
     {

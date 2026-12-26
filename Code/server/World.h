@@ -6,6 +6,8 @@
 #include <Services/CalendarService.h>
 #include <Services/QuestService.h>
 #include <Services/ScriptService.h>
+#include <Services/WorldStoreService.h>
+#include <Services/WorldMemoryService.h>
 
 #include "Game/PlayerManager.h"
 
@@ -36,6 +38,8 @@ struct World : entt::registry
     PlayerManager& GetPlayerManager() noexcept { return m_playerManager; }
     const PlayerManager& GetPlayerManager() const noexcept { return m_playerManager; }
     ScriptService& GetScriptService() const noexcept { return *m_pScriptService; }
+    WorldStoreService& GetWorldStoreService() noexcept { return ctx().at<WorldStoreService>(); }
+    WorldMemoryService& GetWorldMemoryService() noexcept { return ctx().at<WorldMemoryService>(); }
 
     // Null checked at start when MoPo is on!
     ESLoader::RecordCollection* GetRecordCollection() noexcept { return m_recordCollection.get(); }

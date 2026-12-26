@@ -15,6 +15,9 @@ struct CellChangeEvent;
 struct ScriptAnimationEvent;
 struct AssignObjectsResponse;
 struct NotifyScriptAnimation;
+struct UpdateEvent;
+struct ObjectData;
+struct TESObjectREFR;
 
 /**
  * @brief Handles objects in the environment.
@@ -37,11 +40,17 @@ private:
 
     BSTEventResult OnEvent(const TESActivateEvent*, const EventDispatcher<TESActivateEvent>*) override;
 
+    void OnUpdate(const UpdateEvent&) noexcept;
+    bool Describe(TESObjectREFR* apObject, ObjectData& aData) const noexcept;
+    void Refill(TESObjectREFR* apObject) noexcept;
     entt::entity CreateObjectEntity(const uint32_t acFormId, const uint32_t acServerId) noexcept;
 
     World& m_world;
     TransportService& m_transport;
+    // Chests that are being filled again, and when to look at what is in them
+    Vector<std::pair<uint32_t, std::chrono::steady_clock::time_point>> m_refills;
 
+    entt::scoped_connection m_updateConnection;
     entt::scoped_connection m_disconnectedConnection;
     entt::scoped_connection m_cellChangeConnection;
     entt::scoped_connection m_onActivateConnection;

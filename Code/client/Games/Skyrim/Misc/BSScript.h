@@ -149,7 +149,7 @@ struct BSScript
         virtual bool HandleIsType(uint32_t aType, uint64_t aHandle);
         virtual bool IsHandleObjectAvailable(uint64_t aHandle);
         virtual void sub_03();
-        virtual void sub_04();
+        virtual uint64_t GetHandleForObject(uint32_t aType, const void* apObject);
         virtual void sub_05();
         virtual void sub_06();
         virtual void sub_07();

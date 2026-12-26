@@ -47,9 +47,22 @@
 #include <Messages/SetTimeCommandRequest.h>
 #include <Messages/RequestActionEvents.h>
 #include <Messages/RequestTimeSkip.h>
+#include <Messages/RequestWorldChunk.h>
+#include <Messages/RequestCharacterSave.h>
+#include <Messages/RequestQuestRewards.h>
+#include <Messages/RequestMapUpdate.h>
+#include <Messages/RequestTradeItem.h>
+#include <Messages/RequestWorldMarks.h>
+#include <Messages/RequestWorldDrops.h>
+#include <Messages/RequestQuestState.h>
+#include <Messages/RequestWorldAreas.h>
+#include <Messages/RequestModPack.h>
+#include <Messages/RequestModEffect.h>
 #include <Messages/PlayerRespawnRequest.h>
 #include <Messages/DialogueRequest.h>
 #include <Messages/SubtitleRequest.h>
+#include <Messages/RequestNpcTalk.h>
+#include <Messages/RequestVoice.h>
 #include <Messages/PlayerDialogueRequest.h>
 #include <Messages/PlayerLevelRequest.h>
 #include <Messages/TeleportRequest.h>
@@ -72,7 +85,7 @@ struct ClientMessageFactory
             PartyChangeLeaderRequest, PartyKickRequest, RequestActorValueChanges, RequestActorMaxValueChanges, EnterExteriorCellRequest, RequestHealthChangeBroadcast, ActivateRequest, LockChangeRequest, AssignObjectsRequest, RequestDeathStateChange, ShiftGridCellRequest,
             RequestOwnershipTransfer, RequestOwnershipClaim, RequestObjectInventoryChanges, SpellCastRequest, ProjectileLaunchRequest, InterruptCastRequest, AddTargetRequest, ScriptAnimationRequest, DrawWeaponRequest, MountRequest, NewPackageRequest, RequestRespawn, SyncExperienceRequest,
             RequestEquipmentChanges, SendChatMessageRequest, TeleportCommandRequest, PlayerRespawnRequest, DialogueRequest, SubtitleRequest, PlayerDialogueRequest, PlayerLevelRequest, TeleportRequest, RequestPlayerHealthUpdate, RequestWeatherChange, RequestCurrentWeather, RequestSetWaypoint,
-            RequestRemoveWaypoint, RemoveSpellRequest, SetTimeCommandRequest, RequestActionEvents, RequestTimeSkip>;
+            RequestRemoveWaypoint, RemoveSpellRequest, SetTimeCommandRequest, RequestActionEvents, RequestTimeSkip, RequestWorldChunk, RequestCharacterSave, RequestQuestRewards, RequestMapUpdate, RequestTradeItem, RequestWorldMarks, RequestWorldDrops, RequestQuestState, RequestWorldAreas, RequestModPack, RequestModEffect, RequestNpcTalk, RequestVoice>;
 
         return s_visitor(std::forward<T>(func));
     }

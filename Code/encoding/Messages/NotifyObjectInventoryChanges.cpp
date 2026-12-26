@@ -1,3 +1,4 @@
+#include <Structs/ReadCount.h>
 #include <Messages/NotifyObjectInventoryChanges.h>
 #include <TiltedCore/Serialization.hpp>
 
@@ -16,7 +17,7 @@ void NotifyObjectInventoryChanges::DeserializeRaw(TiltedPhoques::Buffer::Reader&
 {
     ServerMessage::DeserializeRaw(aReader);
 
-    auto count = Serialization::ReadVarInt(aReader) & 0xFF;
+    auto count = ReadCount(aReader) & 0xFF;
 
     for (auto i = 0u; i < count; ++i)
     {

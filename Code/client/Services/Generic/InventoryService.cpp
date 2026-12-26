@@ -40,6 +40,7 @@ InventoryService::InventoryService(World& aWorld, entt::dispatcher& aDispatcher,
     m_inventoryChangeConnection = m_dispatcher.sink<NotifyInventoryChanges>().connect<&InventoryService::OnNotifyInventoryChanges>(this);
     m_equipmentChangeConnection = m_dispatcher.sink<NotifyEquipmentChanges>().connect<&InventoryService::OnNotifyEquipmentChanges>(this);
     m_inventorySnapshotConnection = m_dispatcher.sink<NotifyInventorySnapshot>().connect<&InventoryService::OnNotifyInventorySnapshot>(this);
+    m_drawWeaponConnection = m_dispatcher.sink<NotifyDrawWeapon>().connect<&InventoryService::OnNotifyDrawWeapon>(this);
 }
 
 void InventoryService::OnUpdate(const UpdateEvent& acUpdateEvent) noexcept
@@ -73,6 +74,12 @@ void InventoryService::OnInventoryChangeEvent(const InventoryChangeEvent& acEven
 
         serverId = ownership->ServerId;
         ownershipEpoch = ownership->OwnershipEpoch;
+        if (auto* pExpected = m_world.try_get<RemoteInventoryComponent>(*iter))
+        {
+            if (!acEvent.IsPlayerTransfer && m_world.all_of<LocalComponent>(*iter))
+                return;
+            pExpected->Content.AddOrRemoveEntry(acEvent.Item);
+        }
     }
     else
     {
@@ -117,6 +124,9 @@ void InventoryService::OnEquipmentChangeEvent(const EquipmentChangeEvent& acEven
         return;
     }
 
+    if (m_world.all_of<LocalComponent, RemoteInventoryComponent>(*iter))
+        return;
+
     Actor* pActor = Cast<Actor>(TESForm::GetById(acEvent.ActorId));
     if (!pActor)
         return;
@@ -153,6 +163,9 @@ void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& ac
         const auto remoteEntity = OwnershipSystem::AcceptRemoteUpdate(m_world, acMessage.ServerId, acMessage.OwnershipEpoch);
         if (remoteEntity)
         {
+            if (auto* pExpected = m_world.try_get<RemoteInventoryComponent>(*remoteEntity))
+                pExpected->Content.AddOrRemoveEntry(acMessage.Item);
+
             // The spawn request's inventory replaces the actor's once its 3D loads, so the change has to go there too
             if (auto* pWaitingFor3D = m_world.try_get<WaitingFor3D>(*remoteEntity))
             {
@@ -203,6 +216,9 @@ void InventoryService::OnNotifyEquipmentChanges(const NotifyEquipmentChanges& ac
         spdlog::debug("Discarded an equipment update for actor {:X} because epoch {} is no longer current", acMessage.ServerId, acMessage.OwnershipEpoch);
         return;
     }
+
+    if (auto* pExpected = m_world.try_get<RemoteInventoryComponent>(*entity))
+        pExpected->WornKnown = false;
 
     // Equipping before the 3D loads would be undone by the spawn request's inventory
     if (auto* pWaitingFor3D = m_world.try_get<WaitingFor3D>(*entity))
@@ -307,8 +323,17 @@ void InventoryService::OnNotifyInventorySnapshot(const NotifyInventorySnapshot& 
     ApplyRemoteInventory(m_world, *entity, acMessage.CurrentInventory);
 }
 
+void InventoryService::Expect(World& aWorld, const entt::entity aEntity, const Inventory& acInventory) noexcept
+{
+    auto& expected = aWorld.get_or_emplace<RemoteInventoryComponent>(aEntity);
+    const auto cNow = std::chrono::steady_clock::now();
+    expected = {acInventory, cNow + 2s, cNow};
+}
+
 void InventoryService::ApplyRemoteInventory(World& aWorld, const entt::entity aEntity, const Inventory& acInventory) noexcept
 {
+    Expect(aWorld, aEntity, acInventory);
+
     // The spawn request's inventory is applied once the 3D loads, anything applied before that would be overwritten
     if (auto* pWaitingFor3D = aWorld.try_get<WaitingFor3D>(aEntity))
     {
@@ -327,10 +352,64 @@ void InventoryService::ApplyRemoteInventory(World& aWorld, const entt::entity aE
         pActor->SetActorInventory(acInventory);
 }
 
+void InventoryService::OnNotifyDrawWeapon(const NotifyDrawWeapon& acMessage) noexcept
+{
+    m_drawnWeapons[acMessage.Id] = {acMessage.IsWeaponDrawn, 0, std::chrono::steady_clock::now() + 2s};
+}
+
+void InventoryService::CheckDrawnWeapons() noexcept
+{
+    const auto cNow = std::chrono::steady_clock::now();
+    for (auto it = m_drawnWeapons.begin(); it != m_drawnWeapons.end();)
+    {
+        auto& weapon = it.value();
+        if (cNow < weapon.CheckAt)
+        {
+            ++it;
+            continue;
+        }
+
+        Actor* pActor = nullptr;
+        auto view = m_world.view<RemoteComponent, FormIdComponent>();
+        for (auto entity : view)
+        {
+            if (view.get<RemoteComponent>(entity).Id != it->first)
+                continue;
+            if (auto* pWaitingFor3D = m_world.try_get<WaitingFor3D>(entity))
+                pWaitingFor3D->SpawnRequest.IsWeaponDrawn = weapon.Drawn;
+            else
+                pActor = Cast<Actor>(TESForm::GetById(view.get<FormIdComponent>(entity).Id));
+            break;
+        }
+
+        // Drawn, but this game's idea of someone else is that they have no reason to: it wants to put it away and isn't
+        // allowed to, so 4 looks the same as 3
+        if (!pActor || !pActor->GetNiNode() || pActor->IsDead() || (weapon.Drawn ? pActor->actorState.IsWeaponDrawn() : pActor->actorState.GetWeaponState() == 0) || weapon.Tries >= 3)
+        {
+            it = m_drawnWeapons.erase(it);
+            continue;
+        }
+
+        // Between the two and staying there: the animation that would end it never came, and until it does no other one plays
+        const uint32_t cState = pActor->actorState.GetWeaponState();
+        spdlog::info("Weapon of {:X} is {} for its owner but not here (state {}), try {}", pActor->formID, weapon.Drawn ? "drawn" : "put away", cState, weapon.Tries + 1);
+        if (cState != 0 && cState != 3)
+            pActor->actorState.ClearWeaponState();
+        if (weapon.Drawn || cState == 3)
+            pActor->SetWeaponDrawnEx(weapon.Drawn);
+        ++weapon.Tries;
+        weapon.CheckAt = cNow + 3s;
+        ++it;
+    }
+}
+
 void InventoryService::RunWeaponStateUpdates() noexcept
 {
     if (!m_transport.IsConnected())
+    {
+        m_drawnWeapons.clear();
         return;
+    }
 
     static std::chrono::steady_clock::time_point lastSendTimePoint;
     constexpr auto cDelayBetweenUpdates = 500ms;
@@ -340,6 +419,7 @@ void InventoryService::RunWeaponStateUpdates() noexcept
         return;
 
     lastSendTimePoint = now;
+    CheckDrawnWeapons();
 
     auto view = m_world.view<FormIdComponent, LocalComponent>();
 
@@ -348,6 +428,9 @@ void InventoryService::RunWeaponStateUpdates() noexcept
         const auto& formIdComponent = view.get<FormIdComponent>(entity);
         Actor* const pActor = Cast<Actor>(TESForm::GetById(formIdComponent.Id));
         auto& localComponent = view.get<LocalComponent>(entity);
+
+        if (!pActor)
+            continue;
 
         bool isWeaponDrawn = pActor->actorState.IsWeaponDrawn();
         if (isWeaponDrawn != localComponent.IsWeaponDrawn)

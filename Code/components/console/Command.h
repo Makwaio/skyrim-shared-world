@@ -89,6 +89,7 @@ public:
     const size_t m_argCount;
     Type* m_pArgIndicesArray = nullptr;
     std::function<void(ArgStack&)> m_Handler;
+    bool m_takesLine = false; // one string argument: everything typed after the command
 
     // Next static node.
     CommandBase* next = nullptr;

@@ -50,7 +50,13 @@ void CalendarService::OnTimeUpdate(const ServerTimeSettings& acMessage) noexcept
     m_onlineTime.m_timeModel.TimeScale = acMessage.timeModel.TimeScale;
     m_onlineTime.m_timeModel.Time = acMessage.timeModel.Time;
 
-    if (m_world.GetServerSettings().SyncPlayerCalendar)
+    if (acMessage.DaysPassed > 0.f)
+    {
+        auto* pDaysPassed = TimeData::Get()->GameDaysPassed;
+        m_daysPassed = pDaysPassed->f = std::max(pDaysPassed->f, acMessage.DaysPassed);
+    }
+
+    if (m_world.GetServerSettings().SyncPlayerCalendar || acMessage.DaysPassed > 0.f)
     {
         m_onlineTime.m_timeModel.Day = acMessage.timeModel.Day;
         m_onlineTime.m_timeModel.Month = acMessage.timeModel.Month;
@@ -103,6 +109,7 @@ void CalendarService::OnDisconnected(const DisconnectedEvent&) noexcept
 {
     m_timeSkipPending = false;
     m_timeSkipEndDays = 0.f;
+    m_lastTick = 0;
 
     // signal a time transition
     m_fadeTimer = 0.f;
@@ -179,7 +186,10 @@ void CalendarService::HandleUpdate(const UpdateEvent& aEvent) noexcept
         pGameTime->GameDay->f = m_onlineTime.m_timeModel.Day;
         pGameTime->GameMonth->f = m_onlineTime.m_timeModel.Month;
         pGameTime->GameYear->f = m_onlineTime.m_timeModel.Year;
-        pGameTime->GameDaysPassed->f += m_onlineTime.GetDeltaTime(delta) * (1.f / 24.f);
+        if (std::abs(m_daysPassed - pGameTime->GameDaysPassed->f) > 0.0001 * std::max(1.0, m_daysPassed))
+            m_daysPassed = pGameTime->GameDaysPassed->f; // changed by the game, or by the server
+        m_daysPassed += m_onlineTime.GetDeltaTime(delta) / 24.0;
+        pGameTime->GameDaysPassed->f = static_cast<float>(m_daysPassed);
 
         // time transition in
         if (m_fadeTimer < kTransitionSpeed)

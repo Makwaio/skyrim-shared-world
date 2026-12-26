@@ -49,6 +49,8 @@
 #include <Structs/Skyrim/AnimationGraphDescriptor_BHR_Master.h>
 
 #include <Games/Overrides.h>
+#include <Forms/AlchemyItem.h>
+#include <Services/WorldDropsService.h>
 #include <Games/Skyrim/BSAnimationGraphManager.h>
 #include <Havok/hkbStateMachine.h>
 #include <Havok/hkbBehaviorGraph.h>
@@ -718,11 +720,21 @@ void Actor::SetMagicEquipment(const MagicEquipment& acEquipment) noexcept
 
 void Actor::SetActorValues(const ActorValues& acActorValues) noexcept
 {
+    // No health at all means the other game read them before they were made. Putting that on someone kills them, here only.
+    const auto cMaxHealth = acActorValues.ActorMaxValuesList.find(ActorValueInfo::kHealth);
+    const bool cSkipHealth = cMaxHealth != acActorValues.ActorMaxValuesList.end() && cMaxHealth->second <= 0.f;
+
     for (auto& value : acActorValues.ActorMaxValuesList)
-        ForceActorValue(ActorValueOwner::ForceMode::PERMANENT, value.first, value.second);
+    {
+        if (!cSkipHealth || value.first != ActorValueInfo::kHealth)
+            ForceActorValue(ActorValueOwner::ForceMode::PERMANENT, value.first, value.second);
+    }
 
     for (auto& value : acActorValues.ActorValuesList)
-        ForceActorValue(ActorValueOwner::ForceMode::DAMAGE, value.first, value.second);
+    {
+        if (!cSkipHealth || value.first != ActorValueInfo::kHealth)
+            ForceActorValue(ActorValueOwner::ForceMode::DAMAGE, value.first, value.second);
+    }
 }
 
 void Actor::SetFactions(const Factions& acFactions) noexcept
@@ -766,6 +778,47 @@ void Actor::SetPlayerTeammate(bool aSet) noexcept
     TP_THIS_FUNCTION(TSetPlayerTeammate, void, Actor, bool aSet, bool abCanDoFavor);
     POINTER_SKYRIMSE(TSetPlayerTeammate, setPlayerTeammate, 37717);
     return TiltedPhoques::ThisCall(setPlayerTeammate, this, aSet, true);
+}
+
+// What an actor holds is written down in their process too, with pointers to the item's extra data in the inventory. After
+// their inventory got set again such a pointer can be left to data that is gone, and the game reads it at its next look at
+// the weapon's enchantment: three crashes at login in one night (25/12, 0x17E8A8 below 0x6D9D50).
+void Actor::DropStaleHands() noexcept
+{
+    MiddleProcess* pProcess = currentProcess ? currentProcess->middleProcess : nullptr;
+    if (!pProcess)
+        return;
+    for (InventoryEntry* pHeld : {pProcess->leftEquippedObject, pProcess->rightEquippedObject, pProcess->ammoEquippedObject})
+    {
+        if (!pHeld || !pHeld->pObject || !pHeld->pExtraLists || !pHeld->pExtraLists->entry.data)
+            continue;
+        const auto* pChanges = GetContainerChanges();
+        if (!pChanges || !pChanges->entries)
+            return;
+        ExtraDataList* pWorn = nullptr;
+        for (auto* pNode = &pHeld->pExtraLists->entry; pNode; pNode = pNode->next)
+        {
+            if (!pNode->data)
+                continue;
+            bool there = false;
+            for (auto* pEntry : *pChanges->entries)
+            {
+                if (!pEntry || pEntry->form != pHeld->pObject || !pEntry->dataList)
+                    continue;
+                for (ExtraDataList* pList : *pEntry->dataList)
+                {
+                    there |= pList == pNode->data;
+                    const auto cWorn = pHeld == pProcess->leftEquippedObject ? ExtraDataType::WornLeft : ExtraDataType::Worn;
+                    if (pList && pList->Contains(cWorn))
+                        pWorn = pList;
+                }
+            }
+            if (there)
+                continue;
+            spdlog::warn("Actor {:X} holds {:X} with extra data that is gone, {}", formID, pHeld->pObject->formID, pWorn ? "taking the worn one's" : "without it now");
+            pNode->data = pWorn;
+        }
+    }
 }
 
 void Actor::UnEquipAll() noexcept
@@ -843,6 +896,15 @@ void Actor::Reset() noexcept
     PAPYRUS_FUNCTION(void, ObjectReference, Reset, int, TESObjectREFR*);
 
     s_pReset(this, 0, nullptr);
+}
+
+void Actor::MoveHome() noexcept
+{
+    using ObjectReference = TESObjectREFR;
+
+    PAPYRUS_FUNCTION(void, ObjectReference, MoveToMyEditorLocation);
+
+    s_pMoveToMyEditorLocation(this);
 }
 
 bool Actor::PlayIdle(TESIdleForm* apIdle) noexcept
@@ -1081,6 +1143,7 @@ void* TP_MAKE_THISCALL(HookPickUpObject, Actor, TESObjectREFR* apObject, int32_t
         Inventory::Entry item{};
         modSystem.GetServerModId(apObject->baseForm->formID, item.BaseId);
         item.Count = aCount;
+        AlchemyItem::Describe(apObject->baseForm, item);
 
         if (apObject->GetExtraDataList())
             apThis->GetItemFromExtraData(item, apObject->GetExtraDataList());
@@ -1102,20 +1165,55 @@ void Actor::PickUpObject(TESObjectREFR* apObject, int32_t aCount, bool aUnk1, fl
 
 void* TP_MAKE_THISCALL(HookDropObject, Actor, void* apResult, TESBoundObject* apObject, ExtraDataList* apExtraData, int32_t aCount, NiPoint3* apLocation, NiPoint3* apRotation)
 {
+    // The game that runs this NPC drops it, and the others get it from there. Each used to drop its own, or none.
+    const bool cSharing = WorldDropsService::IsSharing();
+    if (cSharing && apThis->GetExtension()->IsRemote())
+    {
+        *static_cast<uint32_t*>(apResult) = 0;
+        return apResult;
+    }
+
     auto& modSystem = World::Get().GetModSystem();
 
     Inventory::Entry item{};
     modSystem.GetServerModId(apObject->formID, item.BaseId);
-    item.Count = -aCount;
+    AlchemyItem::Describe(apObject, item);
 
     if (apExtraData)
         apThis->GetItemFromExtraData(item, apExtraData);
+    item.Count = -aCount;
+    Inventory::Entry dropped = item;
+    dropped.Count = aCount;
 
     QueueActorInventoryChange(InventoryChangeEvent(apThis->formID, std::move(item), true));
 
     ScopedInventoryOverride _;
 
-    return TiltedPhoques::ThisCall(RealDropObject, apThis, apResult, apObject, apExtraData, aCount, apLocation, apRotation);
+    void* pResult = TiltedPhoques::ThisCall(RealDropObject, apThis, apResult, apObject, apExtraData, aCount, apLocation, apRotation);
+    TESObjectREFR* pDropped = TESObjectREFR::GetByHandle(*static_cast<uint32_t*>(apResult));
+    if (pDropped && !apLocation && apThis->parentCell)
+    {
+        // The game often forgets to add where the actor stands, and the thing ends up in the middle of the world: gone for
+        // whoever dropped it (24/12)
+        const auto cFar = [apThis](const NiPoint3& acAt) { return std::abs(acAt.x - apThis->position.x) + std::abs(acAt.y - apThis->position.y) > 1000.f; };
+        if (cFar(pDropped->position))
+        {
+            NiPoint3 position = apThis->position;
+            position.x += pDropped->position.x;
+            position.y += pDropped->position.y;
+            position.z += pDropped->position.z;
+            if (cFar(position))
+            {
+                position = apThis->position;
+                position.z += 60.f;
+            }
+            spdlog::info("Drop of {:X} landed at {:.0f} {:.0f}, moved to {:.0f} {:.0f} next to {:X}", pDropped->formID, pDropped->position.x, pDropped->position.y, position.x, position.y, apThis->formID);
+            pDropped->MoveTo(apThis->parentCell, position);
+        }
+    }
+    if (cSharing)
+        WorldDropsService::Dropped(apThis, std::move(dropped), pDropped);
+    return pResult;
 }
 
 void Actor::DropOrPickUpObject(const Inventory::Entry& arEntry, NiPoint3* apLocation, NiPoint3* apRotation) noexcept
@@ -1137,11 +1235,12 @@ void Actor::DropOrPickUpObject(const Inventory::Entry& arEntry, NiPoint3* apLoca
     // TODO: pick up
 }
 
-void Actor::DropObject(TESBoundObject* apObject, ExtraDataList* apExtraData, int32_t aCount, NiPoint3* apLocation, NiPoint3* apRotation) noexcept
+uint32_t Actor::DropObject(TESBoundObject* apObject, ExtraDataList* apExtraData, int32_t aCount, NiPoint3* apLocation, NiPoint3* apRotation) noexcept
 {
     spdlog::debug("Dropping object, form id: {:X}, count: {}, actor: {:X}", apObject->formID, aCount, formID);
     BSPointerHandle<TESObjectREFR> result{};
     TiltedPhoques::ThisCall(RealDropObject, this, &result, apObject, apExtraData, aCount, apLocation, apRotation);
+    return result.handle.iBits;
 }
 
 TP_THIS_FUNCTION(TUpdateDetectionState, void, ActorKnowledge, void*);
@@ -1231,11 +1330,36 @@ float TP_MAKE_THISCALL(HookSpeakSoundFunction, Actor, const char* apName, uint32
     return TiltedPhoques::ThisCall(RealSpeakSoundFunction, apThis, apName, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14);
 }
 
-void Actor::SpeakSound(const char* pFile)
+float Actor::SpeakSound(const char* pFile)
 {
     uint32_t handle[3]{};
     handle[0] = -1;
-    TiltedPhoques::ThisCall(RealSpeakSoundFunction, this, pFile, handle, 0, 0x32, 0, 0, 0, 0, 0, 0, 0, 1, 1);
+    return TiltedPhoques::ThisCall(RealSpeakSoundFunction, this, pFile, handle, 0, 0x32, 0, 0, 0, 0, 0, 0, 0, 1, 1);
+}
+
+void Actor::SetMouth(float aOpen, float aRound) noexcept
+{
+    // BSFaceGenAnimationData: the shapes of the mouth that the console command mfg uses, at 0x80
+    struct Keyframe
+    {
+        void* pVtable;
+        uint32_t Type;
+        float Timer;
+        float* pValues;
+        uint32_t Count;
+        bool IsUpdated;
+    };
+    static_assert(sizeof(Keyframe) == 0x20);
+    auto* pData = reinterpret_cast<uint8_t*>(GetFaceGenAnimationData());
+    if (!pData)
+        return;
+    auto* pPhonemes = reinterpret_cast<Keyframe*>(pData + 0x80);
+    if (!pPhonemes->pValues || pPhonemes->Count != 16)
+        return;
+    constexpr uint32_t kAah = 0, kOh = 11;
+    pPhonemes->pValues[kAah] = aOpen * (1.f - aRound);
+    pPhonemes->pValues[kOh] = aOpen * aRound;
+    pPhonemes->IsUpdated = false;
 }
 
 char TP_MAKE_THISCALL(HookActorProcess, Actor, float aDeltaTime)
@@ -1293,6 +1417,111 @@ bool TP_MAKE_THISCALL(HookIsFleeing, Actor)
         return false;
     
     return TiltedPhoques::ThisCall(RealIsFleeing, apThis);
+}
+
+// What an actor still has to put on or take off, once they've loaded (list at MiddleProcess + 0x188)
+struct QueuedEquip
+{
+    QueuedEquip* pNext;
+    TESForm* pItem;
+    ExtraDataList* pExtraDataList;
+};
+
+TP_THIS_FUNCTION(TEquipQueued, void, AIProcess, Actor* apActor);
+static TEquipQueued* RealEquipQueued = nullptr;
+
+// Their things may have been replaced since then (SetInventory), and the item's data is gone with the old ones
+void TP_MAKE_THISCALL(HookEquipQueued, AIProcess, Actor* apActor)
+{
+    auto* pFirst = apThis->middleProcess ? *reinterpret_cast<QueuedEquip**>(reinterpret_cast<uint8_t*>(apThis->middleProcess) + 0x188) : nullptr;
+    for (QueuedEquip* pQueued = pFirst; pQueued && apActor; pQueued = pQueued->pNext)
+    {
+        if (!pQueued->pExtraDataList)
+            continue;
+        bool isThere = false;
+        const auto* pChanges = apActor->GetContainerChanges();
+        if (pChanges && pChanges->entries)
+        {
+            for (const auto* pEntry : *pChanges->entries)
+            {
+                if (!pEntry || pEntry->form != pQueued->pItem || !pEntry->dataList)
+                    continue;
+                for (const ExtraDataList* pExtraDataList : *pEntry->dataList)
+                    isThere |= pExtraDataList == pQueued->pExtraDataList;
+            }
+        }
+        if (!isThere)
+        {
+            spdlog::info("Actor {:X} was going to put on or take off {:X}, which has been replaced", apActor->formID, pQueued->pItem ? pQueued->pItem->formID : 0);
+            pQueued->pExtraDataList = nullptr;
+        }
+    }
+    TiltedPhoques::ThisCall(RealEquipQueued, apThis, apActor);
+}
+
+// A fight that ends on one thread while it's joined on another leaves no controller here, and the game doesn't check
+using TAddCombatTarget = void(CombatController* apController, Actor* apActor, Actor* apTarget);
+static TAddCombatTarget* RealAddCombatTarget = nullptr;
+
+static void HookAddCombatTarget(CombatController* apController, Actor* apActor, Actor* apTarget)
+{
+    if (apController)
+        RealAddCombatTarget(apController, apActor, apTarget);
+}
+
+// The attack an actor is making, kept in HighProcess + 0x258 as a counted pointer (BGSAttackData: spell at 0x20)
+struct AttackDataView
+{
+    uintptr_t pVtable;
+    int32_t refCount;
+    uint32_t pad0C;
+    uint8_t unk10[0x10];
+    uintptr_t* pAttackSpell;
+};
+static_assert(offsetof(AttackDataView, pAttackSpell) == 0x20);
+
+static bool IsAttackDataUsable(const AttackDataView* apData) noexcept
+{
+    const auto cInGame = [](const uintptr_t aAddress) { return aAddress > 0x140000000 && aAddress < 0x148000000; };
+    // Asked rather than tried with __try: the crash handler sees those first and ends the game
+    const auto cReadable = [](const void* apMemory, const size_t aSize)
+    {
+        MEMORY_BASIC_INFORMATION info{};
+        if (reinterpret_cast<uintptr_t>(apMemory) % 8 != 0 || VirtualQuery(apMemory, &info, sizeof(info)) == 0 || info.State != MEM_COMMIT || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+            return false;
+        return reinterpret_cast<uintptr_t>(apMemory) + aSize <= reinterpret_cast<uintptr_t>(info.BaseAddress) + info.RegionSize;
+    };
+    if (!cReadable(apData, sizeof(AttackDataView)) || !cInGame(apData->pVtable) || apData->refCount <= 0 || apData->refCount > 1000000)
+        return false;
+    return !apData->pAttackSpell || (cReadable(apData->pAttackSpell, sizeof(uintptr_t)) && cInGame(*apData->pAttackSpell));
+}
+
+TP_THIS_FUNCTION(TGetAttackData, AttackDataView**, Actor);
+static TGetAttackData* RealGetAttackData = nullptr;
+
+// The game doesn't check that the attack still exists, and with hits, animations and base changes on several threads it
+// sometimes doesn't: the hit then casts the attack's spell from memory that's something else by now
+AttackDataView** TP_MAKE_THISCALL(HookGetAttackData, Actor)
+{
+    AttackDataView** ppData = TiltedPhoques::ThisCall(RealGetAttackData, apThis);
+    if (ppData && *ppData && !IsAttackDataUsable(*ppData))
+    {
+        spdlog::warn("Actor {:X}, base {:X}, was attacking with an attack that no longer exists", apThis->formID, apThis->baseForm ? apThis->baseForm->formID : 0);
+        *ppData = nullptr;
+    }
+    return ppData;
+}
+
+// How much charge is left on what the player holds, asked every frame. Taking a weapon off the frame before can still have
+// left the old pointer there, so look right before it gets used.
+TP_THIS_FUNCTION(TGetHeldCharge, float, Actor, InventoryEntry* apHeld, uint32_t aLeft);
+static TGetHeldCharge* RealGetHeldCharge = nullptr;
+
+float TP_MAKE_THISCALL(HookGetHeldCharge, Actor, InventoryEntry* apHeld, uint32_t aLeft)
+{
+    if (apHeld)
+        apThis->DropStaleHands();
+    return TiltedPhoques::ThisCall(RealGetHeldCharge, apThis, apHeld, aLeft);
 }
 
 static TiltedPhoques::Initializer s_actorHooks(
@@ -1366,4 +1595,20 @@ static TiltedPhoques::Initializer s_actorHooks(
         TP_HOOK(&RealSpeakSoundFunction, HookSpeakSoundFunction);
         TP_HOOK(&RealAddDeathItems, HookAddDeathItems);
         TP_HOOK(&RealIsFleeing, HookIsFleeing);
+
+        POINTER_SKYRIMSE(TEquipQueued, s_equipQueued, 39814);
+        RealEquipQueued = s_equipQueued.Get();
+        TP_HOOK(&RealEquipQueued, HookEquipQueued);
+
+        POINTER_SKYRIMSE(TAddCombatTarget, s_addCombatTarget, 39361);
+        RealAddCombatTarget = s_addCombatTarget.Get();
+        TP_HOOK(&RealAddCombatTarget, HookAddCombatTarget);
+
+        POINTER_SKYRIMSE(TGetAttackData, s_getAttackData, 38578);
+        RealGetAttackData = s_getAttackData.Get();
+        TP_HOOK(&RealGetAttackData, HookGetAttackData);
+
+        POINTER_SKYRIMSE(TGetHeldCharge, s_getHeldCharge, 38823);
+        RealGetHeldCharge = s_getHeldCharge.Get();
+        TP_HOOK(&RealGetHeldCharge, HookGetHeldCharge);
     });

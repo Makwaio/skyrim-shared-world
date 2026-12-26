@@ -64,6 +64,8 @@ struct TESObjectREFR : TESForm
 
     static void GetItemFromExtraData(Inventory::Entry& arEntry, ExtraDataList* apExtraDataList) noexcept;
     static ExtraDataList* GetExtraDataFromItem(const Inventory::Entry& arEntry) noexcept;
+    // The piece in this inventory that is like that entry, to hand to the game
+    ExtraDataList* FindExtraData(const TESForm* apBase, const Inventory::Entry& acEntry) noexcept;
 
     virtual void sub_3B();
     virtual void sub_3C();
@@ -105,7 +107,7 @@ struct TESObjectREFR : TESForm
     virtual void sub_60();
     virtual BSFaceGenNiNode* GetFaceGenNiNode();
     virtual void sub_62();
-    virtual void sub_63();
+    virtual struct BSFaceGenAnimationData* GetFaceGenAnimationData(); // 63
     virtual void sub_64();
     virtual void DetachHavok();
     virtual void sub_66();

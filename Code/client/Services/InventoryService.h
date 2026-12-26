@@ -10,6 +10,7 @@ struct InventoryChangeEvent;
 struct EquipmentChangeEvent;
 struct NotifyEquipmentChanges;
 struct NotifyInventorySnapshot;
+struct NotifyDrawWeapon;
 struct Inventory;
 struct Actor;
 
@@ -60,6 +61,8 @@ struct InventoryService
     /**
      * @brief Applies a full inventory from the server to a remote actor, or to its pending spawn if its 3D isn't loaded yet.
      */
+    // What this actor carries in its owner's game
+    static void Expect(World& aWorld, entt::entity aEntity, const Inventory& acInventory) noexcept;
     static void ApplyRemoteInventory(World& aWorld, entt::entity aEntity, const Inventory& acInventory) noexcept;
     /**
      * @brief Applies an equipment change relayed from an actor's owner.
@@ -72,6 +75,17 @@ private:
      * and if so, send the new states to the server.
      */
     void RunWeaponStateUpdates() noexcept;
+    // Someone else drew their weapon or put it away. If the animation didn't do that here, do it now.
+    void OnNotifyDrawWeapon(const NotifyDrawWeapon& acMessage) noexcept;
+    void CheckDrawnWeapons() noexcept;
+
+    struct DrawnWeapon
+    {
+        bool Drawn{};
+        uint8_t Tries{};
+        std::chrono::steady_clock::time_point CheckAt{};
+    };
+    Map<uint32_t, DrawnWeapon> m_drawnWeapons{}; // by server id
 
     World& m_world;
     entt::dispatcher& m_dispatcher;
@@ -83,4 +97,5 @@ private:
     entt::scoped_connection m_inventoryChangeConnection;
     entt::scoped_connection m_equipmentChangeConnection;
     entt::scoped_connection m_inventorySnapshotConnection;
+    entt::scoped_connection m_drawWeaponConnection;
 };

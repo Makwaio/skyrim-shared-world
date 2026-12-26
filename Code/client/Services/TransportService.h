@@ -34,6 +34,24 @@ struct TransportService : Client
     void OnUpdate() override;
 
     [[nodiscard]] bool IsOnline() const noexcept { return m_connected; }
+
+    // Remembers where it connects and the server password, so the shared world can reconnect after loading the
+    // server's world offline (Skyrim Together expects saves to be loaded before connecting)
+    using Client::Connect;
+    bool Connect(const std::string& acEndpoint) noexcept
+    {
+        m_lastEndpoint = acEndpoint;
+        return Client::Connect(acEndpoint);
+    }
+    bool Reconnect() noexcept
+    {
+        if (m_lastEndpoint.empty())
+            return false;
+        m_serverPassword = m_lastServerPassword;
+        return Client::Connect(m_lastEndpoint);
+    }
+    [[nodiscard]] const std::string& GetLastEndpoint() const noexcept { return m_lastEndpoint; }
+    [[nodiscard]] const String& GetLastServerPassword() const noexcept { return m_lastServerPassword; }
     void SetServerPassword(const std::string& acPassword) noexcept { m_serverPassword = acPassword; }
     const uint32_t& GetLocalPlayerId() const noexcept { return m_localPlayerId; }
 
@@ -60,6 +78,8 @@ private:
     entt::dispatcher& m_dispatcher;
     bool m_connected;
     String m_serverPassword{};
+    String m_lastServerPassword{};
+    std::string m_lastEndpoint{};
     uint32_t m_localPlayerId;
     double m_lastPollTime{};
 

@@ -36,13 +36,16 @@ void CalendarService::OnUpdate(const UpdateEvent&) noexcept
     auto delta = now - m_lastTick;
     m_lastTick = now;
     m_dateTime.Update(delta);
+    if (m_daysPassed > 0.0)
+        m_daysPassed += m_dateTime.GetDeltaTime(delta) / 24.0;
 }
 
 void CalendarService::OnPlayerJoin(const PlayerJoinEvent& acEvent) noexcept
 {
     ServerTimeSettings timeMsg;
     // the player with the furthest date is used
-    bool playerHasFurthestTime = acEvent.PlayerTime.GetTimeInDays() > m_dateTime.GetTimeInDays();
+    // Not once the shared world has its date: this is still the one of their own save
+    bool playerHasFurthestTime = m_daysPassed == 0.0 && acEvent.PlayerTime.GetTimeInDays() > m_dateTime.GetTimeInDays();
 
     if (playerHasFurthestTime)
     {
@@ -61,6 +64,7 @@ void CalendarService::OnPlayerJoin(const PlayerJoinEvent& acEvent) noexcept
     timeMsg.timeModel.Day = m_dateTime.m_timeModel.Day;
     timeMsg.timeModel.Month = m_dateTime.m_timeModel.Month;
     timeMsg.timeModel.Year = m_dateTime.m_timeModel.Year;
+    timeMsg.DaysPassed = static_cast<float>(m_daysPassed);
 
     if (playerHasFurthestTime)
         GameServer::Get()->SendToPlayers(timeMsg);
@@ -102,6 +106,25 @@ bool CalendarService::SetDate(int aDay, int aMonth, float aYear) noexcept
         }
     }
     return false;
+}
+
+void CalendarService::OnWorldTime(double aDaysPassed, uint32_t aDay, uint32_t aMonth, uint32_t aYear) noexcept
+{
+    if (!(aDaysPassed > 0.0 && aDaysPassed < 1000000.0) || aMonth > 11 || aDay < 1 || aDay > 31 || aYear > 9999)
+        return;
+    if (aDaysPassed > m_daysPassed)
+    {
+        const bool cFirst = m_daysPassed == 0.0;
+        spdlog::info("Shared world: {} days old, was {} here", aDaysPassed, m_daysPassed);
+        m_daysPassed = aDaysPassed;
+        if (cFirst)
+        {
+            m_dateTime.m_timeModel.Day = aDay;
+            m_dateTime.m_timeModel.Month = aMonth;
+            m_dateTime.m_timeModel.Year = aYear;
+        }
+    }
+    SendTimeResync();
 }
 
 void CalendarService::OnPlayerLeave(const PlayerLeaveEvent& acEvent) noexcept
@@ -150,6 +173,8 @@ void CalendarService::UpdateTimeSkip() noexcept
 
     m_timeSkipRequests.clear();
     m_dateTime.AddHours(notify.Hours);
+    if (m_daysPassed > 0.0)
+        m_daysPassed += notify.Hours / 24.0;
     SendTimeResync();
 }
 
@@ -161,6 +186,7 @@ void CalendarService::SendTimeResync() noexcept
     timeMsg.timeModel.Day = m_dateTime.m_timeModel.Day;
     timeMsg.timeModel.Month = m_dateTime.m_timeModel.Month;
     timeMsg.timeModel.Year = m_dateTime.m_timeModel.Year;
+    timeMsg.DaysPassed = static_cast<float>(m_daysPassed);
     GameServer::Get()->SendToLoaded(timeMsg);
 }
 
@@ -198,6 +224,7 @@ bool CalendarService::SetTimeScale(float aScale) noexcept
         timeMsg.timeModel.Day = m_dateTime.m_timeModel.Day;
         timeMsg.timeModel.Month = m_dateTime.m_timeModel.Month;
         timeMsg.timeModel.Year = m_dateTime.m_timeModel.Year;
+    timeMsg.DaysPassed = static_cast<float>(m_daysPassed);
         GameServer::Get()->SendToPlayers(timeMsg);
         return true;
     }
