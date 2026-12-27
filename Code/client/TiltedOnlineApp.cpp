@@ -7,6 +7,7 @@
 #include <WindowsHook.hpp>
 
 #include <World.h>
+#include <HangWatch.h>
 
 #include <spdlog/spdlog.h>
 #include <spdlog/sinks/rotating_file_sink.h>
@@ -95,11 +96,13 @@ bool TiltedOnlineApp::BeginMain()
     if (IsNvidiaOverlayLoaded())
         ApplyNvidiaFix();
 
+    HangWatch::Start();
     return true;
 }
 
 bool TiltedOnlineApp::EndMain()
 {
+    HangWatch::LetGoOfInput();
     UninstallHooks();
     if (m_pDevice)
         m_pDevice->Release();
@@ -125,6 +128,7 @@ void TiltedOnlineApp::Update()
 
     *bAlwaysActive = 1;
 
+    HangWatch::Tick();
     World::Get().Update();
 }
 

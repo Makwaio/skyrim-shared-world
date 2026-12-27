@@ -3,6 +3,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -14,7 +15,13 @@ struct UpdateEvent;
 struct DisconnectedEvent;
 struct NotifyNpcTalk;
 struct NotifyNpcVoice;
+struct NotifyNpcsAway;
+struct NotifyJoint;
+struct HitEvent;
+struct InventoryChangeEvent;
 struct Actor;
+struct TESObjectREFR;
+struct SmokeKind;
 
 /**
  * @brief What a player types while standing in front of an NPC goes to that NPC too, and what it answers shows as a
@@ -29,16 +36,32 @@ struct NpcTalkService
 
     // On the main thread. True when there was someone to hear it.
     bool Say(const std::string& acText) noexcept;
+    // For tests: sends someone to a reference, 0 by path, 1 by keeping an offset, 2 lets them go again
+    // Straight after somebody on horseback, to be repeated a few times a second. See RiderService
+    static void RideTo(Actor* apRider, Actor* apTarget) noexcept;
+    static void StopRiding(Actor* apRider) noexcept;
+    void TestWalk(uint32_t aFormId, uint32_t aTargetId, int aHow, float aSpeed) noexcept;
+    // For tests: how somebody lies, sits or stands, after trying one way to get them up
+    void TestBody(uint32_t aFormId, const std::string& acWhat) noexcept;
     // Names worth knowing for whoever writes out what the player says
     [[nodiscard]] std::string NamesAround() const noexcept;
     // This player smokes something: someone nearby may have an opinion
     void OnSmoked(const std::string& acEvent) noexcept;
+    // With a lit joint in the player's mouth: another puff, or to whoever is in front of them
+    void Puff() noexcept;
+    void PassJoint() noexcept;
+    // This player picks something up
+    void OnTaking(TESObjectREFR* apObject) noexcept;
 
   protected:
+    void OnHit(const HitEvent& acEvent) noexcept;
+    void OnInventoryChange(const InventoryChangeEvent& acEvent) noexcept;
     void OnUpdate(const UpdateEvent&) noexcept;
     void OnDisconnected(const DisconnectedEvent&) noexcept;
     void OnNpcTalk(const NotifyNpcTalk& acMessage) noexcept;
     void OnNpcVoice(const NotifyNpcVoice& acMessage) noexcept;
+    void OnNpcsAway(const NotifyNpcsAway& acMessage) noexcept;
+    void OnJoint(const NotifyJoint& acMessage) noexcept;
 
     void OnDraw() noexcept;
 
@@ -62,6 +85,8 @@ struct NpcTalkService
         std::deque<Line> Lines;
         bool IsShowing{};
         Clock::time_point Until{};
+        Clock::time_point GetsUpBy{}; // was asleep, answers when out of bed
+        uint32_t Sound[3]{0xFFFFFFFF}; // Actor::SoundHandle of the line that is heard now
     };
 
     // An NPC that smokes, the way the mod's own scripts do it
@@ -75,6 +100,11 @@ struct NpcTalkService
         bool IsExhaling{};
         bool IsPlaying{}; // the game says the animation runs
         int Interrupted{};
+        // Afterwards it stays in the mouth
+        uint32_t JointId{};
+        std::chrono::seconds Left{300};
+        uint32_t SharedWith{}; // the player it can go back to
+        bool HasPuffed{};
     };
 
     // Someone who came along to smoke where nobody sees it
@@ -93,7 +123,8 @@ struct NpcTalkService
     void UpdateOuting() noexcept;
 
     [[nodiscard]] Actor* FindListener(const std::string& acText) noexcept;
-    bool Tell(Actor* apListener, const std::string& acText, bool aIsEvent) noexcept;
+    // aIsFirst: nothing happened, they just feel like talking. apOther: to each other instead of to the player
+    bool Tell(Actor* apListener, const std::string& acText, bool aIsEvent, bool aIsFirst = false, Actor* apOther = nullptr) noexcept;
     void Act(Actor* apActor, uint32_t aPlayerServerId, const std::string& acAction) noexcept;
     void StartSmoking(Actor* apActor, const std::string& acKind) noexcept;
     void StopSmoking(uint32_t aFormId) noexcept;
@@ -107,12 +138,393 @@ struct NpcTalkService
     TransportService& m_transport;
 
     std::unordered_map<uint32_t, Speaker> m_speakers; // by form id
+
+    void WakeUp(Actor* apActor, Actor* apPlayer) noexcept;
+    void UpdateAwake() noexcept;
+    std::unordered_map<uint32_t, Clock::time_point> m_awake;
+    std::unordered_map<uint32_t, uint32_t> m_wokenBy; // the player they get up for // out of bed until then, by form id
     std::map<uint32_t, std::string> m_subtitles; // what is on the screen now, drawn by another thread
     std::mutex m_drawLock;
     uint32_t m_lastListener{};
     Clock::time_point m_lastTalk{};
     std::unordered_map<uint32_t, Smoke> m_smoking; // by form id
     Outing m_outing;
+
+    // NPCs out for a player, hidden in every game
+    struct Hidden
+    {
+        bool IsAway{};
+        Clock::time_point At{}; // faded out by then
+    };
+    // NPCs who start by themselves
+    void UpdateInitiative() noexcept;
+    void StartTalk(Actor* apActor) noexcept;
+    void StartChat() noexcept;
+    // Awake, not busy, and nobody's enemy
+    [[nodiscard]] std::vector<Actor*> PeopleAround(float aReach) const noexcept;
+    Clock::time_point m_nextLook{}, m_nextFirst{}, m_nextChat{};
+    std::unordered_map<uint32_t, Clock::time_point> m_spokeUp;  // by form id
+    std::map<std::pair<uint32_t, uint32_t>, Clock::time_point> m_chatted;
+
+    // An NPC who walks ahead of a player. The game that has the NPC moves it, the player's own game says when they're there.
+    void Lead(Actor* apActor, Actor* apPlayer, uint32_t aPlaceId) noexcept;
+    void UpdateLead() noexcept;
+    struct Leading
+    {
+        uint32_t PlayerId{};
+        uint32_t PlaceId{};
+        bool IsForMe{};
+        bool IsQuiet{};
+        bool IsWalking{};
+        Clock::time_point Since{};
+        Clock::time_point Moved{};
+        float X{}, Y{}; // where they were then
+        bool UsesPath{}, HasPath{}; // the game's own path finding instead of keeping to the player
+        int Tries{};
+    };
+    std::unordered_map<uint32_t, Leading> m_leading; // by form id
+    Clock::time_point m_nextLead{};
+    uint32_t m_quietPlace{}; // the last one that was offered
+    uint32_t m_guard{};      // away from their post with this player
+    Clock::time_point m_guardUntil{};
+
+    // A guard who was attacking a player and got paid or talked out of it. Every game keeps this, the one that has the guard acts on it.
+    void MakePeace(Actor* apActor, Actor* apPlayer, uint32_t aGold, bool aIsAlly) noexcept;
+    void UpdatePeace() noexcept;
+    struct Peace
+    {
+        uint32_t PlayerId{};
+        bool IsAlly{}; // fights for the player now
+        Clock::time_point Since{};
+        Clock::time_point Until{};
+        Clock::time_point HurtAt{};
+        float Health{};
+    };
+    std::unordered_map<uint32_t, Peace> m_peace; // by form id
+    Clock::time_point m_nextPeace{};
+
+    // A guard who was told that this player did something. The game of the player who is accused does all of it.
+    void UpdateQuestion() noexcept;
+    void UpdateWatch() noexcept;
+
+    // Haggling, loans, and whoever comes to get their money back
+    [[nodiscard]] std::string DebtTraits(Actor* apActor) const noexcept;
+    [[nodiscard]] bool DebtAct(Actor* apActor, bool aIsMe, const std::string& acAction) noexcept;
+    void DebtUpdate() noexcept;
+    void DebtUpdateDeal() noexcept;
+    void DebtEndVisit() noexcept;
+    struct Deal
+    {
+        uint32_t FormId{}; // the merchant
+        uint32_t Percent{};
+        int32_t Gold{}; // this player's, before the trade
+        bool IsTrading{};
+        Clock::time_point Until{};
+    };
+    Deal m_deal;
+    struct Creditor // on their way to this player
+    {
+        uint32_t FormId{};
+        bool IsWalking{};
+        Clock::time_point Since{};
+        Clock::time_point NextTry{};
+    };
+    Creditor m_creditor;
+    std::map<uint32_t, uint32_t> m_owed; // who waits for how much, by form id. As the helper said a moment ago: kDebts
+    std::map<uint32_t, Clock::time_point> m_demanded;
+    Clock::time_point m_nextDebt{}, m_nextOwed{};
+    void EndQuestion() noexcept;
+    void CallOff(Actor* apGuard, Actor* apPlayer) noexcept;
+    [[nodiscard]] std::string WhatGuardsSee(Actor* apGuard) const noexcept;
+    struct Question
+    {
+        uint32_t FormId{};
+        bool IsAsking{};  // they stand in front of this player
+        bool IsChasing{}; // this player ran
+        bool IsWalking{};
+        Clock::time_point Since{};
+        Clock::time_point SeenAt{};
+        Clock::time_point FarSince{};
+        Clock::time_point NextTry{};
+    };
+    Question m_question;
+    Clock::time_point m_nextQuestion{}, m_nextWatch{};
+    // Whoever a player talked with not long ago, or who is speaking: a hit or a fight ends that, and they say something about it
+    struct FightTalk
+    {
+        Clock::time_point Talked{}, Said{}, Fought{}, Began{};
+        int Count{};       // lines in this fight
+        bool WasFighting{};
+    };
+    void UpdateFights() noexcept;
+    void CutOff(Actor* apActor) noexcept;
+    void TalksNow(Actor* apActor) noexcept;
+    std::unordered_map<uint32_t, FightTalk> m_fights; // by form id
+    std::set<uint32_t> m_hits;                        // by this player, since the last update
+    std::unordered_map<uint32_t, int> m_hurt; // by form id: hits of this player since they last talked
+    std::deque<std::pair<Clock::time_point, bool>> m_taken; // things that weren't this player's, and whether out of a pocket
+
+    // What an NPC set out to do, step by step. Every game keeps count, the one that has the NPC moves it, and the game of
+    // the player who asked for it tells the server when there is something to say.
+    void StartPlan(Actor* apActor, Actor* apPlayer, const std::string& acPlan) noexcept;
+    void UpdatePlans() noexcept;
+    struct Plan
+    {
+        uint32_t Id{};
+        uint32_t PlayerId{};
+        std::vector<std::string> Steps;
+        size_t At{};
+        bool IsForMe{};
+        bool HasSent{}; // and it was answered
+        int Sends{};
+        uint32_t Called{}; // someone else who was moved
+        uint32_t VictimId{};
+        float VictimHealth{};
+        bool HasStruck{};
+        Clock::time_point Since{};
+        Clock::time_point Moved{};
+        Clock::time_point NextTry{};
+        float X{}, Y{}, Z{};
+        float LastX{}, LastY{};
+    };
+    // Someone was paid to rob, stab or kill another NPC. The game of the player who paid has both of them meanwhile.
+    enum class Deed
+    {
+        kBusy,
+        kDone,
+        kFailed
+    };
+    Deed UpdateDeed(Actor* apActor, Plan& aPlan, const std::string& acVerb, Actor* apVictim) noexcept;
+    void Report(uint32_t aFormId, const std::string& acText) noexcept;
+    void UpdateReports() noexcept;
+    // Two NPCs with their fists, until one has enough
+    void BrawlStart(Actor* apOne, Actor* apOther) noexcept;
+    void BrawlUpdate() noexcept;
+    void BrawlClear() noexcept;
+    struct Brawl
+    {
+        struct Side
+        {
+            uint32_t FormId{};
+            std::vector<uint32_t> Held; // weapons, back in their hands afterwards
+            float Health{1.f};          // part of what they can have
+            bool MadeSafe{};             // protected only for this
+            Clock::time_point NextBlow{};
+        } Sides[2];
+        Clock::time_point Since{}; // or since it's over
+        bool IsForMe{}, HasBegun{}, IsOver{};
+    };
+    std::vector<Brawl> m_brawls;
+    Clock::time_point m_nextBrawl{};
+
+    struct DeedReport
+    {
+        uint32_t FormId{};
+        std::string Text;
+        int Tries{3};
+        Clock::time_point Next{};
+    };
+    std::vector<DeedReport> m_reports; // for the server, said more than once: it's deaf while they talk
+
+    // Neighbours stand together against dragons and bandits. Only for actors of this game.
+    void TownUpdate() noexcept;
+    void TownJoin(Actor* apActor, Actor* apFoe, bool aIsDragon) noexcept;
+    void TownLetGo(uint32_t aFormId) noexcept;
+    void TownEnd() noexcept;
+    [[nodiscard]] std::string TownTraits(uint32_t aFormId) const noexcept;
+    struct TownSide
+    {
+        float Confidence{}, Assistance{}; // their own
+        uint32_t FoeId{};
+        bool Fights{}, WasArmed{};
+        Clock::time_point Since{}, Seen{}, NextTry{};
+    };
+    struct TownDeed
+    {
+        std::string Did, Name; // stood, hid or ignored, and against whom
+        uint32_t FoeId{}, VictimId{};
+        Clock::time_point At{};
+    };
+    std::unordered_map<uint32_t, TownSide> m_townSides; // by form id
+    std::unordered_map<uint32_t, TownDeed> m_townMemory;
+    std::map<std::pair<uint32_t, uint32_t>, int> m_townFeels; // form id and a player's server id: how much they like them
+    Clock::time_point m_nextTown{};
+
+    // Nobody is safe, except those a quest in the journal needs right now. The others become protected instead of
+    // essential: players can kill them, a dragon over the town can't.
+    void UpdateMortals() noexcept;
+    void EndMortals() noexcept;
+    struct Mortal
+    {
+        uint32_t BaseId{};
+        uint32_t BaseFlags{}; // essential and protected as they were
+        uint32_t Flags{};
+    };
+    std::unordered_map<uint32_t, Mortal> m_mortals; // by form id
+    std::unordered_map<uint32_t, Clock::time_point> m_exposed; // someone was hired to kill them
+    std::set<uint32_t> m_needed; // by a quest
+    Clock::time_point m_nextMortals{}, m_nextNeeded{};
+
+    std::unordered_map<uint32_t, Plan> m_plans; // by form id
+    Clock::time_point m_nextPlans{};
+
+    // Daily life: NPCs of this game walk to a chopping block, a forge or the smith. The server's helper knows what is needed.
+    bool StartDaily() noexcept;
+    void UpdateWork() noexcept;
+    struct Work
+    {
+        uint32_t TargetId{}; // a block or a forge, or the smith
+        bool IsVisit{};
+        bool HasBegun{};
+        bool IsPlaying{}; // sent the animation because the furniture didn't
+        Clock::time_point Since{};
+        Clock::time_point Moved{};
+        Clock::time_point Began{};
+        float X{}, Y{};
+        bool IsSocial{};  // a friend, and no order (last: Work is filled by position)
+        bool IsMourner{}; // to somebody who was just killed
+    };
+    std::unordered_map<uint32_t, Work> m_working; // by form id
+    std::unordered_map<uint32_t, Clock::time_point> m_worked;
+    Clock::time_point m_nextDaily{}, m_nextWork{};
+    std::string m_workplaces; // goes along with the question
+
+    // Who waits at a door until the rain is over
+    struct Shelter
+    {
+        float X{}, Y{}, Z{};
+        float LastX{}, LastY{};
+        Clock::time_point Since{}, Moved{};
+        bool IsThere{};
+    };
+    void UpdateShelter() noexcept;
+    void EndShelter(uint32_t aFormId, bool aLetGo) noexcept;
+    std::unordered_map<uint32_t, Shelter> m_sheltering; // by form id
+    std::set<uint32_t> m_wentDry;                       // once in the same rain
+    Clock::time_point m_rainSince{}, m_dryAt{}, m_nextShelter{}, m_nextSeek{};
+
+    bool StartVisit() noexcept;
+    Clock::time_point m_nextVisit{};
+
+    void UpdateBodies() noexcept;
+    struct Body
+    {
+        uint32_t FormId{};
+        bool IsByMe{};
+        Clock::time_point At{};
+    };
+    std::deque<Body> m_bodies;
+    std::set<uint32_t> m_seenAlive;
+    Clock::time_point m_nextBodies{}, m_nextMourner{};
+    std::string m_body; // while the server is told
+    bool m_isBodyMine{};
+
+    // The player who smokes along with an NPC
+    void SmokeAlong(const SmokeKind* apKind) noexcept;
+    void UpdateAlong() noexcept;
+    struct Along
+    {
+        const struct SmokeKind* pKind{};
+        Clock::time_point Started{};
+        float X{}, Y{};
+        int Puffs{};
+        bool HasLit{};
+        bool IsExhaling{};
+        int Most{3};
+        uint32_t JointId{}; // goes in the mouth afterwards
+        bool HadJoint{};    // or back to where it was
+        bool WasFirstPerson{};
+    };
+    Along m_along;
+    void EndAlong() noexcept;
+
+    // Joints and blunts in the mouth are clothes of the mod, so they reach the other games like all clothes. The game an
+    // actor belongs to puts them on, and takes them off when they're burnt up.
+    struct Joint
+    {
+        uint32_t FormId{};
+        Clock::time_point Until{};
+        uint32_t PassTo{}; // an NPC gives it back to this player
+        Clock::time_point PassAt{};
+    };
+    struct Handing
+    {
+        uint32_t FromId{}, ToId{}, FormId{};
+        std::chrono::seconds Left{};
+        Clock::time_point At{};
+        bool HasLetGo{};
+    };
+    void UpdateJoints() noexcept;
+    void UpdateJointKey() noexcept;
+    void UpdateHanding() noexcept;
+    void UpdateView() noexcept;
+    void KeepJoint(uint32_t aFormId, const Smoke& acSmoke) noexcept;
+    [[nodiscard]] std::chrono::seconds TimeLeft(uint32_t aFormId) const noexcept;
+    void SendJoint(const Actor* apFrom, const Actor* apTo, uint32_t aFormId) noexcept;
+    std::unordered_map<uint32_t, Joint> m_joints; // by form id, only actors of this game
+    std::vector<Handing> m_handing;
+    Clock::time_point m_nextJoints{}, m_nextJointScan{}, m_nextPass{};
+    Clock::time_point m_jointKeyAt{}, m_thirdSince{}, m_keepsThirdUntil{};
+    bool m_isJointKeyDown{}, m_hasPassed{};
+
+    // What a player tells their companion to do. Only in that player's game.
+    void Order(Actor* apActor, const std::string& acOrder) noexcept;
+    void UpdateOrder() noexcept;
+    enum class Job
+    {
+        kNone,
+        kLoot,
+        kAttack,
+        kBackOff
+    };
+    struct Task
+    {
+        Job What{Job::kNone};
+        uint32_t FormId{}; // who does it
+        uint32_t TargetId{};
+        Clock::time_point Since{};
+        Clock::time_point Moved{};
+        Clock::time_point There{};
+        float X{}, Y{};
+        bool UsesPath{}, HasPath{};
+        int Tries{};
+    };
+    void EndTask() noexcept;
+    Task m_task;
+    uint32_t m_sneaks{}; // was told to
+    Clock::time_point m_nextOrder{}, m_nextSneak{};
+
+    // How this player looks, for everyone they talk to, and now and then somebody says something about it by themselves
+    [[nodiscard]] std::string Looks() const noexcept;
+    void UpdateNotice() noexcept;
+    struct Kill
+    {
+        std::string Name;
+        bool IsBig{};
+        Clock::time_point At{};
+    };
+    std::unordered_map<uint32_t, Clock::time_point> m_struck; // hit by this player, by form id
+    std::deque<Kill> m_kills;
+    std::map<std::pair<uint32_t, std::string>, Clock::time_point> m_noticed; // who, and what. 0 is anybody
+    std::deque<Clock::time_point> m_remarks;                                 // of the last hour
+    Clock::time_point m_nextNotice{}, m_nextRemark{}, m_drawnSince{}, m_bareSince{}, m_dressedAt{};
+    uint32_t m_wears{};
+    std::string m_notice; // while the server is told
+
+    // Weapon in hand: children that no quest needs aren't safe any more
+    void UpdateChildren() noexcept;
+    void CloseRaces() noexcept;
+    bool m_isOpen{};
+    ptrdiff_t m_flagsAt{};
+    Clock::time_point m_nextChildren{};
+    std::unordered_map<uint32_t, uint32_t> m_guarded; // the others are safe until then: base form id, their flags before
+
+    void UpdateHidden() noexcept;
+    std::map<uint32_t, Hidden> m_hidden; // by form id
+    void UpdateFollower() noexcept;
+    uint32_t m_brave{};               // the companion who got some courage
+    float m_confidence{}, m_assistance{}; // and had this much before
+    Clock::time_point m_nextHidden{};
     std::unordered_map<uint32_t, Clock::time_point> m_reacted; // who said something about smoking, and when
     Clock::time_point m_lastReaction{};
 
@@ -120,8 +532,12 @@ struct NpcTalkService
     std::unordered_map<uint32_t, Mouth> m_mouths;       // by form id
     uint32_t m_soundNumber{};
 
+    entt::scoped_connection m_hitConnection;
+    entt::scoped_connection m_takeConnection;
     entt::scoped_connection m_drawConnection;
     entt::scoped_connection m_voiceConnection;
+    entt::scoped_connection m_awayConnection;
+    entt::scoped_connection m_jointConnection;
     entt::scoped_connection m_updateConnection;
     entt::scoped_connection m_disconnectedConnection;
     entt::scoped_connection m_talkConnection;

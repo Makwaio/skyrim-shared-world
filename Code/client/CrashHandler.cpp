@@ -1,5 +1,6 @@
 #include <BranchInfo.h>
 #include "CrashHandler.h"
+#include "HangWatch.h"
 #include <DbgHelp.h>
 #include <Windows.h>
 #include <chrono>
@@ -21,8 +22,61 @@ std::string SerializeTimePoint(const time_point& time, const std::string& format
     return ss.str();
 }
 
+namespace
+{
+// Another thread can take the NiLight away from a light while Skyrim is drawing with it (seen 27/12 and 28/12, people with torches
+// around a door). Reading from nothing then ends the game. It gets a light that shines black instead, for that one frame.
+bool GiveDarkLight(PEXCEPTION_POINTERS apInfo) noexcept
+{
+    const auto& record = *apInfo->ExceptionRecord;
+    if (record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record.NumberParameters < 2 || record.ExceptionInformation[0] != 0)
+        return false;
+
+    // Position, colours, radius and strength of a NiLight, and nothing else
+    const uint64_t cField = record.ExceptionInformation[1];
+    if (cField != 0xA0 && cField != 0xA4 && cField != 0xA8 && (cField < 0x10C || cField > 0x158))
+        return false;
+
+    // Only where Skyrim draws
+    static const uint64_t s_game = reinterpret_cast<uint64_t>(GetModuleHandleA(nullptr));
+    const uint64_t cAt = apInfo->ContextRecord->Rip;
+    if (cAt < s_game + 0x1400000 || cAt >= s_game + 0x15B0000)
+        return false;
+
+    // [register + field], and that register is empty
+    const auto* pCode = reinterpret_cast<const uint8_t*>(cAt);
+    if (*pCode == 0xF3 || *pCode == 0xF2 || *pCode == 0x66)
+        ++pCode;
+    uint8_t rex = 0;
+    if ((*pCode & 0xF0) == 0x40)
+        rex = *pCode++;
+    if (*pCode == 0x0F)
+        ++pCode;
+    ++pCode;
+    const uint8_t cMode = *pCode;
+    if ((cMode & 0xC0) != 0x80 || (cMode & 7) == 4 || *reinterpret_cast<const uint32_t*>(pCode + 1) != cField)
+        return false;
+
+    static float s_dark[0x400 / sizeof(float)]{};
+    s_dark[0x128 / sizeof(float)] = 1.f; // radius, gets divided by
+    DWORD64* pRegisters = &apInfo->ContextRecord->Rax; // rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8 to r15
+    DWORD64& base = pRegisters[(cMode & 7) | ((rex & 1) << 3)];
+    if (base != 0)
+        return false;
+    base = reinterpret_cast<DWORD64>(s_dark);
+
+    static std::atomic<uint32_t> s_count{0};
+    if (++s_count <= 5)
+        spdlog::warn("A light vanished while it was drawn with, at {:X}: a dark one takes its place", cAt - s_game);
+    return true;
+}
+} // namespace
+
 LONG WINAPI VectoredExceptionHandler(PEXCEPTION_POINTERS pExceptionInfo)
 {
+    if (GiveDarkLight(pExceptionInfo))
+        return EXCEPTION_CONTINUE_EXECUTION;
+
     static int alreadyCrashed = 0;
     auto retval = EXCEPTION_CONTINUE_SEARCH;
 
@@ -31,9 +85,14 @@ LONG WINAPI VectoredExceptionHandler(PEXCEPTION_POINTERS pExceptionInfo)
     const std::lock_guard lock{singleThreaded};
 
     // Check for severe, not continuable and not software-originated exception
-    if (pExceptionInfo->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
+    const DWORD cCode = pExceptionInfo->ExceptionRecord->ExceptionCode;
+    constexpr DWORD cHeapCorruption = 0xC0000374;
+    if ((cCode == EXCEPTION_ACCESS_VIOLATION || cCode == EXCEPTION_ILLEGAL_INSTRUCTION || cCode == EXCEPTION_PRIV_INSTRUCTION ||
+         cCode == EXCEPTION_INT_DIVIDE_BY_ZERO || cCode == cHeapCorruption) &&
         alreadyCrashed++ == 0)
     {
+        // The dump takes a while, and what the game holds on to until then blocks the rest of the PC
+        HangWatch::LetGoOfInput();
         spdlog::critical (__FUNCTION__ ": crash occurred!"); 
         
         spdlog::error(__FUNCTION__ ": exception code is {:x}, at address {}, flags {:x} ",
@@ -121,7 +180,9 @@ LONG WINAPI VectoredExceptionHandler(PEXCEPTION_POINTERS pExceptionInfo)
             singleThreaded.lock();
         }
 
-        spdlog::shutdown();
+        // Not spdlog::shutdown(): the game sometimes gets over it, and the next line logged would then crash it for good
+        spdlog::default_logger()->flush();
+        HangWatch::LetGoOfInput();
     }
     return retval;
 }

@@ -7,6 +7,8 @@
 // the mod's last log lines. No memory contents, folder names or chat.
 namespace CrashReport
 {
+// The mod's last lines before the game stood still the last time
+[[nodiscard]] std::string LogBeforeHang() noexcept;
 // The newest crash dump next to the game, or an empty path
 [[nodiscard]] std::filesystem::path FindDump() noexcept;
 // Takes a while on a big dump, so not on the game's own threads

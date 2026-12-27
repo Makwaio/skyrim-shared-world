@@ -7,6 +7,9 @@
 #include <Structs/Skyrim/AnimationGraphDescriptor_WerewolfBehavior.h>
 #include <Structs/Skyrim/AnimationGraphDescriptor_VampireLordBehavior.h>
 
+#include <Services/CombatMovesService.h>
+#include <Services/DragonbornService.h>
+
 #include <Events/AddTargetEvent.h>
 #include <Events/HitEvent.h>
 
@@ -98,6 +101,9 @@ bool TP_MAKE_THISCALL(HookAddTarget, MagicTarget, MagicTarget::AddTargetData& ar
     if (!pTargetActor || arData.IsForbiddenEffect(pTargetActor))
         return TiltedPhoques::ThisCall(RealAddTarget, apThis, arData);
 
+    if (DragonbornService::IsPeace(arData.pCaster, pTargetActor) && !arData.pSpell->IsHealingSpell())
+        return false;
+
     ActorExtension* pTargetActorEx = pTargetActor->GetExtension();
 
     if (arData.pEffectItem->IsWerewolfEffect())
@@ -155,6 +161,13 @@ bool TP_MAKE_THISCALL(HookAddTarget, MagicTarget, MagicTarget::AddTargetData& ar
 
     if (pTargetActorEx->IsLocalPlayer())
     {
+        // Spells go past a dodge like blows do
+        if (arData.pCaster && arData.pCaster != pTargetActor && arData.pSpell->iHostileCount > 0 && CombatMovesService::IsUntouchable(pTargetActor))
+        {
+            spdlog::info("Dodge: spell {:X} went past", arData.pSpell->formID);
+            return false;
+        }
+
         if (arData.pCaster)
         {
             ActorExtension* pCasterExtension = arData.pCaster->GetExtension();

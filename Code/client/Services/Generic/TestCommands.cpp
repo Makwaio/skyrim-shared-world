@@ -6,11 +6,17 @@
 #include <EquipManager.h>
 #include <World.h>
 #include <OverlayApp.hpp>
+#include <Services/BattleService.h>
 #include <Services/OverlayService.h>
+#include <Services/OwnNature.h>
+#include <Forms/TESFaction.h>
 #include <Services/SharedCharacter.h>
 #include <Services/WorldDropsService.h>
 #include <Services/TransportService.h>
 #include <Services/NpcTalkService.h>
+#include <Services/RiderService.h>
+#include <Messages/NotifySpawnEnemies.h>
+#include <Structs/BattleGround.h>
 #include <Services/VoiceService.h>
 #include <Messages/SendChatMessageRequest.h>
 
@@ -54,6 +60,59 @@ const std::string& TestDir() noexcept
     }();
     return s_dir;
 }
+
+// A test game stays behind the other windows and never gets the focus, so it can't take the mouse from whoever uses the PC
+decltype(&CreateWindowExA) RealCreateWindowExA = nullptr;
+decltype(&ShowWindow) RealShowWindow = nullptr;
+decltype(&SetForegroundWindow) RealSetForegroundWindow = nullptr;
+decltype(&SetFocus) RealSetFocus = nullptr;
+
+void StayBehind(HWND aWindow) noexcept
+{
+    SetWindowPos(aWindow, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
+HWND WINAPI HookCreateWindowExA(DWORD aExStyle, LPCSTR apClass, LPCSTR apName, DWORD aStyle, int aX, int aY, int aWidth, int aHeight, HWND aParent, HMENU aMenu, HINSTANCE aInstance, LPVOID apParam)
+{
+    if (aParent)
+        return RealCreateWindowExA(aExStyle, apClass, apName, aStyle, aX, aY, aWidth, aHeight, aParent, aMenu, aInstance, apParam);
+    const HWND cWindow = RealCreateWindowExA(aExStyle | WS_EX_NOACTIVATE, apClass, apName, aStyle, aX, aY, aWidth, aHeight, aParent, aMenu, aInstance, apParam);
+    if (cWindow)
+        StayBehind(cWindow);
+    return cWindow;
+}
+
+BOOL WINAPI HookShowWindow(HWND aWindow, int aShow)
+{
+    if (aShow == SW_HIDE || aShow == SW_MINIMIZE || (GetWindowLongPtrA(aWindow, GWL_STYLE) & WS_CHILD))
+        return RealShowWindow(aWindow, aShow);
+    const BOOL cResult = RealShowWindow(aWindow, SW_SHOWNOACTIVATE);
+    StayBehind(aWindow);
+    return cResult;
+}
+
+BOOL WINAPI HookSetForegroundWindow(HWND)
+{
+    return TRUE;
+}
+
+HWND WINAPI HookSetFocus(HWND)
+{
+    return nullptr;
+}
+
+TiltedPhoques::Initializer s_quietWindow([]() {
+    if (TestDir().empty())
+        return;
+    RealCreateWindowExA = &CreateWindowExA;
+    RealShowWindow = &ShowWindow;
+    RealSetForegroundWindow = &SetForegroundWindow;
+    RealSetFocus = &SetFocus;
+    TP_HOOK_IMMEDIATE(&RealCreateWindowExA, HookCreateWindowExA);
+    TP_HOOK_IMMEDIATE(&RealShowWindow, HookShowWindow);
+    TP_HOOK_IMMEDIATE(&RealSetForegroundWindow, HookSetForegroundWindow);
+    TP_HOOK_IMMEDIATE(&RealSetFocus, HookSetFocus);
+});
 
 std::string PathOf(const char* acpKind) noexcept
 {
@@ -100,7 +159,7 @@ void WriteState() noexcept
         const auto* pNpc = Cast<TESNPC>(apActor->baseForm);
         auto* pExtension = apActor->GetExtension();
         out << fmt::format("{:08X} {:08X} '{}' hp {:.0f}/{:.0f}{}{}{}{}{} at {:.0f} {:.0f} {:.0f} dist {:.0f}\n", apActor->formID, apActor->baseForm ? apActor->baseForm->formID : 0, pNpc && pNpc->fullName.value.AsAscii() ? pNpc->fullName.value.AsAscii() : "?",
-                           apActor->GetActorValue(24), apActor->GetActorPermanentValue(24), apActor->IsDead() ? " dead" : "", fmt::format(" weapon {} hand {} back {}", apActor->actorState.GetWeaponState(), Holds(apActor, "WEAPON"), Holds(apActor, "WeaponBack")), apActor->IsInCombat() ? fmt::format(" fighting {:X}", apActor->GetCombatTarget() ? apActor->GetCombatTarget()->formID : 0) : std::string(), pExtension && pExtension->IsRemote() ? " remote" : "",
+                           apActor->GetActorValue(24), apActor->GetActorPermanentValue(24), apActor->IsDead() ? " dead" : apActor->actorState.IsKnockedDown() ? " down" : "", fmt::format(" weapon {} hand {} back {}", apActor->actorState.GetWeaponState(), Holds(apActor, "WEAPON"), Holds(apActor, "WeaponBack")), apActor->IsInCombat() ? fmt::format(" fighting {:X}", apActor->GetCombatTarget() ? apActor->GetCombatTarget()->formID : 0) : std::string(), pExtension && pExtension->IsRemote() ? " remote" : "",
                            pExtension && pExtension->IsPlayer() ? " player" : "", apActor->position.x, apActor->position.y, apActor->position.z, aDistance);
     };
     out << fmt::format("online {} cell {:08X} world {:08X} level {} gold {} race {:08X}\n", World::Get().GetTransport().IsOnline(), pPlayer->parentCell ? pPlayer->parentCell->formID : 0, pPlayer->GetWorldSpace() ? pPlayer->GetWorldSpace()->formID : 0, pPlayer->GetLevel(),
@@ -253,8 +312,18 @@ void UpdateTestCommands() noexcept
 {
     if (TestDir().empty())
         return;
-    static std::chrono::steady_clock::time_point s_next{};
+    static std::chrono::steady_clock::time_point s_next{}, s_last{}, s_countedSince = std::chrono::steady_clock::now();
+    static uint32_t s_frames = 0, s_slow = 0;
+    static std::chrono::duration<float, std::milli> s_longest{};
     const auto cNow = std::chrono::steady_clock::now();
+    if (s_last != std::chrono::steady_clock::time_point{})
+    {
+        const std::chrono::duration<float, std::milli> cTook = cNow - s_last;
+        s_longest = std::max(s_longest, cTook);
+        s_slow += cTook.count() > 50.f;
+        ++s_frames;
+    }
+    s_last = cNow;
     if (cNow < s_next)
         return;
     s_next = cNow + std::chrono::milliseconds(300);
@@ -283,8 +352,35 @@ void UpdateTestCommands() noexcept
         spdlog::info("Test command: {}", line);
         if (line == "@state")
             QueueMainLoopTask([]() { WriteState(); });
+        else if (line.rfind("@lie ", 0) == 0) // @lie <ref>: stays on the ground in this game until it is rebuilt
+            QueueMainLoopTask([id = static_cast<uint32_t>(std::strtoul(line.c_str() + 5, nullptr, 16))]()
+            {
+                if (Actor* pActor = Cast<Actor>(TESForm::GetById(id)))
+                    pActor->actorState.flags1 = (pActor->actorState.flags1 & ~(7u << 25)) | (2u << 25);
+            });
         else if (line == "@quests")
             QueueMainLoopTask([]() { WriteQuests(); });
+        else if (line == "@battle") // the frame rate since the last time, and everybody in the battle
+        {
+            const float cSeconds = std::max(0.001f, std::chrono::duration<float>(cNow - s_countedSince).count());
+            QueueMainLoopTask([frames = fmt::format("fps {:.1f} over {:.1f} s, longest frame {:.0f} ms, {} over 50 ms", static_cast<float>(s_frames) / cSeconds, cSeconds, s_longest.count(), s_slow)]()
+            {
+                const std::string cReport = World::Get().ctx().at<BattleService>().Report();
+                std::ofstream out(PathOf("battle"), std::ios::trunc);
+                out << frames << "\n" << cReport << "@end\n";
+            });
+            s_frames = s_slow = 0;
+            s_longest = {};
+            s_countedSince = cNow;
+        }
+        else if (line.rfind("@line ", 0) == 0) // @line <881 Imperials, 882 Argonians, 885 Windhelm>: as if the Jarl was asked
+            QueueMainLoopTask([id = static_cast<uint32_t>(std::strtoul(line.c_str() + 6, nullptr, 16))]()
+            {
+                const Mod* pMod = ModManager::Get()->GetByName("TogetherBattles.esp");
+                spdlog::info("Test line {:X}, plugin loaded {}", id, pMod && pMod->IsLoaded());
+                if (pMod && pMod->IsLoaded())
+                    BattleService::OnLine(pMod->GetFormId(id));
+            });
         else if (line == "@refs")
             QueueMainLoopTask([]() { WriteRefs(); });
         else if (line.rfind("@take ", 0) == 0 || line.rfind("@put ", 0) == 0) // @take <container> <item> <count>, like the container menu does
@@ -326,6 +422,40 @@ void UpdateTestCommands() noexcept
             });
         else if (line.rfind("@draw ", 0) == 0) // @draw <1 or 0> [not for the others to see]: the player takes the weapon out or puts it away
             QueueMainLoopTask([cDraw = line[6] == '1', cSilent = line.size() > 7]() { cSilent ? PlayerCharacter::Get()->SetWeaponDrawnEx(cDraw) : PlayerCharacter::Get()->SetWeaponDrawn(cDraw); });
+        else if (line == "@nature") // vampire, werewolf, sick, and the bounty in every hold
+            QueueMainLoopTask([]() {
+                const auto cState = OwnNature::Capture();
+                auto& papyrus = World::Get().ctx().at<PapyrusService>();
+                const void* pHas = papyrus.Get("Actor", "HasSpell");
+                const void* pGold = papyrus.Get("Faction", "GetCrimeGold");
+                std::string spells, gold;
+                for (const uint32_t id : {0xB8780u, 0xF5B54u, 0x92C48u, 0x200283Bu})
+                {
+                    if (TESForm* pSpell = TESForm::GetById(id))
+                        spells += fmt::format(" {:X}:{}", id, PapyrusFunction<bool, Actor, TESForm*>(pHas)(PlayerCharacter::Get(), pSpell));
+                }
+                if (TESForm* pEffect = TESForm::GetById(0xB8778))
+                    spells += fmt::format(" sick {}", PapyrusFunction<bool, Actor, TESForm*>(papyrus.Get("Actor", "HasMagicEffect"))(PlayerCharacter::Get(), pEffect));
+                for (const uint32_t id : {0x267EAu, 0x29DB0u, 0x2816Cu, 0x267E3u, 0x2816Bu, 0x2816Du, 0x2816Eu, 0x28170u, 0x2816Fu})
+                {
+                    auto* pFaction = Cast<TESFaction>(TESForm::GetById(id));
+                    if (const int32_t cGold = pFaction ? PapyrusFunction<int32_t, TESFaction>(pGold)(pFaction) : 0)
+                        gold += fmt::format(" {:X}:{}", id, cGold);
+                }
+                const auto* pRace = PlayerCharacter::Get()->race;
+                spdlog::info("Nature: hunger {} fed {:.2f} turns {:.2f} race {:X}, cure running {} completed {} stage {}, spells{}, bounty{}", cState.VampireStatus, cState.LastFed, cState.TurnsOn, pRace ? pRace->formID : 0,
+                             cState.IsCureRunning, cState.IsCureCompleted, cState.CureStage, spells, gold);
+            });
+        else if (line.rfind("@crime ", 0) == 0) // @crime <faction> <gold>
+            QueueMainLoopTask([line]() {
+                uint32_t id = 0;
+                int32_t gold = 0;
+                if (sscanf_s(line.c_str() + 7, "%x %d", &id, &gold) == 2)
+                {
+                    if (auto* pFaction = Cast<TESFaction>(TESForm::GetById(id)))
+                        PapyrusFunction<void, TESFaction, int32_t>(World::Get().ctx().at<PapyrusService>().Get("Faction", "SetCrimeGold"))(pFaction, gold);
+                }
+            });
         else if (line == "@scripts") // what the scripts of traps and coffins say
             QueueMainLoopTask([]() {
                 char path[512]{};
@@ -408,6 +538,22 @@ void UpdateTestCommands() noexcept
         }
         else if (line.rfind("@say ", 0) == 0) // @say <text>: to the NPC in front of this player
             World::Get().GetRunner().Queue([text = line.substr(5)]() { spdlog::info("Someone heard it: {}", World::Get().ctx().at<NpcTalkService>().Say(text)); });
+        else if (line == "@puff" || line == "@pass") // the H key: a tap, or held down
+            World::Get().GetRunner().Queue([isPuff = line == "@puff"]() { auto& talk = World::Get().ctx().at<NpcTalkService>(); isPuff ? talk.Puff() : talk.PassJoint(); });
+        else if (line.rfind("@walk ", 0) == 0) // @walk <npc> <ref> <0 path, 1 offset, 2 stop> <speed>
+        {
+            unsigned npc = 0, target = 0;
+            int how = 0;
+            float speed = 0.5f;
+            sscanf_s(line.c_str() + 6, "%x %x %d %f", &npc, &target, &how, &speed);
+            World::Get().GetRunner().Queue([=]() { World::Get().ctx().at<NpcTalkService>().TestWalk(npc, target, how, speed); });
+        }
+        else if (line.rfind("@body ", 0) == 0) // @body <npc> <look, revert, move, off, on, think or an animation event>
+        {
+            const auto cSpace = line.find(' ', 6);
+            World::Get().GetRunner().Queue([id = static_cast<uint32_t>(std::strtoul(line.c_str() + 6, nullptr, 16)), what = cSpace == std::string::npos ? std::string("look") : line.substr(cSpace + 1)]()
+                { World::Get().ctx().at<NpcTalkService>().TestBody(id, what); });
+        }
         else if (line.rfind("@voice ", 0) == 0) // @voice <wav file>: as if it was said into the microphone
             World::Get().GetRunner().Queue([path = line.substr(7)]() { World::Get().ctx().at<VoiceService>().SendFile(path); });
         else if (line.rfind("@key ", 0) == 0) // @key <virtual key, hex>: pressed and let go, in the F2 screen's own input code
@@ -425,6 +571,108 @@ void UpdateTestCommands() noexcept
                 for (const char c : text)
                     ProcessKeyboard(static_cast<uint8_t>(c), 0, KEYEVENT_CHAR, false, false);
             });
+        else if (line.rfind("@dodge ", 0) == 0) // @dodge <-1 left to 1 right> <-1 back to 1 forward>: the sprint key while moving that way
+            QueueMainLoopTask([line]()
+            {
+                struct Press { uint8_t pad0[0x28]{}; float Value{1.f}, HeldFor{}; } press{};
+                float move[6]{};
+                sscanf_s(line.c_str() + 7, "%f %f", &move[4], &move[5]);
+                using TSprintKey = void(void*, const Press*, const float*);
+                POINTER_SKYRIMSE(TSprintKey, s_sprintKey, 42432);
+                s_sprintKey.Get()(nullptr, &press, move);
+            });
+        else if (line.rfind("@favorite ", 0) == 0) // @favorite <1 to 8> <spell>: learns it and puts it on that key
+            QueueMainLoopTask([line]()
+            {
+                unsigned slot = 0, spell = 0;
+                TESForm* pSpell = sscanf_s(line.c_str() + 10, "%u %x", &slot, &spell) == 2 ? TESForm::GetById(spell) : nullptr;
+                if (!pSpell || slot < 1 || slot > 8)
+                    return;
+                RunConsoleLine(fmt::format("player.addspell {:x}", spell));
+                using TSetFavorite = void(void*, TESForm*);
+                using TSetHotkey = void(void*, TESForm*, uint8_t);
+                POINTER_SKYRIMSE(void*, s_favorites, 403337);
+                POINTER_SKYRIMSE(TSetFavorite, s_setFavorite, 52004);
+                POINTER_SKYRIMSE(TSetHotkey, s_setHotkey, 52009);
+                s_setFavorite.Get()(*s_favorites.Get(), pSpell);
+                s_setHotkey.Get()(*s_favorites.Get(), pSpell, static_cast<uint8_t>(slot - 1));
+            });
+        else if (line.rfind("@hotkey ", 0) == 0) // @hotkey <1 to 8>: a favorites hotkey
+            QueueMainLoopTask([slot = static_cast<uint8_t>(line[8] - '1')]()
+            {
+                using TUseHotkey = bool(uint8_t, void*);
+                POINTER_SKYRIMSE(TUseHotkey, s_useHotkey, 51543);
+                spdlog::info("Hotkey {}: {}", slot + 1, s_useHotkey.Get()(slot, nullptr));
+            });
+        else if (line.rfind("@rider ", 0) == 0) // @rider <base> <count> [field]: come on horses from the closest field of Whiterun that's far enough, or that one
+            QueueMainLoopTask([line]()
+            {
+                unsigned base = 0, count = 1;
+                int field = -1;
+                const bool cIsGiven = sscanf_s(line.c_str() + 7, "%x %u %d", &base, &count, &field) == 3;
+                const auto& fields = BattleGround::All()[0].Fields;
+                const NiPoint3 cHere = PlayerCharacter::Get()->position;
+                const auto cAway = [&](size_t aField) { return std::hypot(static_cast<float>(fields[aField].X) - cHere.x, static_cast<float>(fields[aField].Y) - cHere.y); };
+                for (size_t i = 0; !cIsGiven && i < fields.size(); ++i)
+                {
+                    if (cAway(i) > 2700.f && (field < 0 || cAway(i) < cAway(static_cast<size_t>(field))))
+                        field = static_cast<int>(i);
+                }
+                const TESWorldSpace* pWorld = PlayerCharacter::Get()->GetWorldSpace();
+                if (field < 0 || field >= static_cast<int>(fields.size()) || !pWorld)
+                    return;
+                NotifySpawnEnemies message{};
+                message.Tag = GameId(NotifySpawnEnemies::kBattleTag, 0);
+                World::Get().GetModSystem().GetServerModId(pWorld->formID, message.WorldSpaceId);
+                message.Position = glm::vec3(fields[field].X, fields[field].Y, fields[field].Z);
+                NotifySpawnEnemies::Member member{};
+                World::Get().GetModSystem().GetServerModId(base, member.BaseId);
+                member.Count = count;
+                member.OnHorse = true;
+                message.Members.push_back(member);
+                spdlog::info("Riders: {} of {:X} from field {}, {:.0f} away", count, base, field, cAway(field));
+                World::Get().GetDispatcher().trigger(message);
+            });
+        else if (line.rfind("@riders", 0) == 0) // @riders: what they do, in the log. @riders <0 to 2>: how they fight, see RiderService::Way
+            QueueMainLoopTask([line]()
+            {
+                auto& riders = World::Get().ctx().at<RiderService>();
+                if (line.size() > 8)
+                    riders.SetWay(static_cast<RiderService::Way>(line[8] - '0'));
+                spdlog::info("Riders: {}", riders.Report());
+            });
+        else if (line.rfind("@knocked ", 0) == 0) // @knocked <0 to 7>: this player counts as down, without a fall
+            QueueMainLoopTask([state = std::strtoul(line.c_str() + 9, nullptr, 10)]() { PlayerCharacter::Get()->actorState.SetKnockState(state); });
+        else if (line == "@view 1" || line == "@view 3") // first or third person
+            QueueMainLoopTask([isFirst = line.back() == '1']() { isFirst ? PlayerCamera::Get()->ForceFirstPerson() : PlayerCamera::Get()->ForceThirdPerson(); });
+        else if (line.rfind("@inv ", 0) == 0) // @inv <ref>: what it carries, in the log
+            QueueMainLoopTask(
+                [id = std::strtoul(line.c_str() + 5, nullptr, 16)]()
+                {
+                    auto* pRef = Cast<TESObjectREFR>(TESForm::GetById(id));
+                    if (!pRef)
+                        return;
+                    for (const auto& entry : pRef->GetInventory().Entries)
+                    {
+                        const uint32_t cItem = World::Get().GetModSystem().GetGameId(entry.BaseId);
+                        const TESForm* pItem = TESForm::GetById(cItem);
+                        spdlog::info("Inventory of {:X}: {:X} type {} count {}{}{}", id, cItem, pItem ? static_cast<int>(pItem->formType) : -1, entry.Count, entry.ExtraWorn ? " worn" : "", entry.ExtraWornLeft ? " worn left" : "");
+                    }
+                });
+        else if (line.rfind("@menu ", 0) == 0) // @menu <name> [close], for pictures of the map
+            QueueMainLoopTask(
+                [line]()
+                {
+                    std::istringstream words(line);
+                    std::string what, name, close;
+                    words >> what >> name >> close;
+                    using TAddMessage = void(void*, const BSFixedString*, uint32_t, void*);
+                    POINTER_SKYRIMSE(TAddMessage, addMessage, 13631);
+                    POINTER_SKYRIMSE(void*, queue, 400445);
+                    BSFixedString menu(name.c_str());
+                    if (*queue.Get())
+                        addMessage.Get()(*queue.Get(), &menu, close.empty() ? 1 : 3, nullptr);
+                });
         else if (line.rfind("@goto ", 0) == 0) // @goto <cell id>, the way the teleport to a party member does it. "coc" can crash
         {
             if (auto* pCell = Cast<TESObjectCELL>(TESForm::GetById(std::strtoul(line.c_str() + 6, nullptr, 16))))

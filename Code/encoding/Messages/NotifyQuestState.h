@@ -16,7 +16,8 @@ struct NotifyQuestState final : ServerMessage
     void SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept override;
     void DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept override;
 
-    bool operator==(const NotifyQuestState& acRhs) const noexcept { return GetOpcode() == acRhs.GetOpcode() && State == acRhs.State; }
+    bool operator==(const NotifyQuestState& acRhs) const noexcept { return GetOpcode() == acRhs.GetOpcode() && State == acRhs.State && JournalOnly == acRhs.JournalOnly; }
 
     QuestState State{};
+    bool JournalOnly{}; // nothing is missing, the lines in the journal are only in another order than the stages in State
 };

@@ -32,6 +32,8 @@
 #include <World.h>
 #include <Utils.h>
 #include <CrashReport.h>
+#include <HangWatch.h>
+#include <Games/MemoryGuard.h>
 
 #include <ShlObj.h>
 #include <map>
@@ -47,6 +49,8 @@ namespace fs = std::filesystem;
 void QueueMainLoopTask(std::function<void()> aTask) noexcept;
 // TestCommands.cpp
 void UpdateTestCommands() noexcept;
+// TESObjectREFR.cpp: our own code is putting something into the player's bag right now
+bool IsGivingItem() noexcept;
 
 namespace
 {
@@ -323,6 +327,7 @@ void SharedWorldService::OnConnected(const ConnectedEvent&) noexcept
 
 void SharedWorldService::OnDisconnected(const DisconnectedEvent& acEvent) noexcept
 {
+    OwnNature::Reset();
     const auto cNow = std::chrono::steady_clock::now();
     // The connection got lost while playing: this game still has the world and the character, so it goes back by itself
     if (!m_offline && acEvent.Lost && m_loggedIn && m_characterState == CharacterState::Ready && !m_resumeToken.empty() && !m_worldFilesReady && !m_expectingWorldLoad && !s_foreignSave)
@@ -477,6 +482,39 @@ void SharedWorldService::SendCrashReport() noexcept
             spdlog::info("Shared world: told the server about the last crash ({}, {} bytes)", cName, report.size());
         });
     }).detach();
+}
+
+// Troubles that didn't end the game: it stood still for a while, or memory was used after it was given back
+void SharedWorldService::SendTroubles() noexcept
+{
+    static std::chrono::steady_clock::time_point s_next{};
+    static int s_sent = 0;
+    static std::string s_memory;
+    const auto cNow = std::chrono::steady_clock::now();
+    if (cNow < s_next)
+        return;
+    s_next = cNow + 30s;
+    if (const std::string cFound = MemoryGuard::TakeFindings(); !cFound.empty())
+    {
+        spdlog::warn("Memory guard:\n{}", cFound);
+        s_memory += cFound;
+    }
+    if (!m_loggedIn || !m_transport.IsOnline() || s_sent >= 6)
+        return;
+    std::string text = HangWatch::TakeReport();
+    if (!text.empty())
+        text += "log\n" + CrashReport::LogBeforeHang();
+    else if (!s_memory.empty())
+        text = "memory guard\n" + std::exchange(s_memory, {});
+    if (text.empty())
+        return;
+    ++s_sent;
+    text.resize(std::min<size_t>(text.size(), 46 * 1024));
+    RequestWorldChunk request{};
+    request.Kind = kKindCrash;
+    request.Count = 1;
+    request.Data = String(text.data(), text.size());
+    m_transport.Send(request);
 }
 
 // Connected without being logged in: after a crash, or after loading a save of their own
@@ -985,8 +1023,11 @@ void SharedWorldService::UpdateCharacter() noexcept
         SendCharacter();
 }
 
+static void RefreshViewSoon() noexcept;
+
 void SharedWorldService::FinishCharacterApply() noexcept
 {
+    RefreshViewSoon();
     m_characterData.reset();
     m_characterState = CharacterState::Ready;
     // First save once the move has settled
@@ -1129,7 +1170,8 @@ void SharedWorldService::QueueWorldSave(uint32_t aTransferId, bool aFirstTry) no
         [aTransferId, aFirstTry]()
         {
             // Refused when saving isn't allowed right now (combat, a menu, the map...): tried again until it is
-            if (SaveGameNamed(kUploadSaveName))
+            // And not in another shape: whoever loads the world next would be hunted for it
+            if (!SharedCharacter::IsInBeastForm() && SaveGameNamed(kUploadSaveName))
             {
                 spdlog::info("Shared world: saving the world for upload {}", aTransferId);
                 return;
@@ -1230,12 +1272,15 @@ static void UnstickCamera() noexcept
     static std::optional<std::chrono::steady_clock::time_point> s_since;
     const auto* pCamera = PlayerCamera::Get();
     const UI* pUI = UI::Get();
-    bool between = pCamera && pUI && pCamera->currentState && (pCamera->currentState->id == TESCameraState::kPCTransition || pCamera->currentState->id == TESCameraState::kTween);
+    bool between = pCamera && pUI && pCamera->currentState && (pCamera->currentState->id == TESCameraState::kPCTransition || pCamera->currentState->id == TESCameraState::kTween || (pCamera->currentState->id == TESCameraState::kBleedout && !PlayerCharacter::Get()->actorState.IsBleedingOut() && !PlayerCharacter::Get()->IsDead()));
     for (uint32_t i = 0; between && i < pUI->menuStack.length; ++i)
     {
         if (pUI->menuStack[i] && pUI->menuStack[i]->PausesGame())
             between = false;
     }
+    // Lying on the ground or getting up has that view too. Taken into first person then, they never finish getting up (10:51, 27/12).
+    if (between && PlayerCharacter::Get()->actorState.IsKnockedDown())
+        between = false;
     if (between && (pUI->GetMenuOpen(BSFixedString("TweenMenu")) || pUI->GetMenuOpen(BSFixedString("Loading Menu"))))
         between = false;
     if (!between)
@@ -1253,6 +1298,50 @@ static void UnstickCamera() noexcept
     QueueMainLoopTask([]() { PlayerCamera::Get()->ForceFirstPerson(); });
 }
 
+// Putting on the race, looks and gear of a character while the game is in first person can leave the body for third
+// person visible in front of the camera (axe and arms in view, 26/12). Going out and back in sorts out which one is drawn.
+static std::optional<std::chrono::steady_clock::time_point> s_viewCheck;
+static bool s_isViewOut = false;
+
+static void RefreshViewSoon() noexcept
+{
+    s_isViewOut = false;
+    s_viewCheck = std::chrono::steady_clock::now() + 1500ms;
+}
+
+static void RefreshView() noexcept
+{
+    const auto cNow = std::chrono::steady_clock::now();
+    if (!s_viewCheck || cNow < *s_viewCheck)
+        return;
+    const auto* pCamera = PlayerCamera::Get();
+    const UI* pUI = UI::Get();
+    auto* pPlayer = PlayerCharacter::Get();
+    if (!pCamera || !pCamera->currentState || !pUI || !pPlayer || !pPlayer->GetNiNode() || pUI->GetMenuOpen(BSFixedString("Loading Menu")))
+        return;
+    for (uint32_t i = 0; i < pUI->menuStack.length; ++i)
+    {
+        if (pUI->menuStack[i] && pUI->menuStack[i]->PausesGame())
+            return;
+    }
+    if (!s_isViewOut)
+    {
+        s_viewCheck.reset();
+        const auto cId = pCamera->currentState->id;
+        spdlog::info("Shared world: the character is on, view {}", static_cast<int>(cId));
+        if (cId != TESCameraState::kFirstPerson && (cId != TESCameraState::kBleedout || pPlayer->actorState.IsBleedingOut()))
+            return;
+        s_isViewOut = true;
+        s_viewCheck = cNow + 700ms;
+        QueueMainLoopTask([]() { PlayerCamera::Get()->ForceThirdPerson(); });
+        return;
+    }
+    s_isViewOut = false;
+    s_viewCheck.reset();
+    spdlog::info("Shared world: view refreshed after the character was put on");
+    QueueMainLoopTask([]() { PlayerCamera::Get()->ForceFirstPerson(); });
+}
+
 void SharedWorldService::OnUpdate(const UpdateEvent&) noexcept
 {
     if (m_pendingUpload)
@@ -1267,9 +1356,12 @@ void SharedWorldService::OnUpdate(const UpdateEvent&) noexcept
     UpdateRejoin();
     WarnNotLoggedIn();
     UpdateCharacter();
+    OwnNature::OnUpdate();
     UpdateRewards();
     UpdateTestCommands();
     UnstickCamera();
+    RefreshView();
+    SendTroubles();
 
     // The connection drops reliable messages once its send buffer (512 KB by default) is full, so only send while
     // little is still queued or waiting for an acknowledgement
@@ -1302,8 +1394,10 @@ void SharedWorldService::OnUpdate(const UpdateEvent&) noexcept
 
 BSTEventResult SharedWorldService::OnEvent(const TESContainerChangedEvent* apEvent, const EventDispatcher<TESContainerChangedEvent>*)
 {
-    // Only items that appear from nowhere: a world pickup has a reference, looting and buying come from a container
-    if (!apEvent || s_givingRewards || apEvent->oldContainerID != 0 || apEvent->referenceHandle != 0 || apEvent->itemCount <= 0 || apEvent->newContainerID != 0x14)
+    // Only items that appear from nowhere: a world pickup has a reference, looting and buying come from a container.
+    // Nothing we put there ourselves: what somebody else dropped goes to the ground through the player's bag, and with a
+    // quest beginning in the same seconds everybody was given it as a reward (seen 27/12 21:13)
+    if (!apEvent || s_givingRewards || IsGivingItem() || apEvent->oldContainerID != 0 || apEvent->referenceHandle != 0 || apEvent->itemCount <= 0 || apEvent->newContainerID != 0x14)
         return BSTEventResult::kOk;
 
     const uint32_t cItemId = apEvent->baseObjectID;

@@ -19,6 +19,8 @@
 #include <Forms/TESWorldSpace.h>
 #include <Games/Skyrim/Interface/Menus/HUDMenuUtils.h>
 
+#include <cmath>
+
 #include <imgui.h>
 
 #include "MapTables.h"
@@ -227,6 +229,8 @@ void SharedMapService::OnMapUpdate(const NotifyMapUpdate& acMessage) noexcept
         spot.Position.x = player.Position.x;
         spot.Position.y = player.Position.y;
         spot.Position.z = player.Position.z;
+        spot.IsDragonborn = player.IsDragonborn;
+        spot.IsDangerous = player.IsDangerous;
         players.push_back(std::move(spot));
     }
     std::scoped_lock _(m_drawLock);
@@ -297,16 +301,24 @@ void SharedMapService::OnDraw() noexcept
             continue;
 
         const ImVec2 cPoint(cSize.x * screen.x, cSize.y * (1.f - screen.y));
-        const float cRadius = cFontSize * 0.35f;
+        const float cRadius = cFontSize * (player.IsDragonborn ? 0.5f : 0.35f);
+        if (player.IsDangerous) // a glow that breathes, thin enough to read the map through it
+        {
+            const float cBreath = 0.5f + 0.5f * std::sin(static_cast<float>(ImGui::GetTime()) * 3.f);
+            constexpr int cRings = 6;
+            for (int i = 0; i < cRings; ++i)
+                pDrawList->AddCircleFilled(cPoint, cRadius * (1.6f + (0.55f + 0.12f * cBreath) * static_cast<float>(i)), IM_COL32(255, 30, 20, 20 + static_cast<int>(10.f * cBreath)), 48);
+            pDrawList->AddCircle(cPoint, cRadius * (2.6f + 1.6f * cBreath), IM_COL32(255, 60, 40, 130 - static_cast<int>(100.f * cBreath)), 48, 2.f);
+        }
         pDrawList->AddCircleFilled(cPoint, cRadius + 2.f, IM_COL32(0, 0, 0, 220));
-        pDrawList->AddCircleFilled(cPoint, cRadius, IM_COL32(80, 200, 255, 255));
+        pDrawList->AddCircleFilled(cPoint, cRadius, player.IsDangerous ? IM_COL32(235, 25, 20, 255) : player.IsDragonborn ? IM_COL32(170, 60, 255, 255) : IM_COL32(80, 200, 255, 255));
 
         const char* cpName = player.Name.c_str();
         const ImVec2 cTextSize = pFont->CalcTextSizeA(cFontSize, FLT_MAX, 0.f, cpName);
         const ImVec2 cText(cPoint.x - cTextSize.x / 2.f, cPoint.y - cRadius - cTextSize.y - 4.f);
         for (const auto& offset : cOutline)
             pDrawList->AddText(pFont, cFontSize, ImVec2(cText.x + offset[0], cText.y + offset[1]), IM_COL32(0, 0, 0, 230), cpName);
-        pDrawList->AddText(pFont, cFontSize, cText, IM_COL32(255, 255, 255, 255), cpName);
+        pDrawList->AddText(pFont, cFontSize, cText, player.IsDangerous ? IM_COL32(255, 140, 125, 255) : player.IsDragonborn ? IM_COL32(215, 160, 255, 255) : IM_COL32(255, 255, 255, 255), cpName);
     }
     m_mapLogged = true;
 }

@@ -1,6 +1,7 @@
 #include <Components.h>
 #include <GameServer.h>
 #include <Packet.hpp>
+#include <Services/BattleService.h>
 
 #include <Events/CharacterRemoveEvent.h>
 #include <Events/OwnershipTransferEvent.h>
@@ -33,6 +34,8 @@ Console::Setting uServerPort{"GameServer:uPort", "Which port to host the server 
 Console::Setting uMaxPlayerCount{"GameServer:uMaxPlayerCount", "Maximum number of players allowed on the server (going over the default of 8 is not recommended)", 8u};
 Console::Setting bPremiumTickrate{"GameServer:bPremiumMode", "Server tick rate: 60 updates per second if true, 30 if false", true};
 
+Console::Setting uDownloadSpeed{"GameServer:uDownloadSpeed", "Fastest speed in KB/s for sending updates and mods, shared by everybody who is downloading. Lower it when players lag while somebody downloads", 15000u};
+
 Console::StringSetting sServerName{"GameServer:sServerName", "Name that shows up in the server list", "Dedicated Together Server"};
 Console::StringSetting sAdminPassword{"GameServer:sAdminPassword", "Password for server admins. Joining with it gives admin rights. Leave empty to disable", ""};
 Console::StringSetting sPassword{"GameServer:sPassword", "Password players need to join the server. Leave empty to let anyone join", ""};
@@ -50,6 +53,7 @@ Console::Setting bSyncPlayerCalendar{"Gameplay:bSyncPlayerCalendar", "Syncs up a
 Console::Setting bAutoPartyJoin{"Gameplay:bAutoPartyJoin", "Join parties automatically, as long as there is only one party in the server", true};
 Console::Setting bAllowConsoleCommands{"Gameplay:bAllowConsoleCommands", "Lets players run console commands they type while connected. Turn it off to stop console trolling such as spawning enemies or killing NPCs. The console still opens for reading ids, and mods can still run commands", true};
 Console::Setting uGoldDropMultiplier{"Gameplay:uGoldDropMultiplier", "Multiplies the gold found on bodies and in chests, urns and coin purses (1 to 20), since the players split it. Quest rewards and shopkeepers' gold stay the same", 1u};
+Console::Setting bDodge{"Gameplay:bDodge", "With a weapon or spells out, the sprint key dodges while moving sideways or backwards. Costs stamina, and nothing hits for a moment", false};
 // ModPolicy Stuff
 Console::Setting bEnableModCheck{"ModPolicy:bEnableModCheck", "Refuse clients whose mods do not match Data/loadorder.txt", false, Console::SettingsFlags::kLocked};
 Console::Setting bAllowSKSE{"ModPolicy:bAllowSKSE", "Allow players using SKSE to join. Applies even when bEnableModCheck is off", true, Console::SettingsFlags::kLocked};
@@ -149,7 +153,7 @@ static bool IsMoPoActive()
     return bEnableModCheck;
 }
 
-ServerSettings GetSettings()
+ServerSettings GetSettings(const Player* apPlayer)
 {
     ServerSettings settings{};
     settings.Difficulty = uDifficulty.value_as<uint8_t>();
@@ -161,6 +165,8 @@ ServerSettings GetSettings()
     settings.AutoPartyJoin = bAutoPartyJoin;
     settings.ConsoleCommandsAllowed = bAllowConsoleCommands;
     settings.GoldDropMultiplier = uGoldDropMultiplier.value_as<uint32_t>();
+    settings.DodgeEnabled = bDodge;
+    settings.QuickCastEnabled = GameServer::Get()->GetWorld().GetWorldStoreService().IsQuickCaster(apPlayer);
     return settings;
 }
 
@@ -392,6 +398,14 @@ void GameServer::BindServerCommands()
             m_pWorld->GetWorldMemoryService().Revive(std::string(cLine.c_str(), cLine.size()));
         });
 
+    m_commands.RegisterLineCommand(
+        "battle", "The battle for a city: /battle defend [imperials or argonians], /battle attack, /battle stop, /battle status",
+        [this](Console::ArgStack& aStack)
+        {
+            const auto cLine = aStack.Pop<String>();
+            m_pWorld->ctx().at<BattleService>().Command(std::string(cLine.c_str(), cLine.size()));
+        });
+
     m_commands.RegisterCommand<int64_t, int64_t>(
         "SetTime", "Set ingame hour and minute",
         [&](Console::ArgStack& aStack)
@@ -594,6 +608,9 @@ void GameServer::OnUpdate()
     SendUpdates();
     SendModPacks();
 
+    if (const uint32_t cDropped = TakeDroppedSends())
+        spdlog::error("{} messages to players were lost, a send buffer was full", cDropped);
+
     if (m_requestStop)
         Close();
 }
@@ -625,9 +642,27 @@ bool GameServer::OfferUpdate(const ConnectionId_t aConnectionId, const String& a
     return true;
 }
 
+// The lowest rate is where the library starts, and it only goes down again when the highest is lowered with it
+static void SetPace(const ConnectionId_t aConnectionId, DownloadPace& aPace, const uint64_t aSent, const SteamNetConnectionRealTimeStatus_t& acStatus, const size_t aDownloads) noexcept
+{
+    const int cFastest = static_cast<int>(std::clamp<uint32_t>(uDownloadSpeed.value_as<uint32_t>(), 128, 100'000) * 1024 / std::max<size_t>(aDownloads, 1));
+    const int cOld = aPace.GetRate();
+    const int cRate = aPace.Update(std::chrono::steady_clock::now(), aSent, int64_t{acStatus.m_cbPendingReliable} + acStatus.m_cbSentUnackedReliable, acStatus.m_nPing, cFastest);
+    if (cRate == cOld)
+        return;
+    SteamNetworkingUtils()->SetConnectionConfigValueInt32(aConnectionId, k_ESteamNetworkingConfig_SendRateMin, cRate);
+    SteamNetworkingUtils()->SetConnectionConfigValueInt32(aConnectionId, k_ESteamNetworkingConfig_SendRateMax, cRate);
+    spdlog::info("Download to {:x}: {} -> {} KB/s, ping {} ms", aConnectionId, cOld / 1024, cRate / 1024, acStatus.m_nPing);
+}
+
+// What may be under way: enough for the rate when an answer takes 0.6 seconds. The send buffer holds 16 MB.
+static int MaxInFlight(const DownloadPace& acPace) noexcept
+{
+    return std::clamp(static_cast<int>(acPace.GetRate() * 0.6), 336 * 1024, 8 * 1024 * 1024);
+}
+
 void GameServer::SendUpdates() noexcept
 {
-    constexpr int kMaxInFlight = 192 * 1024; // like the world's download, the send buffer drops what doesn't fit
     const auto cNow = std::chrono::steady_clock::now();
     Vector<ConnectionId_t> tooLong;
     for (auto& [id, download] : m_updates)
@@ -640,18 +675,24 @@ void GameServer::SendUpdates() noexcept
             continue;
         }
         const auto cStatus = GetConnectionStatus(id);
-        if (download.NextIndex >= cCount || cStatus.m_cbPendingReliable + cStatus.m_cbSentUnackedReliable > kMaxInFlight)
-            continue;
-
-        NotifyUpdateChunk chunk{};
-        chunk.Number = UpdatePackage::NumberOf(BUILD_COMMIT);
-        chunk.Index = download.NextIndex++;
-        chunk.Count = cCount;
-        const size_t cOffset = static_cast<size_t>(chunk.Index) * UpdatePackage::kChunkSize;
-        chunk.Data = String(download.Package->data() + cOffset, std::min(UpdatePackage::kChunkSize, download.Package->size() - cOffset));
-        Send(id, chunk);
-        if (download.NextIndex == cCount)
-            spdlog::info("Sent all of version {} to {:x}", BUILD_COMMIT, id);
+        if (download.NextIndex < cCount)
+            SetPace(id, download.Pace, download.Sent, cStatus, m_updates.size() + m_modPacks.size());
+        for (int i = 0; i < 8 && download.NextIndex < cCount; ++i)
+        {
+            const auto cNowStatus = GetConnectionStatus(id);
+            if (cNowStatus.m_cbPendingReliable + cNowStatus.m_cbSentUnackedReliable > MaxInFlight(download.Pace))
+                break;
+            NotifyUpdateChunk chunk{};
+            chunk.Number = UpdatePackage::NumberOf(BUILD_COMMIT);
+            chunk.Index = download.NextIndex++;
+            chunk.Count = cCount;
+            const size_t cOffset = static_cast<size_t>(chunk.Index) * UpdatePackage::kChunkSize;
+            chunk.Data = String(download.Package->data() + cOffset, std::min(UpdatePackage::kChunkSize, download.Package->size() - cOffset));
+            download.Sent += chunk.Data.size();
+            Send(id, chunk);
+            if (download.NextIndex == cCount)
+                spdlog::info("Sent all of version {} to {:x}", BUILD_COMMIT, id);
+        }
     }
     for (const ConnectionId_t id : tooLong)
     {
@@ -696,16 +737,17 @@ bool GameServer::OfferModPack(const ConnectionId_t aConnectionId) noexcept
 
 void GameServer::SendModPacks() noexcept
 {
-    constexpr int kMaxInFlight = 336 * 1024; // the send buffer holds 512 KB and drops what doesn't fit
     const auto cNow = std::chrono::steady_clock::now();
     Vector<ConnectionId_t> stuck;
     for (auto& [id, download] : m_modPacks)
     {
         const auto cCount = static_cast<uint32_t>((download.Size + ModPack::kChunkSize - 1) / ModPack::kChunkSize);
-        for (int i = 0; i < 4 && download.Next < download.Pieces.size(); ++i)
+        if (download.Next < download.Pieces.size())
+            SetPace(id, download.Pace, download.Sent, GetConnectionStatus(id), m_updates.size() + m_modPacks.size());
+        for (int i = 0; i < 8 && download.Next < download.Pieces.size(); ++i)
         {
             const auto cStatus = GetConnectionStatus(id);
-            if (cStatus.m_cbPendingReliable + cStatus.m_cbSentUnackedReliable > kMaxInFlight)
+            if (cStatus.m_cbPendingReliable + cStatus.m_cbSentUnackedReliable > MaxInFlight(download.Pace))
                 break;
             const uint32_t cIndex = download.Pieces[download.Next];
             const uint64_t cOffset = static_cast<uint64_t>(cIndex) * ModPack::kChunkSize;
@@ -723,6 +765,7 @@ void GameServer::SendModPacks() noexcept
             chunk.Count = cCount;
             chunk.Left = static_cast<uint32_t>(download.Pieces.size() - ++download.Next);
             chunk.Data = String(data.data(), data.size());
+            download.Sent += chunk.Data.size();
             Send(id, chunk);
             download.Since = cNow;
             if (!chunk.Left)
@@ -1136,7 +1179,7 @@ void GameServer::HandleAuthenticationRequest(const ConnectionId_t aConnectionId,
         auto modList = PrettyPrintModList(acRequest->UserMods.ModList);
         spdlog::info("New player '{}' [{:x}] connected with {} mods\n\t: {}", pPlayer->GetUsername().c_str(), aConnectionId, acRequest->UserMods.ModList.size(), modList.c_str());
 
-        serverResponse.Settings = GetSettings();
+        serverResponse.Settings = GetSettings(pPlayer);
 
         serverResponse.Type = AuthenticationResponse::ResponseType::kAccepted;
         Send(aConnectionId, serverResponse);
@@ -1179,10 +1222,15 @@ void GameServer::HandleAuthenticationRequest(const ConnectionId_t aConnectionId,
 
 void GameServer::UpdateSettings()
 {
-    NotifySettingsChange notify{};
-    notify.Settings = GetSettings();
+    for (Player* pPlayer : m_pWorld->GetPlayerManager())
+        SendSettings(pPlayer);
+}
 
-    SendToPlayers(notify);
+void GameServer::SendSettings(Player* apPlayer)
+{
+    NotifySettingsChange notify{};
+    notify.Settings = GetSettings(apPlayer);
+    apPlayer->Send(notify);
 }
 
 GameServer::Uptime GameServer::GetUptime() const noexcept

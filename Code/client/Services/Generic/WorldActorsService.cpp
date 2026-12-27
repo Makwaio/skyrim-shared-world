@@ -1,3 +1,4 @@
+#include <Interface/LootWindow.h>
 #include <TiltedOnlinePCH.h>
 
 #include <Services/WorldActorsService.h>
@@ -6,6 +7,7 @@
 #include <Services/TransportService.h>
 #include <Services/OverlayService.h>
 #include <Services/PapyrusService.h>
+#include <Services/RiderService.h>
 
 #include <Events/ActorRemovedEvent.h>
 #include <Events/DisconnectedEvent.h>
@@ -40,6 +42,7 @@ constexpr auto kSettle = 5s;         // how long a new enemy is watched, it some
 constexpr float kAstray = 1500.f;    // this far from where it belongs after that is wrong
 constexpr float kNearest = 2500.f;   // nobody appears closer than this to a player (about 115 feet),
 constexpr float kFurthest = 14000.f; // or where the ground isn't loaded
+constexpr uint32_t kHorses[] = {0x23AB2, 0x68CFA, 0x23AB2, 0x68D03}; // saddled, brown ones mostly
 
 bool IsHostileTo(Actor* apActor, Actor* apOther) noexcept
 {
@@ -179,9 +182,21 @@ bool WorldActorsService::TryKill(PendingKill& aPending, TimePoint aNow) noexcept
         if (!pActor->IsDead())
             return true;
         if (!pActor->GetNiNode())
+        {
+            // Their body may lie where nobody comes. At home they are found, and the rest happens once someone is there.
+            if (!aPending.IsSentHome)
+            {
+                aPending.IsSentHome = true;
+                aPending.Since = aNow;
+                spdlog::info("Shared world: {:X} is back, the body goes home first (disabled {})", aPending.FormId, pActor->IsDisabled());
+                if (pActor->IsDisabled())
+                    pActor->EnableImpl();
+                pActor->MoveHome();
+            }
             return aNow - aPending.Since > kLoadGrace;
+        }
         spdlog::info("Shared world: {:X} is alive again", aPending.FormId);
-        pActor->Resurrect(true);
+        pActor->GetUp(true);
         pActor->MoveHome();
         aPending.KilledAt = aNow;
         return false;
@@ -202,7 +217,7 @@ bool WorldActorsService::TryKill(PendingKill& aPending, TimePoint aNow) noexcept
     }
     if (!aPending.Strip && !aPending.Body)
         return true;
-    if (aPending.KilledAt && aNow - *aPending.KilledAt < kLootRolled)
+    if ((aPending.KilledAt && aNow - *aPending.KilledAt < kLootRolled) || IsLootWindowOpen())
         return false;
 
     if (aPending.Body)
@@ -325,7 +340,7 @@ void WorldActorsService::Place(const NotifySpawnEnemies& acMessage, Actor* apNea
         for (uint32_t i = 0; pBase && i < std::min(member.Count, 6u); ++i)
         {
             const float cAngle = 1.05f * static_cast<float>(placed);
-            const float cSpread = placed ? 130.f : 0.f;
+            const float cSpread = placed ? (member.OnHorse ? 330.f : 130.f) : 0.f;
             const NiPoint3 cPosition = apPosition ? Point(apPosition->x + cSpread * std::cos(cAngle), apPosition->y + cSpread * std::sin(cAngle), apPosition->z + 10.f) : NiPoint3{};
             // At the edge of the map there's nothing there to stand on, and the game went down on it (25/12, Tamriel 35 34)
             TESObjectCELL* pCell = apPosition ? AttachedCellAt(PlayerCharacter::Get()->GetWorldSpace(), cPosition) : nullptr;
@@ -348,6 +363,8 @@ void WorldActorsService::Place(const NotifySpawnEnemies& acMessage, Actor* apNea
                     continue;
                 }
                 m_placing.push_back({pActor->formID, cPosition, std::chrono::steady_clock::now()}); // seen once it's there
+                if (member.OnHorse)
+                    PlaceHorse(pActor, apNear, Point(cPosition.x + 90.f, cPosition.y, cPosition.z));
             }
             ++placed;
             spdlog::info("Shared world: extra enemy {:X} ({}) for {:X}:{:X}", pActor->formID, NameOf(pBase->formID), acMessage.Tag.ModId, acMessage.Tag.BaseId);
@@ -355,6 +372,22 @@ void WorldActorsService::Place(const NotifySpawnEnemies& acMessage, Actor* apNea
     }
 }
 
+void WorldActorsService::PlaceHorse(Actor* apRider, Actor* apNear, const NiPoint3& acPosition) noexcept
+{
+    TESNPC* pBase = Cast<TESNPC>(TESForm::GetById(kHorses[apRider->formID % std::size(kHorses)]));
+    TESObjectCELL* pCell = AttachedCellAt(PlayerCharacter::Get()->GetWorldSpace(), acPosition);
+    Actor* pHorse = pBase && pCell ? Cast<Actor>(PlaceAt(apNear, pBase, true)) : nullptr;
+    if (!pHorse)
+        return;
+    pHorse->SetSkipSaveFlag(true);
+    const uint32_t cFormId = pHorse->formID;
+    pHorse->MoveTo(pCell, acPosition);
+    if (TESForm::GetById(cFormId) != pHorse)
+        return; // they walk
+    m_placing.push_back({cFormId, acPosition, std::chrono::steady_clock::now()});
+    m_world.ctx().at<RiderService>().Pair(apRider->formID, cFormId);
+    spdlog::info("Shared world: horse {:X} for {:X}", cFormId, apRider->formID);
+}
 // ---- Giving items to each other ---------------------------------------------------------------------------------
 
 void WorldActorsService::OpenGiveMenu(uint32_t aActorId) noexcept

@@ -1,3 +1,4 @@
+#include <Services/DragonbornService.h>
 #include <Services/WorldStoreService.h>
 
 #include <GameServer.h>
@@ -28,6 +29,7 @@
 #include <Messages/ActivateRequest.h>
 
 #include <Setting.h>
+#include <set>
 #include <Components.h>
 
 #include <cryptopp/filters.h>
@@ -54,6 +56,8 @@ namespace
 {
 Console::Setting bSharedWorld{"SharedWorld:bEnabled", "One world kept by the server: players log in with !register/!login and never keep their own saves", true};
 Console::Setting uWorldSaveSeconds{"SharedWorld:uSaveIntervalSeconds", "How often, in seconds, the world holder saves and uploads the world", 300u};
+
+Console::StringSetting sQuickCast{"Gameplay:sQuickCast", "Players whose favorites hotkeys (1 to 8) cast their spell at once instead of putting it into a hand: login names with commas between them, or all. Empty: nobody", ""};
 
 constexpr uint8_t kKindSave = 0;
 constexpr uint8_t kKindCoSave = 1;
@@ -248,6 +252,18 @@ bool WorldStoreService::IsLoggedIn(const Player* apPlayer) const noexcept
     return it != m_accounts.end() && it->second.LoggedIn;
 }
 
+bool WorldStoreService::IsQuickCaster(const Player* apPlayer) const noexcept
+{
+    const std::string cPlayer = IsLoggedIn(apPlayer) ? AccountKey(m_accounts.find(apPlayer->GetConnectionId())->second.Name) : "";
+    std::istringstream names(sQuickCast.c_str());
+    for (std::string name; std::getline(names, name, ',');)
+    {
+        const std::string cName = AccountKey(String(name.c_str()));
+        if (cName == "all" || (!cName.empty() && cName == cPlayer))
+            return true;
+    }
+    return false;
+}
 bool WorldStoreService::IsInWorld(const Player* apPlayer) const noexcept
 {
     if (!apPlayer)
@@ -314,6 +330,7 @@ void WorldStoreService::SendStatus(Player* apPlayer) noexcept
         }
     }
     apPlayer->Send(status);
+    GameServer::Get()->SendSettings(apPlayer); // some go by the login name
 }
 
 std::string WorldStoreService::IssueResumeToken(const String& acAccountName) noexcept
@@ -389,6 +406,8 @@ void WorldStoreService::Resume(Player* apPlayer, const std::string& acToken) noe
     account.LoggedIn = true;
     account.WaitingForWorld = false;
     account.InWorld = false;
+    // Their character came along: a resync before its first save here would else throw away what they do until it arrives
+    account.CharacterInPlay = true;
     spdlog::info("Shared world: {} is back, with the world loaded", cName.c_str());
 
     // They loaded the latest world just now: if nobody holds it, they do. So does whoever plays on the server's own PC:
@@ -435,7 +454,6 @@ void WorldStoreService::OnPlayerJoin(const PlayerJoinEvent& acEvent) noexcept
     Player* pPlayer = acEvent.pPlayer;
     m_accounts[pPlayer->GetConnectionId()] = Account{};
 
-    Reply(pPlayer, "This server keeps one shared world. First time: !register name password   After that: !login name password");
     SendStatus(pPlayer);
 }
 
@@ -744,7 +762,10 @@ void WorldStoreService::StoreCrashReport(const std::string& acName, const std::s
     const auto cSeconds = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
     const fs::path cPath = cDir / fmt::format("{}-{}.txt", acName, cSeconds);
     if (WriteFileAtomic(cPath, acText))
-        spdlog::warn("Shared world: {}'s game crashed last time, details in {}", acName, cPath.string());
+    {
+        const char* cpWhat = acText.starts_with("memory guard") ? "caught a memory mistake" : acText.starts_with("the game stood still") ? "stood still for a while" : "crashed last time";
+        spdlog::warn("Shared world: {}'s game {}, details in {}", acName, cpWhat, cPath.string());
+    }
 }
 
 void WorldStoreService::OnWorldChunk(const PacketEvent<RequestWorldChunk>& acMessage) noexcept
@@ -1013,6 +1034,15 @@ void WorldStoreService::OnUpdate(const UpdateEvent&) noexcept
 
     const auto cNow = std::chrono::steady_clock::now();
 
+    for (auto it = m_accounts.begin(); it != m_accounts.end(); ++it)
+    {
+        Account& account = it.value();
+        if (account.ToldHow || account.LoggedIn || cNow - account.JoinedAt < std::chrono::seconds(60))
+            continue;
+        account.ToldHow = true;
+        if (Player* pPlayer = PlayerManager::Get()->GetByConnectionId(it->first))
+            Reply(pPlayer, "This server keeps one shared world. First time: !register name password   After that: !login name password");
+    }
     if (m_questsDirty && cNow - m_questsSavedAt > std::chrono::seconds(5))
         SaveQuestRecord();
     if (m_rewardsDirty && cNow - m_rewardsSavedAt > std::chrono::seconds(5))
@@ -1252,7 +1282,48 @@ void WorldStoreService::ForgetQuestStates(ConnectionId_t aId) noexcept
         states.States.erase(aId);
         states.Sent.erase(aId);
         states.RolesSent.erase(aId);
+        states.JournalSent.erase(aId);
+        if (states.RolesFrom == aId)
+            states.RolesFrom.reset();
     }
+}
+
+Vector<QuestState::Role> WorldStoreService::AgreeOnRoles(const Player* apPlayer, const RequestQuestUpdate& acUpdate) noexcept
+{
+    if (acUpdate.Status != RequestQuestUpdate::Started || acUpdate.Roles.empty() || acUpdate.ClientQuestType == 0 || !IsEnabled() || !IsInWorld(apPlayer))
+        return {};
+
+    const ConnectionId_t cId = apPlayer->GetConnectionId();
+    std::string modName;
+    const QuestRecord* pRecord = FindQuestRecord(acUpdate.Id, modName);
+    if (modName.empty())
+        return {};
+    QuestStates& quest = m_questStates[{acUpdate.Id.ModId, acUpdate.Id.BaseId}];
+    // Two games often start a quest at the same moment, then the second one follows. A game that had it running before
+    // starts it again: the stop got lost, and it's about somebody else now.
+    const auto stateIt = quest.States.find(cId);
+    if (!pRecord || !pRecord->Running || quest.RolesFrom == cId || (stateIt != quest.States.end() && stateIt->second.Running))
+    {
+        std::map<uint16_t, GameId> roles;
+        for (const QuestState::Role& role : acUpdate.Roles)
+            roles.emplace(role.Index, role.Target);
+        if (quest.Roles != roles)
+        {
+            quest.Roles = std::move(roles);
+            quest.RolesSent.clear();
+        }
+        quest.RolesFrom = cId;
+        return acUpdate.Roles;
+    }
+    uint32_t others = 0;
+    for (const QuestState::Role& role : acUpdate.Roles)
+        others += !(quest.Roles.try_emplace(role.Index, role.Target).first->second == role.Target);
+    if (others)
+        spdlog::info("Shared world: {} started quest {}:{:06X} with {} other people or places, the first one counts", apPlayer->GetUsername().c_str(), modName, acUpdate.Id.BaseId, others);
+    Vector<QuestState::Role> agreed;
+    for (const auto& [index, target] : quest.Roles)
+        agreed.push_back({index, target});
+    return agreed;
 }
 
 // A quest has been quiet in this player's game for a while: does it stand where it does for everybody else? Stages and
@@ -1326,8 +1397,59 @@ void WorldStoreService::OnQuestState(const PacketEvent<RequestQuestState>& acMes
     for (const auto& [index, target] : quest.Roles)
         all.Roles.push_back({index, target});
 
+    // Two journals that end with another line: the stage that came last here is the one to read. Also once it's over.
+    const auto cNewest = [&](const QuestState& acState)
+    {
+        const auto it = std::find_if(all.Stages.rbegin(), all.Stages.rend(), [&](uint16_t aStage) { return std::find(acState.Journal.begin(), acState.Journal.end(), aStage) != acState.Journal.end(); });
+        return it != all.Stages.rend() ? *it : acState.Journal.back();
+    };
+    if (!cState.Journal.empty() &&
+        std::any_of(quest.States.begin(), quest.States.end(), [&](const auto& acEntry) { return !acEntry.second.Journal.empty() && acEntry.second.Journal.back() != cState.Journal.back(); }))
+    {
+        for (auto& [id, state] : quest.States)
+        {
+            if (state.Journal.empty() || state.Journal.back() == cNewest(state) || quest.JournalSent[id] >= 3)
+                continue;
+            Player* pPlayer = PlayerManager::Get()->GetByConnectionId(id);
+            if (!pPlayer)
+                continue;
+            ++quest.JournalSent[id];
+            NotifyQuestState notify{};
+            notify.State.Id = all.Id;
+            notify.State.QuestType = all.QuestType;
+            notify.State.Stages = all.Stages;
+            notify.JournalOnly = true;
+            pPlayer->Send(notify);
+            spdlog::info("Shared world: {}'s journal ends with stage {} in quest {}:{:06X}, it's {}", pPlayer->GetUsername().c_str(), state.Journal.back(), modName, cState.Id.BaseId, cNewest(state));
+            // Taken as done until that game says how it stands itself
+            const uint16_t cLast = cNewest(state);
+            std::erase(state.Journal, cLast);
+            state.Journal.push_back(cLast);
+        }
+    }
+
+    // Small quests can start, reach their end and stop in one go. Then the stop is lost between the start and the stage, and
+    // starting it again for whoever has it behind them goes round in circles (26/12, every 10 seconds).
+    const auto cIsDone = [&](const QuestState& acState)
+    {
+        if (acState.Running || !pRecord || !pRecord->Running)
+            return false;
+        const auto cReached = [](const auto& acStages) { std::set<uint16_t> stages(acStages.begin(), acStages.end()); stages.erase(0); return stages; };
+        const auto cStages = cReached(all.Stages);
+        return !cStages.empty() && cReached(acState.Stages) == cStages;
+    };
+    if (cIsDone(cState) && std::none_of(quest.States.begin(), quest.States.end(), [](const auto& acEntry) { return acEntry.second.Running; }))
+    {
+        spdlog::info("Shared world: quest {}:{:06X} is over in every game, keeping it so", modName, cState.Id.BaseId);
+        pRecord->Running = false;
+        m_questsDirty = true;
+        return;
+    }
+
     for (const auto& [id, state] : quest.States)
     {
+        if (cIsDone(state))
+            continue;
         // Stopped here, and since then someone started it again: their start didn't come through
         const bool cStopped = !state.Running && pRecord && pRecord->Running;
         if (!cStopped && (!state.Running || (all.Running && state.Completed)))
@@ -1387,11 +1509,45 @@ void WorldStoreService::OnQuestUpdate(const PacketEvent<RequestQuestUpdate>& acM
     if (modName.empty())
         return;
 
+    // A quest that can be done again plays its first stages before it says that it started. They were added to the stages of the last
+    // time, so everybody was behind by its ending and got it: a job for the Companions was done again every 14 seconds, with 300 gold
+    // each time (17:25, 27/12). It starts over with its first stage, from a game that had stopped it. Right after a stop another game
+    // can still be on its way through the last time.
+    struct Stops
+    {
+        std::chrono::steady_clock::time_point At{};
+        std::set<ConnectionId_t> By;
+    };
+    static std::map<std::pair<uint32_t, uint32_t>, Stops> s_stops;
+    const auto cNow = std::chrono::steady_clock::now();
+    const ConnectionId_t cFrom = acMessage.pPlayer->GetConnectionId();
+    Stops& stops = s_stops[{update.Id.ModId, update.Id.BaseId}];
+    const bool cStartsOver = update.Status == RequestQuestUpdate::StageUpdate && it && !it->Running && it->Stages.size() > 1 && update.Stage == *std::min_element(it->Stages.begin(), it->Stages.end()) &&
+                             (stops.By.count(cFrom) || cNow - stops.At > std::chrono::seconds(10));
+    if (cStartsOver)
+    {
+        spdlog::info("Shared world: quest {}:{:06X} starts over with stage {}, {} stages from the last time are gone", modName, update.Id.BaseId, update.Stage, it->Stages.size());
+        ForgetQuestItems(it->Mod, it->BaseId);
+        it->Stages.clear();
+    }
+    if (update.Status == RequestQuestUpdate::Stopped)
+    {
+        stops.At = cNow;
+        stops.By.insert(cFrom);
+    }
+    else if (cStartsOver || update.Status == RequestQuestUpdate::Started)
+        stops.By.clear();
+
     // Compared from the start again when it starts over or stops
-    if (update.Status != RequestQuestUpdate::StageUpdate)
+    if (update.Status == RequestQuestUpdate::Stopped || (update.Status == RequestQuestUpdate::Started && !(it && it->Running)) || cStartsOver)
         m_questStates.erase({update.Id.ModId, update.Id.BaseId});
-    else if (auto statesIt = m_questStates.find({update.Id.ModId, update.Id.BaseId}); statesIt != m_questStates.end())
-        statesIt->second.Sent.clear();
+    else if (auto statesIt = m_questStates.find({update.Id.ModId, update.Id.BaseId}); statesIt != m_questStates.end() && update.Status == RequestQuestUpdate::StageUpdate && it &&
+             std::find(it->Stages.begin(), it->Stages.end(), update.Stage) == it->Stages.end())
+    {
+        statesIt->second.Sent.clear(); // only when it got further
+        statesIt->second.JournalSent.clear();
+    }
+    static_cast<void>(AgreeOnRoles(acMessage.pPlayer, update));
 
     if (!it)
     {
@@ -1456,12 +1612,19 @@ void WorldStoreService::SendQuestRecord(Player* apPlayer) noexcept
             ++sent;
             continue;
         }
+        // It may have started after the world they have was saved: then it starts there now, and about the same people
+        if (const auto statesIt = m_questStates.find({notify.Id.ModId, notify.Id.BaseId}); statesIt != m_questStates.end())
+        {
+            for (const auto& [index, target] : statesIt->second.Roles)
+                notify.Roles.push_back({index, target});
+        }
         // The game skips stages it already reached, so only the missing ones run
         for (uint16_t stage : record.Stages)
         {
             notify.Status = NotifyQuestUpdate::StageUpdate;
             notify.Stage = stage;
             apPlayer->Send(notify);
+            notify.Roles.clear();
             ++sent;
         }
     }
@@ -1479,8 +1642,8 @@ void WorldStoreService::Resync(Player* apPlayer) noexcept
         return;
     }
 
+    // They play on until the download starts: what happens until then still goes both ways
     Account& account = m_accounts[cId];
-    account.InWorld = false;
     if (!m_holder)
     {
         Reply(apPlayer, "Reloading the server's world...");
@@ -1778,6 +1941,10 @@ void WorldStoreService::SendMissingRewards(Player* apPlayer) noexcept
     {
         if (account.RewardsReceived.count(record.Id) || account.RewardsInFlight.count(record.Id))
             continue;
+        // Up to update 23 things somebody had dropped were written down as rewards, always for a quest that was only beginning
+        // (27 of 55 in the live world). They stay on record, so no number is used twice, but nobody new gets them.
+        if (record.Kind == QuestReward::kItem && record.Stage == 0 && record.QuestBaseId)
+            continue;
 
         QuestReward reward{};
         uint32_t modId = 0;
@@ -2004,6 +2171,7 @@ void WorldStoreService::SendPlayerSpots() noexcept
             spot.Position = other.MapPosition;
             notify.Players.push_back(std::move(spot));
         }
+        m_world.ctx().at<DragonbornService>().MarkOnMap(notify);
         pPlayer->Send(notify);
     }
 }
@@ -2053,6 +2221,21 @@ void WorldStoreService::SaveMap() noexcept
 // ---- World events ----------------------------------------------------------------------------------------------
 // The world is one player's save. What someone else changes away from that player may never get into it, so every kill,
 // looted item, lock and activation is written down with whether the holder was in range.
+
+bool WorldStoreService::IsInQuest(const GameId& acId) const noexcept
+{
+    return std::any_of(
+        m_questStates.begin(), m_questStates.end(),
+        [&](const auto& acQuest)
+        {
+            const QuestStates& quest = acQuest.second;
+            return std::any_of(quest.Roles.begin(), quest.Roles.end(), [&](const auto& acRole) { return acRole.second == acId; }) &&
+                   std::any_of(
+                       quest.States.begin(), quest.States.end(),
+                       [](const auto& acState)
+                       { return acState.second.Running && !acState.second.Completed && std::any_of(acState.second.Objectives.begin(), acState.second.Objectives.end(), [](const auto& acObjective) { return acObjective.State == 1; }); });
+        });
+}
 
 std::string WorldStoreService::FormText(const GameId& acId) const noexcept
 {

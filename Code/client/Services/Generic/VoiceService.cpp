@@ -111,18 +111,19 @@ void VoiceService::Record(std::shared_ptr<Recording> apRecording) noexcept
 }
 
 // Not while something else gets the letters: another window, the F2 screen, the console, a name being typed
-bool VoiceService::IsKeyDown() noexcept
+bool VoiceService::IsKeyDown(int aKey) noexcept
 {
-    if (!(GetAsyncKeyState(kTalkKey) & 0x8000) || World::Get().GetOverlayService().GetActive())
+    if (!(GetAsyncKeyState(aKey) & 0x8000) || World::Get().GetOverlayService().GetActive())
         return false;
     DWORD process = 0;
     GetWindowThreadProcessId(GetForegroundWindow(), &process);
     if (process != GetCurrentProcessId())
         return false;
     const auto* pUi = UI::Get();
-    for (const char* cpMenu : {"Console", "RaceSex Menu", "Crafting Menu", "Loading Menu", "Main Menu"})
+    // Made once: the game counts how often each is in use, and these are never given back
+    static const BSFixedString s_menus[] = {"Console", "RaceSex Menu", "Crafting Menu", "Loading Menu", "Main Menu"};
+    for (const auto& cName : s_menus)
     {
-        const BSFixedString cName(cpMenu);
         if (pUi && pUi->GetMenuOpen(cName))
             return false;
     }
@@ -131,7 +132,7 @@ bool VoiceService::IsKeyDown() noexcept
 
 void VoiceService::OnUpdate(const UpdateEvent&) noexcept
 {
-    const bool cIsDown = m_transport.IsOnline() && IsKeyDown();
+    const bool cIsDown = m_transport.IsOnline() && IsKeyDown(kTalkKey);
     if (cIsDown && !m_wasDown && !m_recording)
     {
         m_recording = std::make_shared<Recording>();

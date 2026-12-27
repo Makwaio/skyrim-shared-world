@@ -26,5 +26,7 @@ struct Movement
     AnimationVariables Variables{};
     float Direction{};
     bool HasLookAt{};
+    bool IsInFurniture{}; // Sits, sleeps or waits in a coffin: others only get the pose of it
+    bool IsWeaponDrawn{}; // Drawn all the way, so that a missed draw can be put right
     Vector3_NetQuantize LookOffset{}; // From the head to the look-at target
 };

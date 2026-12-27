@@ -22,6 +22,14 @@ struct Player
     [[nodiscard]] const uint64_t GetDiscordId() const noexcept { return m_discordId; }
     [[nodiscard]] const uint32_t GetStringCacheId() const noexcept { return m_stringCacheId; }
     [[nodiscard]] const uint16_t GetLevel() const noexcept { return m_level; }
+    // Their game stands still, and who it runs that can do without it (server ids)
+    [[nodiscard]] bool IsPaused() const noexcept { return m_isPaused; }
+    [[nodiscard]] const Vector<uint32_t>& GetIdle() const noexcept { return m_idle; }
+    void SetPaused(bool aIsPaused, Vector<uint32_t> aIdle) noexcept
+    {
+        m_isPaused = aIsPaused;
+        m_idle = std::move(aIdle);
+    }
 
     [[nodiscard]] CellIdComponent& GetCellComponent() noexcept;
     [[nodiscard]] const CellIdComponent& GetCellComponent() const noexcept;
@@ -56,4 +64,6 @@ private:
     CellIdComponent m_cell;
     uint32_t m_stringCacheId{0};
     uint16_t m_level{0};
+    bool m_isPaused{false};
+    Vector<uint32_t> m_idle;
 };

@@ -20,6 +20,15 @@ void RequestNpcTalk::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const 
     Serialization::WriteString(aWriter, Carries);
     Serialization::WriteBool(aWriter, IsEvent);
     Serialization::WriteString(aWriter, Has);
+    Serialization::WriteString(aWriter, Places);
+    Serialization::WriteBool(aWriter, IsFirst);
+    Serialization::WriteVarInt(aWriter, OtherId);
+    if (!OtherId)
+        return;
+    Serialization::WriteString(aWriter, OtherName);
+    Serialization::WriteString(aWriter, OtherRace);
+    Serialization::WriteBool(aWriter, IsOtherFemale);
+    Serialization::WriteString(aWriter, OtherTraits);
 }
 
 void RequestNpcTalk::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
@@ -40,4 +49,13 @@ void RequestNpcTalk::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noex
     Carries = Serialization::ReadString(aReader);
     IsEvent = Serialization::ReadBool(aReader);
     Has = Serialization::ReadString(aReader);
+    Places = Serialization::ReadString(aReader);
+    IsFirst = Serialization::ReadBool(aReader);
+    OtherId = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
+    if (!OtherId)
+        return;
+    OtherName = Serialization::ReadString(aReader);
+    OtherRace = Serialization::ReadString(aReader);
+    IsOtherFemale = Serialization::ReadBool(aReader);
+    OtherTraits = Serialization::ReadString(aReader);
 }

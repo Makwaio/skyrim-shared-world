@@ -106,6 +106,9 @@ struct Inventory
     void RemoveByFilter(std::function<bool(const Entry&)> aFilter) noexcept;
     void AddOrRemoveEntry(const Entry& acEntry) noexcept;
     void UpdateEquipment(const Inventory& acNewInventory) noexcept;
+    // Uniforms the game handed out more than once. acSlots: every piece of one outfit, and the parts of the body it covers.
+    // Returns how many pieces went.
+    uint32_t TakeOutSpares(const TiltedPhoques::Map<GameId, uint32_t>& acSlots) noexcept;
     bool ContainsQuestItems() const noexcept;
 
     Vector<Entry> Entries{};

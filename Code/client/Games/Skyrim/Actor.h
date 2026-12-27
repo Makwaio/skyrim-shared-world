@@ -48,7 +48,7 @@ struct Actor : TESObjectREFR
     virtual void sub_A8();
     virtual void SetPosition(const NiPoint3& acPoint, bool aUpdateCharController);
     virtual void sub_AA();
-    virtual void Resurrect(bool aResetInventory);
+    virtual void Resurrect(bool aResetInventory, bool aHas3D);
     virtual void sub_AC();
     virtual void sub_AD();
     virtual void sub_AE();
@@ -225,6 +225,9 @@ struct Actor : TESObjectREFR
     void SetWeaponDrawnEx(bool aDraw) noexcept;
     void SetPackage(TESPackage* apPackage) noexcept;
     void SetActorInventory(const Inventory& aInventory) noexcept;
+    void CorrectInventory(const Inventory& acWanted) noexcept; // the same, but only touches what differs
+    void MarkOutfit() noexcept;                          // the game knows its own uniform by a mark, see Actor.cpp
+    uint32_t TakeOutSpares(Inventory& aInventory) noexcept; // uniforms the game handed out more than once
     void SetMagicEquipment(const MagicEquipment& acEquipment) noexcept;
     void SetEssentialEx(bool aSet) noexcept;
     void SetNoBleedoutRecovery(bool aSet) noexcept;
@@ -243,10 +246,19 @@ struct Actor : TESObjectREFR
     void MoveHome() noexcept;
     void Kill() noexcept;
     void Respawn() noexcept;
+    void GetUp(bool aResetInventory = false) noexcept; // alive again, on the spot
     void PickUpObject(TESObjectREFR* apObject, int32_t aCount, bool aUnk1, float aUnk2) noexcept;
     uint32_t DropObject(TESBoundObject* apObject, ExtraDataList* apExtraData, int32_t aCount, NiPoint3* apLocation, NiPoint3* apRotation) noexcept; // handle of what lies there now
     void DropOrPickUpObject(const Inventory::Entry& arEntry, NiPoint3* apPoint, NiPoint3* apRotate) noexcept;
-    float SpeakSound(const char* pFile); // 0 when nothing was played
+    // What the game calls BSSoundHandle
+    struct SoundHandle
+    {
+        uint32_t Id{0xFFFFFFFF};
+        uint32_t Flags{};
+        uint32_t State{};
+    };
+    float SpeakSound(const char* pFile, SoundHandle* apHandle = nullptr); // 0 when nothing was played
+    static void FadeSound(SoundHandle& aHandle, uint16_t aMilliseconds) noexcept;
     // How far the mouth is open and how round it is, 0 to 1. Until the next call.
     void SetMouth(float aOpen, float aRound) noexcept;
     void StartCombatEx(Actor* apTarget) noexcept;
@@ -262,6 +274,7 @@ struct Actor : TESObjectREFR
         IS_A_MOUNT = 1 << 1,
         IS_COMMANDED_ACTOR = 1 << 16,
         IS_ESSENTIAL = 1 << 18,
+        IS_PROTECTED = 1 << 19, // only a player can kill them
     };
 
     // flags1

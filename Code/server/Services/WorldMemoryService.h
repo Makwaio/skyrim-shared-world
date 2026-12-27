@@ -50,6 +50,12 @@ struct WorldMemoryService
     [[nodiscard]] bool WasJustPickedUp(const GameId& acForm) const noexcept;
 
     void Revive(const std::string& acLine) noexcept;
+    // The same without a word. Plugin in lower case. False when they weren't dead
+    bool BringBack(const std::string& acPlugin, uint32_t aId) noexcept;
+    // Killed by someone who was hired for it, while no player is near. Plugin in lower case, and number. False when it can't be.
+    // aIsLair: one of those who live in a lair and have no name, they come back with the rest of the place
+    bool KillFar(const std::string& acPlugin, uint32_t aId, bool aIsLair = false) noexcept;
+    [[nodiscard]] bool IsKilled(const std::string& acPlugin, uint32_t aId) const noexcept;
 
     // Their game has the server's world from here on: what was assigned to them while it loaded gets its due
     void OnPlayerInWorld(Player* apPlayer) noexcept;
@@ -94,9 +100,11 @@ struct WorldMemoryService
         bool Interior{};
         bool HasBody{}; // what was on it when the last player left is known
         bool Found{};   // lay there dead from the start, so there's nobody to bring back
+        bool Story{};   // died in a quest they were part of, and stay dead
         Inventory Body{};
         std::string Lines; // as in ObjectRecord
     };
+    [[nodiscard]] bool IsBack(const Key& acKey, const KillRecord& acRecord) const noexcept;
     struct RollRecord
     {
         double Age{};
@@ -157,6 +165,7 @@ struct WorldMemoryService
     [[nodiscard]] bool IsOver(const Key& acKey, double aAge, bool aInterior, bool aObject) const noexcept;
     [[nodiscard]] bool WasKilled(const GameId& acId, bool& aStrip) noexcept;
     void Remind(Player* apPlayer, entt::entity aEntity) noexcept;
+    void TellWhoIsBack() noexcept;
     void SendCompany(Player* apPlayer, entt::entity aEntity) noexcept;
     void UpdateRoamers() noexcept;
     void KeepChanged() noexcept;
@@ -191,6 +200,7 @@ struct WorldMemoryService
 
     std::map<Key, KillRecord> m_kills;
     std::map<Key, NpcRecord> m_npcs;
+    std::map<Key, std::pair<std::chrono::steady_clock::time_point, ConnectionId_t>> m_lastRecall; // when, and in whose game
     std::map<uint32_t, std::chrono::steady_clock::time_point> m_recalled; // server ids: their owner is still busy making them like the record
     std::map<uint32_t, std::map<std::pair<uint32_t, uint32_t>, int32_t>> m_firstItems; // server id: what someone carried when a game brought them
     std::chrono::steady_clock::time_point m_npcsSavedAt{};
@@ -224,6 +234,7 @@ struct WorldMemoryService
     bool m_marksDirty{false};
 
     std::map<std::tuple<uint8_t, int32_t, int32_t>, Vector<uint32_t>> m_spotsByCell; // world, cell
+    std::map<uint32_t, std::set<Key>> m_toldBack; // By player: whom of the revived their game knows about
     std::set<Key> m_revived; // brought back with /revive: a world save from before still has them dead
     std::map<uint32_t, RoamRecord> m_roamers;
     std::map<uint32_t, std::chrono::steady_clock::time_point> m_roamSentAt; // connection

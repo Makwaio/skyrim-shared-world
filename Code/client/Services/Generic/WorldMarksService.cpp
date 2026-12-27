@@ -24,6 +24,7 @@
 #include <Games/TES.h>
 #include <Interface/UI.h>
 #include <Misc/GameVM.h>
+#include <Misc/ScriptObjects.h>
 #include <PlayerCharacter.h>
 #include <World.h>
 
@@ -48,6 +49,8 @@ constexpr uint32_t kOwnValues[] = {
 constexpr uint32_t kConstantFlag = 1 << 6;
 constexpr auto kLeverDelay = 3s;
 constexpr auto kSpringBack = 8s;
+constexpr auto kNpcDoorRest = 3s;
+constexpr auto kNpcDoorWatch = 60s;
 constexpr auto kActivator = static_cast<FormType>(24);
 constexpr auto kBook = static_cast<FormType>(27);
 constexpr auto kTree = static_cast<FormType>(38);
@@ -115,49 +118,6 @@ int32_t GetDamage(TESObjectREFR* apObject) noexcept
     return s_pGetCurrentDestructionStage(apObject);
 }
 
-// The scripts a placed thing runs, as the game keeps them: a table from the thing to its script objects
-struct ScriptType
-{
-    uint32_t References;
-    const char* Name; // from the game's string table: the same text is the same pointer, whatever its capitals
-    ScriptType* pParent;
-};
-
-struct ScriptObject
-{
-    uint64_t Flags;
-    ScriptType* pType;
-    BSFixedString State;
-    void* pLock;
-    uint64_t Handle;
-    uint64_t References;
-    BSScript::Variable Variables[1];
-};
-static_assert(offsetof(ScriptObject, Handle) == 0x20);
-static_assert(offsetof(ScriptObject, Variables) == 0x30);
-
-struct ScriptEntry
-{
-    uint64_t Handle;
-    uint32_t Count;
-    union
-    {
-        uint64_t Single;
-        uint64_t* pMany;
-    };
-    ScriptEntry* pNext; // 0: this one is free
-};
-static_assert(sizeof(ScriptEntry) == 0x20);
-
-struct ScriptTable
-{
-    uint32_t pad0[3];
-    uint32_t Capacity;
-    uint64_t pad10[3];
-    ScriptEntry* pEntries;
-};
-static_assert(offsetof(ScriptTable, pEntries) == 0x28);
-
 // What to look at: the variable that counts how often it went off, or says it's open
 struct KnownScript
 {
@@ -222,8 +182,8 @@ void ForEachScript(const std::function<void(uint32_t, const KnownScript&, Script
     if (!pVM || !pPolicy || !pPlayer)
         return;
     const uint64_t cHigh = pPolicy->GetHandleForObject(61, pPlayer) >> 32;
-    BSSpinLockGuard guard(*reinterpret_cast<BSSpinLock*>(pVM + 0x93A0));
-    const auto* pTable = reinterpret_cast<const ScriptTable*>(pVM + 0x93A8);
+    BSSpinLockGuard guard(*reinterpret_cast<BSSpinLock*>(pVM + kScriptTableLock));
+    const auto* pTable = reinterpret_cast<const ScriptTable*>(pVM + kScriptTable);
     for (uint32_t i = 0; pTable->pEntries && i < pTable->Capacity; ++i)
     {
         const ScriptEntry& entry = pTable->pEntries[i];
@@ -241,6 +201,36 @@ void ForEachScript(const std::function<void(uint32_t, const KnownScript&, Script
             }
         }
     }
+}
+
+// The lid of a coffin, as it looks: 0 on it, 1 moved away, -1 not a lid. What its script knows and what it looks like can
+// differ: the game may forget the pose when the place unloads, and a lid opened in another game never moved here.
+int GetLidPose(TESObjectREFR* apObject) noexcept
+{
+    struct Lid
+    {
+        BSFixedString Node;
+        float Closed[3]; // where the part that moves lies, from the models
+    };
+    static Lid s_lids[] = {
+        {BSFixedString("Sarcophagus_Top"), {0.21f, 0.f, 56.04f}},        // NorSarcophagusTopAnim01, ends 158 away
+        {BSFixedString("Sarcophagus_TopVert01"), {0.f, 0.f, -0.09f}},    // the standing ones, end 47 away
+    };
+    constexpr uint32_t kLocalPosition = 0x6C;
+    constexpr float kMoved = 20.f;
+    NiNode* pRoot = apObject->GetNiNode();
+    if (!pRoot)
+        return -1;
+    for (Lid& lid : s_lids)
+    {
+        const auto* pNode = reinterpret_cast<const uint8_t*>(pRoot->GetByName(lid.Node));
+        if (!pNode || pNode == reinterpret_cast<const uint8_t*>(pRoot))
+            continue;
+        const auto& position = *reinterpret_cast<const NiPoint3*>(pNode + kLocalPosition);
+        const float cX = position.x - lid.Closed[0], cY = position.y - lid.Closed[1], cZ = position.z - lid.Closed[2];
+        return cX * cX + cY * cY + cZ * cZ > kMoved * kMoved ? 1 : 0;
+    }
+    return -1;
 }
 
 thread_local bool s_applying = false;
@@ -291,6 +281,7 @@ void WorldMarksService::OnDisconnected(const DisconnectedEvent&) noexcept
     m_marks.clear();
     m_look.clear();
     m_levers.clear();
+    m_npcDoors.clear();
     m_before.clear();
     m_rolled.clear();
     m_values.clear();
@@ -388,9 +379,35 @@ void WorldMarksService::OnActivate(const ActivateEvent& acEvent) noexcept
             }
         }
     }
-    // One of this game's NPCs going through a door that a player had used
-    else if (cType == FormType::Door && m_marks.count(cFormId))
-        m_look[cFormId] = cNow;
+    // One of the people this game moves, going through a door. The others may have it the other way round, or come later.
+    else if (IsPlainDoor(acEvent.pObject) && acEvent.pActivator && acEvent.pActivator->GetExtension() && !acEvent.pActivator->GetExtension()->IsRemote())
+        m_npcDoors[cFormId].Used = cNow; // this runs in the main loop already, out of the queue
+}
+
+void WorldMarksService::UpdateNpcDoors() noexcept
+{
+    const auto cNow = std::chrono::steady_clock::now();
+    for (auto it = m_npcDoors.begin(); it != m_npcDoors.end();)
+    {
+        auto& [formId, door] = *it;
+        auto* pObject = Cast<TESObjectREFR>(TESForm::GetById(formId));
+        if (cNow - door.Used > kNpcDoorWatch || !pObject || !pObject->baseForm || !pObject->parentCell || !pObject->parentCell->IsAttached() || !pObject->GetNiNode())
+        {
+            it = m_npcDoors.erase(it);
+            continue;
+        }
+        const bool cOpen = IsOpen(pObject);
+        const auto mark = m_marks.find(formId);
+        if (door.Since == TimePoint{} || cOpen != door.Open || IsMoving(pObject))
+        {
+            door.Open = cOpen;
+            door.Since = cNow;
+        }
+        // "Open" and "closed" both mean "not locked" to the others. Whether a door is locked isn't up to people with a key.
+        else if (cNow - door.Since >= kNpcDoorRest && !m_look.count(formId) && (mark != m_marks.end() ? mark->second.Applied : !pObject->GetLock()))
+            Report(pObject, cOpen ? WorldMark::kOpen : WorldMark::kClosed);
+        ++it;
+    }
 }
 
 // Unlocked by the player, with a key or a pick. Not by the time of day or an NPC's routine.
@@ -478,9 +495,13 @@ void WorldMarksService::UpdateScripts() noexcept
                 script.State = cState;
                 script.Count = cCount;
                 script.Since = cNow;
+                script.Moved = true;
                 return;
             }
-            if (cNow - script.Since < 5s)
+            const bool cLid = pVariable && acKnown.Type == BSScript::Variable::kBoolean;
+            // A lid somebody else opened is put aside right away, not when the player stands in front of it already
+            const bool cJustLoaded = cLid && !script.Moved && (cCount != 0.f || m_scriptsFromServer.count(aFormId));
+            if (cNow - script.Since < 5s && !cJustLoaded)
                 return;
             if (const auto wanted = m_scriptsFromServer.find(aFormId); wanted != m_scriptsFromServer.end())
             {
@@ -507,8 +528,30 @@ void WorldMarksService::UpdateScripts() noexcept
                     }
                     script.Known = script.State = state;
                     script.KnownCount = script.Count = count;
+                    if (!cSame)
+                    {
+                        script.Since = cNow;
+                        script.Moved = true;
+                    }
                     return;
                 }
+            }
+            // Six seconds until it's all the way down. A lid that's open since before can be looked at right away.
+            if (cLid && script.PoseTries < 3 && cNow - script.PoseAt >= 10s && (cNow - script.Since >= 8s || (!script.Moved && cCount != 0.f)))
+            {
+                const int cPose = GetLidPose(pObject);
+                if (cPose >= 0 && (cPose != 0) != (cCount != 0.f))
+                {
+                    script.PoseAt = cNow;
+                    ++script.PoseTries;
+                    // It may be in the middle of something that doesn't listen to "open"
+                    if (cCount != 0.f && script.PoseTries > 1)
+                        animations.push_back({aFormId, "SnapClosed"});
+                    animations.push_back({aFormId, cCount != 0.f ? "OpenStart" : "SnapClosed"});
+                    spdlog::info("Shared world: the lid {:X} is {} but looks {}, putting it right (try {})", aFormId, cCount != 0.f ? "open" : "closed", cPose ? "open" : "closed", script.PoseTries);
+                }
+                else if (cPose >= 0)
+                    script.PoseTries = 0;
             }
             if (script.Known == script.State && script.KnownCount == script.Count)
                 return;
@@ -967,6 +1010,7 @@ void WorldMarksService::OnUpdate(const UpdateEvent&) noexcept
     UpdateRolled();
     UpdateValues();
     UpdateScripts();
+    UpdateNpcDoors();
     // Still reading: whether the book is taken is decided at the end
     if (UI::Get() && UI::Get()->GetMenuOpen(BSFixedString("Book Menu")))
     {

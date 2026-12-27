@@ -8,6 +8,9 @@
 #include <Events/ProjectileLaunchedEvent.h>
 #include <Games/Skyrim/Forms/TESObjectCELL.h>
 #include <Forms/SpellItem.h>
+#include <PlayerCharacter.h>
+
+#include <cmath>
 
 TP_THIS_FUNCTION(TLaunch, BSPointerHandle<Projectile>*, BSPointerHandle<Projectile>, Projectile::LaunchData& arData);
 static TLaunch* RealLaunch = nullptr;
@@ -111,6 +114,48 @@ BSPointerHandle<Projectile>* TP_MAKE_THISCALL(HookLaunch, BSPointerHandle<Projec
     return result;
 }
 
+// FlameProjectile and BeamProjectile, every frame: out of the hand, the way the caster looks. And the way somebody looks
+using TUpdateStream = void(Projectile*, float);
+using TAimHeading = float(Actor*);
+static TUpdateStream* RealUpdateFlame = nullptr;
+static TUpdateStream* RealUpdateBeam = nullptr;
+static TAimHeading* RealAimHeading = nullptr;
+static thread_local const Projectile* s_pStream = nullptr;
+
+static void HookUpdateFlame(Projectile* apThis, float aDelta)
+{
+    s_pStream = apThis;
+    RealUpdateFlame(apThis, aDelta);
+    s_pStream = nullptr;
+}
+
+static void HookUpdateBeam(Projectile* apThis, float aDelta)
+{
+    s_pStream = apThis;
+    RealUpdateBeam(apThis, aDelta);
+    s_pStream = nullptr;
+}
+
+// Another player's copy holds its hand further to the side than the hand they see themselves, so from close up the stream went past whoever
+// they aim at. If that's the player of this game, it goes from the hand to where they look at that distance
+static float HookAimHeading(Actor* apThis)
+{
+    constexpr float kFarthest = 1500.f, kBody = 40.f, kLeast = 20.f;
+    const float cHeading = RealAimHeading(apThis);
+    const PlayerCharacter* pPlayer = PlayerCharacter::Get();
+    if (!s_pStream || !pPlayer || !apThis->GetExtension()->IsRemotePlayer())
+        return cHeading;
+    const float cX = std::sin(cHeading), cY = std::cos(cHeading);
+    const float cToX = pPlayer->position.x - apThis->position.x, cToY = pPlayer->position.y - apThis->position.y;
+    const float cAhead = cToX * cX + cToY * cY, cBeside = cToX * cY - cToY * cX;
+    if (cAhead < 0.f || cAhead > kFarthest || std::abs(cBeside) > kBody)
+        return cHeading;
+    const float cFromX = apThis->position.x + cX * cAhead - s_pStream->position.x, cFromY = apThis->position.y + cY * cAhead - s_pStream->position.y;
+    if (cFromX * cX + cFromY * cY < kLeast)
+        return cHeading;
+    const float cAimed = std::atan2(cFromX, cFromY);
+    return cAimed < 0.f ? cAimed + 6.2831853f : cAimed;
+}
 static TiltedPhoques::Initializer s_projectileHooks(
     []()
     {
@@ -119,6 +164,15 @@ static TiltedPhoques::Initializer s_projectileHooks(
         RealLaunch = s_launch.Get();
 
         TP_HOOK(&RealLaunch, HookLaunch);
+        POINTER_SKYRIMSE(TUpdateStream, s_updateFlame, 43894);
+        POINTER_SKYRIMSE(TUpdateStream, s_updateBeam, 43749);
+        POINTER_SKYRIMSE(TAimHeading, s_aimHeading, 37929);
+        RealUpdateFlame = s_updateFlame.Get();
+        RealUpdateBeam = s_updateBeam.Get();
+        RealAimHeading = s_aimHeading.Get();
+        TP_HOOK(&RealUpdateFlame, HookUpdateFlame);
+        TP_HOOK(&RealUpdateBeam, HookUpdateBeam);
+        TP_HOOK(&RealAimHeading, HookAimHeading);
 
         VersionDbPtr<uint8_t> hookLoc(34452);
 

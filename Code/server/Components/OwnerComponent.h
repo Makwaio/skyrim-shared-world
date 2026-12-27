@@ -25,4 +25,9 @@ struct OwnerComponent
     Player* pOwner;
     uint32_t OwnershipEpoch;
     Vector<const Player*> InvalidOwners{};
+    // Business with their owner, a crime for one: nobody else gets them before that's over
+    std::chrono::steady_clock::time_point CrimeSince{};
+    std::chrono::steady_clock::time_point CrimeUntil{};
+    // Whoever they follow hasn't loaded them yet: asking again every few seconds would remove them each time
+    std::chrono::steady_clock::time_point FollowAfter{};
 };

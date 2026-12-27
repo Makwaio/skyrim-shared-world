@@ -17,6 +17,8 @@ void NotifyMapUpdate::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const
         Serialization::WriteString(aWriter, player.Name);
         player.MapWorld.Serialize(aWriter);
         player.Position.Serialize(aWriter);
+        Serialization::WriteBool(aWriter, player.IsDragonborn);
+        Serialization::WriteBool(aWriter, player.IsDangerous);
     }
 }
 
@@ -41,6 +43,8 @@ void NotifyMapUpdate::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noe
         player.Name = Serialization::ReadString(aReader);
         player.MapWorld.Deserialize(aReader);
         player.Position.Deserialize(aReader);
+        player.IsDragonborn = Serialization::ReadBool(aReader);
+        player.IsDangerous = Serialization::ReadBool(aReader);
         Players.push_back(std::move(player));
     }
 }

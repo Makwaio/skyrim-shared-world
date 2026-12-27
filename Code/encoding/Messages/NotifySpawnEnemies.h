@@ -10,13 +10,15 @@
 struct NotifySpawnEnemies final : ServerMessage
 {
     static constexpr ServerOpcode Opcode = kNotifySpawnEnemies;
+    static constexpr uint32_t kBattleTag = 0xFFFFFFF1; // Tag.ModId of those who fight for a city, Tag.BaseId is their side
 
     struct Member
     {
         GameId BaseId{};
         uint32_t Count{};
+        bool OnHorse{}; // they come riding
 
-        bool operator==(const Member& acRhs) const noexcept { return BaseId == acRhs.BaseId && Count == acRhs.Count; }
+        bool operator==(const Member& acRhs) const noexcept { return BaseId == acRhs.BaseId && Count == acRhs.Count && OnHorse == acRhs.OnHorse; }
     };
 
     NotifySpawnEnemies()

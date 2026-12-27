@@ -1,6 +1,7 @@
 #include "Server.hpp"
 #include "SteamInterface.hpp"
 #include <thread>
+#include <atomic>
 #include <algorithm>
 #include <TiltedCore/Buffer.hpp>
 #include <TiltedCore/StackAllocator.hpp>
@@ -16,6 +17,12 @@ using namespace std::chrono;
 namespace TiltedPhoques
 {
     static thread_local Server* s_pServer = nullptr;
+    static std::atomic<uint32_t> s_droppedSends{0};
+
+    uint32_t Server::TakeDroppedSends() noexcept
+    {
+        return s_droppedSends.exchange(0);
+    }
 
     Server::Server() noexcept
         : m_tickRate(10)
@@ -49,9 +56,11 @@ namespace TiltedPhoques
             localAddress.SetIPv4(0, aPort);
         }
 
-        SteamNetworkingConfigValue_t opt = {};
-        opt.SetPtr(k_ESteamNetworkingConfig_Callback_ConnectionStatusChanged, reinterpret_cast<void*>(&SteamNetConnectionStatusChangedCallback));
-        m_listenSock = m_pInterface->CreateListenSocketIP(localAddress, 1, &opt);
+        // What doesn't fit in the send buffer is dropped, reliable or not, and the default is only 512 KB
+        SteamNetworkingConfigValue_t opt[2] = {};
+        opt[0].SetPtr(k_ESteamNetworkingConfig_Callback_ConnectionStatusChanged, reinterpret_cast<void*>(&SteamNetConnectionStatusChangedCallback));
+        opt[1].SetInt32(k_ESteamNetworkingConfig_SendBufferSize, 16 * 1024 * 1024);
+        m_listenSock = m_pInterface->CreateListenSocketIP(localAddress, 2, opt);
 
         m_pollGroup = m_pInterface->CreatePollGroup();
 
@@ -150,8 +159,10 @@ namespace TiltedPhoques
             }
         }
 
-        m_pInterface->SendMessageToConnection(aConnectionId, apPacket->m_pData, apPacket->m_size,
+        const auto cResult = m_pInterface->SendMessageToConnection(aConnectionId, apPacket->m_pData, apPacket->m_size,
             ToSteamSendFlags(aPacketFlags), nullptr);
+        if (cResult == k_EResultLimitExceeded)
+            ++s_droppedSends;
     }
 
     void Server::Kick(const ConnectionId_t aConnectionId) noexcept

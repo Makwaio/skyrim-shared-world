@@ -18,4 +18,5 @@ struct RemoteComponent
     uint32_t Id;
     uint32_t CachedRefId;
     uint32_t OwnershipEpoch;
+    bool IsDead{}; // in its owner's game, as far as we were told
 };

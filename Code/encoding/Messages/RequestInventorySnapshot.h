@@ -19,10 +19,11 @@ struct RequestInventorySnapshot final : ClientMessage
 
     bool operator==(const RequestInventorySnapshot& acRhs) const noexcept
     {
-        return GetOpcode() == acRhs.GetOpcode() && ServerId == acRhs.ServerId && OwnershipEpoch == acRhs.OwnershipEpoch && CurrentInventory == acRhs.CurrentInventory;
+        return GetOpcode() == acRhs.GetOpcode() && ServerId == acRhs.ServerId && OwnershipEpoch == acRhs.OwnershipEpoch && CurrentInventory == acRhs.CurrentInventory && Spares == acRhs.Spares;
     }
 
     uint32_t ServerId{};
     uint32_t OwnershipEpoch{};
     Inventory CurrentInventory{};
+    uint32_t Spares{}; // this many pieces of a uniform were too many and are gone, the server writes them down
 };

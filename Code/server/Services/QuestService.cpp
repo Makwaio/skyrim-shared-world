@@ -38,6 +38,7 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
     notify.Stage = message.Stage;
     notify.Status = message.Status;
     notify.ClientQuestType = message.ClientQuestType;
+    notify.Roles = m_world.GetWorldStoreService().AgreeOnRoles(pPlayer, message);
 
     if (notify.ClientQuestType == 0 ||  notify.ClientQuestType == 6) // Types None or Miscellaneous. Hard-coded to avoid client header file.
     {

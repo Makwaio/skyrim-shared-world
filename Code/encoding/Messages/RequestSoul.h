@@ -1,0 +1,32 @@
+#pragma once
+
+#include "Message.h"
+
+// What the Dragonborn may know about this player and only their own game sees: what they are, and what they take or whom they strike
+struct RequestSoul final : ClientMessage
+{
+    static constexpr ClientOpcode Opcode = kRequestSoul;
+
+    enum Kind : uint8_t
+    {
+        kNature,   // Nature changed
+        kStole,    // something that isn't theirs
+        kPocketed, // out of the pockets of Who
+        kStruck,   // Who, and they were at peace
+        kSpared,   // Who was nearly dead, and they let them live
+    };
+
+    RequestSoul()
+        : ClientMessage(Opcode)
+    {
+    }
+
+    void SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept override;
+    void DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept override;
+
+    bool operator==(const RequestSoul& acRhs) const noexcept { return GetOpcode() == acRhs.GetOpcode() && What == acRhs.What && Nature == acRhs.Nature && Who == acRhs.Who; }
+
+    uint8_t What{};
+    uint8_t Nature{}; // the bits of NotifyBlessing::Kind
+    uint32_t Who{};   // server id
+};

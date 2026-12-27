@@ -23,6 +23,7 @@
 #include <ExtraData/ExtraTextDisplayData.h>
 #include <ExtraData/ExtraWorn.h>
 #include <ExtraData/ExtraWornLeft.h>
+#include <Games/Skyrim/BelongingsAtOnce.h>
 #include <Forms/EnchantmentItem.h>
 #include <Forms/AlchemyItem.h>
 #include <EquipManager.h>
@@ -43,6 +44,18 @@ extern const AnimationGraphDescriptor* BehaviorVarPatch(BSAnimationGraphManager*
 
 namespace
 {
+// While our own code puts something into the player's bag. The game tells everybody about it before the call is over.
+thread_local uint32_t s_givingItem = 0;
+
+struct ScopedGiving
+{
+    explicit ScopedGiving(bool aIsPlayer) noexcept : IsPlayer(aIsPlayer) { s_givingItem += IsPlayer; }
+    ~ScopedGiving() { s_givingItem -= IsPlayer; }
+    ScopedGiving(const ScopedGiving&) = delete;
+    ScopedGiving& operator=(const ScopedGiving&) = delete;
+    const bool IsPlayer;
+};
+
 // AI updates run on job threads, so ownership is resolved when the runner hands the event to the main thread
 void QueueReferenceInventoryChange(InventoryChangeEvent aEvent, TESObjectREFR* apTransferReference)
 {
@@ -72,6 +85,10 @@ TP_THIS_FUNCTION(TActivate, bool, TESObjectREFR, TESObjectREFR* apActivator, uin
 TP_THIS_FUNCTION(TAddInventoryItem, void, TESObjectREFR, TESBoundObject* apItem, ExtraDataList* apExtraData, int32_t aCount, TESObjectREFR* apOldOwner);
 TP_THIS_FUNCTION(
     TRemoveInventoryItem, BSPointerHandle<TESObjectREFR>*, TESObjectREFR, BSPointerHandle<TESObjectREFR>* apResult, TESBoundObject* apItem, int32_t aCount, ITEM_REMOVE_REASON aReason, ExtraDataList* apExtraList, TESObjectREFR* apMoveToRef, const NiPoint3* apDropLoc, const NiPoint3* apRotate);
+TP_THIS_FUNCTION(
+    TTakeOut, BSPointerHandle<TESObjectREFR>*, ExtraContainerChanges::Data, BSPointerHandle<TESObjectREFR>* apResult, TESObjectREFR* apOwner, TESBoundObject* apItem, int32_t aCount, ITEM_REMOVE_REASON aReason, ExtraDataList* apExtraList, TESObjectREFR* apMoveToRef,
+    const NiPoint3* apDropLoc, const NiPoint3* apRotate);
+TP_THIS_FUNCTION(THasExtraFlag, bool, ExtraDataList);
 TP_THIS_FUNCTION(TPlayAnimationAndWait, bool, void, uint32_t auiStackID, TESObjectREFR* apSelf, BSFixedString* apAnimation, BSFixedString* apEventName);
 TP_THIS_FUNCTION(TPlayAnimation, bool, void, uint32_t auiStackID, TESObjectREFR* apSelf, BSFixedString* apEventName);
 TP_THIS_FUNCTION(TRotate, void, TESObjectREFR, float aAngle);
@@ -81,6 +98,8 @@ TP_THIS_FUNCTION(TSetLeveledCreature, void, TESObjectREFR, TESActorBase* apOrigi
 static TActivate* RealActivate = nullptr;
 static TAddInventoryItem* RealAddInventoryItem = nullptr;
 static TRemoveInventoryItem* RealRemoveInventoryItem = nullptr;
+static TTakeOut* RealTakeOut = nullptr;
+static THasExtraFlag* RealHasExtraFlag = nullptr;
 static TPlayAnimationAndWait* RealPlayAnimationAndWait = nullptr;
 static TPlayAnimation* RealPlayAnimation = nullptr;
 static TRotate* RealRotateX = nullptr;
@@ -959,8 +978,14 @@ void TESObjectREFR::SetInventoryRetainingQuestItems(Inventory& aCurrentInventory
     }
 }
 
+bool IsGivingItem() noexcept
+{
+    return s_givingItem != 0;
+}
+
 void TESObjectREFR::AddOrRemoveItem(const Inventory::Entry& arEntry, bool aIsSettingInventory) noexcept
 {
+    const ScopedGiving cGiving(this == PlayerCharacter::Get());
     ModSystem& modSystem = World::Get().GetModSystem();
 
     uint32_t objectId = modSystem.GetGameId(arEntry.BaseId);
@@ -984,6 +1009,9 @@ void TESObjectREFR::AddOrRemoveItem(const Inventory::Entry& arEntry, bool aIsSet
         bare.ExtraWorn = bare.ExtraWornLeft = false;
         ExtraDataList* pBare = GetExtraDataFromItem(bare);
         AddObjectToContainer(pObject, pBare, arEntry.Count, nullptr);
+        // Next to an equal one that's already there, the game only counts up and frees the list it was given (16053)
+        if (pBare)
+            pBare = FindExtraData(pObject, bare);
         const auto& objects = DefaultObjectManager::Get();
         EquipManager::Get()->Equip(PlayerCharacter::Get(), pObject, pBare, arEntry.Count, arEntry.ExtraWorn ? objects.rightEquipSlot : objects.leftEquipSlot, false, false, false, false);
         return;
@@ -1173,6 +1201,7 @@ void TP_MAKE_THISCALL(HookAddInventoryItem, TESObjectREFR, TESBoundObject* apIte
 
     spdlog::debug("Adding inventory item {:X} to {:X}", apItem->formID, apThis->formID);
 
+    const BelongingsAtOnce cAtOnce(apThis, apItem, "adding");
     TiltedPhoques::ThisCall(RealAddInventoryItem, apThis, apItem, apExtraData, aCount, apOldOwner);
 }
 
@@ -1218,10 +1247,63 @@ TP_MAKE_THISCALL(HookRemoveInventoryItem, TESObjectREFR, BSPointerHandle<TESObje
 
     ScopedEquipOverride _;
 
+    const BelongingsAtOnce cAtOnce(apThis, apItem, "taking");
     auto* pResult = TiltedPhoques::ThisCall(RealRemoveInventoryItem, apThis, apResult, apItem, aCount, aReason, apExtraList, apMoveToRef, apDropLoc, apRotate);
     if (pDropper)
         WorldDropsService::Dropped(pDropper, std::move(dropped), TESObjectREFR::GetByHandle(apResult->handle.iBits));
     return pResult;
+}
+
+// The game's removal never ends when an item has an empty node in its list of extra data: it turns back to the start there, still
+// looking for the list it was told to take (a guard's arrows, 27/12 19:51)
+BSPointerHandle<TESObjectREFR>*
+TP_MAKE_THISCALL(HookTakeOut, ExtraContainerChanges::Data, BSPointerHandle<TESObjectREFR>* apResult, TESObjectREFR* apOwner, TESBoundObject* apItem, int32_t aCount, ITEM_REMOVE_REASON aReason, ExtraDataList* apExtraList, TESObjectREFR* apMoveToRef, const NiPoint3* apDropLoc, const NiPoint3* apRotate)
+{
+    constexpr uint32_t kMostNodes = 100'000; // more than that is a circle
+
+    if (apThis->entries)
+    {
+        for (auto* pGameEntry : *apThis->entries)
+        {
+            if (!pGameEntry || pGameEntry->form != apItem || !pGameEntry->dataList)
+                continue;
+
+            // The empty ones aren't freed: sixteen bytes, and somebody else may be looking at them
+            auto& first = pGameEntry->dataList->entry;
+            uint32_t empty = 0, nodes = 0;
+            for (auto* pNode = &first; pNode->next;)
+            {
+                if (++nodes > kMostNodes)
+                {
+                    pNode->next = nullptr;
+                    spdlog::error("The extra data of item {:X} went round in a circle, cut", apItem->formID);
+                }
+                else if (pNode->next->data)
+                    pNode = pNode->next;
+                else
+                {
+                    pNode->next = pNode->next->next;
+                    ++empty;
+                }
+            }
+            if (!first.data && first.next)
+            {
+                const auto cNext = *first.next;
+                first = cNext;
+                ++empty;
+            }
+            if (empty)
+                spdlog::warn("Took {} empty nodes out of the extra data of item {:X} of {:X}, the game would never have got done with it", empty, apItem->formID, apOwner ? apOwner->formID : 0);
+        }
+    }
+
+    return TiltedPhoques::ThisCall(RealTakeOut, apThis, apResult, apOwner, apItem, aCount, aReason, apExtraList, apMoveToRef, apDropLoc, apRotate);
+}
+
+// The game asks this of the torch in somebody's hand without looking whether it has any extra data (Whiterun, 27/12 22:31)
+bool TP_MAKE_THISCALL(HookHasExtraFlag, ExtraDataList)
+{
+    return apThis && TiltedPhoques::ThisCall(RealHasExtraFlag, apThis);
 }
 
 void TP_MAKE_THISCALL(HookRotateX, TESObjectREFR, float aAngle)
@@ -1284,6 +1366,8 @@ static TiltedPhoques::Initializer s_objectReferencesHooks(
         POINTER_SKYRIMSE(TActivate, s_activate, 19796);
         POINTER_SKYRIMSE(TAddInventoryItem, s_addInventoryItem, 19708);
         POINTER_SKYRIMSE(TRemoveInventoryItem, s_removeInventoryItem, 19689);
+        POINTER_SKYRIMSE(TTakeOut, s_takeOut, 16059);
+        POINTER_SKYRIMSE(THasExtraFlag, s_hasExtraFlag, 11699);
         POINTER_SKYRIMSE(TPlayAnimationAndWait, s_playAnimationAndWait, 56206);
         POINTER_SKYRIMSE(TPlayAnimation, s_playAnimation, 56205);
 
@@ -1295,6 +1379,8 @@ static TiltedPhoques::Initializer s_objectReferencesHooks(
         RealActivate = s_activate.Get();
         RealAddInventoryItem = s_addInventoryItem.Get();
         RealRemoveInventoryItem = s_removeInventoryItem.Get();
+        RealTakeOut = s_takeOut.Get();
+        RealHasExtraFlag = s_hasExtraFlag.Get();
         RealPlayAnimationAndWait = s_playAnimationAndWait.Get();
         RealPlayAnimation = s_playAnimation.Get();
 
@@ -1306,6 +1392,8 @@ static TiltedPhoques::Initializer s_objectReferencesHooks(
         TP_HOOK(&RealActivate, HookActivate);
         TP_HOOK(&RealAddInventoryItem, HookAddInventoryItem);
         TP_HOOK(&RealRemoveInventoryItem, HookRemoveInventoryItem);
+        TP_HOOK(&RealTakeOut, HookTakeOut);
+        TP_HOOK(&RealHasExtraFlag, HookHasExtraFlag);
         TP_HOOK(&RealPlayAnimationAndWait, HookPlayAnimationAndWait);
         TP_HOOK(&RealPlayAnimation, HookPlayAnimation);
     });

@@ -34,6 +34,17 @@ void AnimationSystem::Update(World& aWorld, Actor* apActor, RemoteAnimationCompo
             // Animation graph not ready, keep the action in queue and try again later
             return;
         }
+        // Actions play a bit late, and bring along the owner's state from when they were made. The last ones from before a death made
+        // the body alive again here (it fought no more, but counted as alive), and one from after it made somebody dead who then never
+        // fell over, because they "were dead already" when the death came. Only Kill and Resurrect decide about that.
+        const bool cIsBody = ActorState::IsDeadState(apActor->actorState.flags1) && !apActor->GetExtension()->IsPlayer();
+        if (cIsBody && !ActorState::IsDeadState(it->State1))
+        {
+            if (aAnimationComponent.ReplayCount > 0)
+                aAnimationComponent.ReplayCount--;
+            actions.pop_front();
+            return;
+        }
         if (aAnimationComponent.ReplayCount > 0 && aAnimationComponent.ResetAnimationGraphForReplay)
         {
             apActor->animationGraphHolder.RevertAnimationGraphManager();
@@ -48,7 +59,8 @@ void AnimationSystem::Update(World& aWorld, Actor* apActor, RemoteAnimationCompo
         const auto pAction = Cast<BGSAction>(TESForm::GetById(actionId));
         const auto pTarget = Cast<TESObjectREFR>(TESForm::GetById(targetId));
 
-        apActor->actorState.flags1 = first.State1;
+        const bool cKeepsLife = cIsBody || (ActorState::IsDeadState(first.State1) && !apActor->GetExtension()->IsPlayer());
+        apActor->actorState.flags1 = cKeepsLife ? (first.State1 & ~ActorState::kLifeState) | (apActor->actorState.flags1 & ActorState::kLifeState) : first.State1;
         apActor->actorState.flags2 = first.State2;
 
         apActor->LoadAnimationVariables(first.Variables);
@@ -124,6 +136,8 @@ void AnimationSystem::SerializeMovement(World& aWorld, Actor* apActor, Movement&
     aMovement.Rotation.y = apActor->rotation.z;
 
     apActor->SaveAnimationVariables(aMovement.Variables);
+    aMovement.IsWeaponDrawn = apActor->actorState.IsWeaponFullyDrawn();
+    aMovement.IsInFurniture = apActor->actorState.IsInFurniture();
 
     if (apActor->currentProcess && apActor->currentProcess->middleProcess)
     {

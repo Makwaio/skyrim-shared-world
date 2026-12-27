@@ -97,6 +97,7 @@ private:
 
     void RequestServerAssignment(entt::entity aEntity) const noexcept;
     void CancelServerAssignment(entt::entity aEntity, uint32_t aFormId) const noexcept;
+    void ProcessBounces() const noexcept;
     void DeleteRemoteEntityComponents(entt::entity aEntity) const noexcept;
     void DeclineOwnership(uint32_t aServerId, uint32_t aOwnershipEpoch) const noexcept;
     void ReconcileActorData(entt::entity aEntity, Actor* apActor, uint32_t aOwnershipEpoch, const ActorData& acActorData, bool aApplyInventory, bool aIsLocalOwner) noexcept;
@@ -106,6 +107,10 @@ private:
     void ApplyLeveledNpcPick(Actor* apActor, const GameId& acPickId) const noexcept;
     void ProcessLeveledConforms() noexcept;
     void ProcessNewlyOwned() noexcept;
+    void ProcessLyingDown() noexcept;
+    void ProcessFrozenFighters() noexcept;
+    void ProcessLeftCopies() noexcept;
+    Map<uint32_t, std::chrono::steady_clock::time_point> m_playerCopies;
     void ProcessMissingSpawns() noexcept;
     void RemoveStandIn(uint32_t aFormId) noexcept;
     void CheckRemoteInventories() noexcept;
@@ -152,6 +157,21 @@ private:
     // Written from const message handlers, drained by ProcessLeveledConforms.
     mutable Map<uint32_t, uint32_t> m_pendingLeveledConforms{};
     Map<uint32_t, ActorValues> m_leveledConformValues{};
+    struct FrozenFighter
+    {
+        std::chrono::steady_clock::time_point Since;
+        NiPoint3 Position;
+        uint32_t Tries{};
+    };
+    Map<uint32_t, FrozenFighter> m_frozenFighters{}; // by form id
+    struct LyingDown
+    {
+        std::chrono::steady_clock::time_point Since;
+        uint32_t Tries{};
+        bool IsHidden{};
+        bool IsSeen{}; // in the last look around
+    };
+    Map<uint32_t, LyingDown> m_lyingDown{}; // by form id
     mutable Map<uint32_t, bool> m_deadThere{}; // form id: dead for the server when this game last got it
 
     entt::scoped_connection m_referenceAddedConnection;

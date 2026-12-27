@@ -5,11 +5,30 @@
 
 #include <Messages/ProjectileLaunchRequest.h>
 #include <Messages/NotifyProjectileLaunch.h>
+#include <Messages/NotifyDodge.h>
+#include <Messages/RequestDodge.h>
+
+#include <console/Setting.h>
+
+extern Console::Setting<bool> bDodge;
 
 CombatService::CombatService(World& aWorld, entt::dispatcher& aDispatcher) noexcept
     : m_world(aWorld)
 {
     m_projectileLaunchConnection = aDispatcher.sink<PacketEvent<ProjectileLaunchRequest>>().connect<&CombatService::OnProjectileLaunchRequest>(this);
+    m_dodgeConnection = aDispatcher.sink<PacketEvent<RequestDodge>>().connect<&CombatService::OnDodge>(this);
+}
+
+void CombatService::OnDodge(const PacketEvent<RequestDodge>& acMessage) const noexcept
+{
+    const auto cCharacter = acMessage.pPlayer->GetCharacter();
+    if (!bDodge || acMessage.Packet.Where >= RequestDodge::kWayMax || !cCharacter || !m_world.valid(*cCharacter))
+        return;
+
+    NotifyDodge notify{};
+    notify.ActorId = World::ToInteger(*cCharacter);
+    notify.Where = acMessage.Packet.Where;
+    GameServer::Get()->SendToPlayersInRange(notify, *cCharacter, acMessage.pPlayer);
 }
 
 void CombatService::OnProjectileLaunchRequest(const PacketEvent<ProjectileLaunchRequest>& acMessage) const noexcept

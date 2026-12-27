@@ -1,5 +1,6 @@
 #pragma once
 
+#include <DownloadPace.h>
 #include <Messages/AuthenticationRequest.h>
 #include <Messages/Message.h>
 #include <World.h>
@@ -51,6 +52,7 @@ struct GameServer final : Server
     void UpdateInfo();
     void UpdateTimeScale();
     void UpdateSettings();
+    void SendSettings(Player* apPlayer);
 
     // Packet dispatching
     void Send(ConnectionId_t aConnectionId, const ServerMessage& acServerMessage, TiltedPhoques::EPacketFlags aPacketFlags = TiltedPhoques::kReliable) const;
@@ -120,6 +122,8 @@ private:
         std::shared_ptr<const std::string> Package;
         uint32_t NextIndex{};
         std::chrono::steady_clock::time_point Since{};
+        uint64_t Sent{};
+        DownloadPace Pace{};
     };
     bool OfferUpdate(ConnectionId_t aConnectionId, const String& acVersion) noexcept;
     void SendUpdates() noexcept;
@@ -134,6 +138,8 @@ private:
         std::vector<uint32_t> Pieces; // the ones this game doesn't have
         size_t Next{};
         std::chrono::steady_clock::time_point Since{}; // the last piece
+        uint64_t Sent{};
+        DownloadPace Pace{};
     };
     struct ModPackState
     {

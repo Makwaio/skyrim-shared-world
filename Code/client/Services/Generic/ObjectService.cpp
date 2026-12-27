@@ -395,6 +395,11 @@ void ObjectService::OnActivateNotify(const NotifyActivate& acMessage) noexcept
         return;
     }
 
+    // Doors to another place: whoever went through is moved by the server. Opening it with their copy in this game as well
+    // keeps the door busy, and a player who takes it right after them gets a black screen and stays where they are (11:26, 27/12).
+    if (pObject->baseForm->formType == FormType::Door && pObject->extraData.Contains(ExtraDataType::Teleport))
+        return;
+
     if (pObject->baseForm->formType == FormType::Door)
     {
         auto remotePreActivationState = static_cast<TESObjectREFR::OpenState>(acMessage.PreActivationOpenState);

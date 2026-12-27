@@ -103,6 +103,10 @@ private:
      * @brief Checks and broadcasts death state changes.
      */
     void RunDeathStateUpdates() noexcept;
+    /**
+     * @brief Puts right whoever is dead here and alive in the game that looks after them, or the other way round.
+     */
+    void MatchOwnersDeaths() noexcept;
 
     /**
      * @brief Checks and broadcasts actor values.
@@ -120,4 +124,13 @@ private:
 
     //! @brief Server ids and collected health changes.
     Map<uint32_t, float> m_smallHealthChanges;
+
+    struct OddDeath
+    {
+        std::chrono::steady_clock::time_point Since{};
+        std::chrono::steady_clock::time_point Next{};
+        uint32_t Tries{};
+        uint32_t Told{};
+    };
+    std::map<uint32_t, OddDeath> m_oddDeaths; // By server id: dead in one game and alive in the other
 };

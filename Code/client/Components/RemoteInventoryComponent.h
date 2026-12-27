@@ -16,5 +16,5 @@ struct RemoteInventoryComponent
     std::chrono::steady_clock::time_point CheckAt{};
     std::chrono::steady_clock::time_point Since{};
     uint8_t Tries{};
-    bool WornKnown{true}; // nothing put on or off since
+    uint16_t Corrected{}; // how often in all
 };

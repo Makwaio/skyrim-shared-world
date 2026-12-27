@@ -19,4 +19,6 @@ struct ServerSettings
     bool AutoPartyJoin{};
     bool ConsoleCommandsAllowed{true};
     uint32_t GoldDropMultiplier{1};
+    bool DodgeEnabled{};
+    bool QuickCastEnabled{}; // for this player
 };

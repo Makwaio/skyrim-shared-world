@@ -103,7 +103,7 @@ struct Dump
 };
 
 // The last lines the mod wrote before the crash. Chat and commands stay out, passwords are typed there.
-std::string LogBeforeCrash() noexcept
+std::string LogBefore(const char* acpMark) noexcept
 {
     std::string found;
     for (const char* cName : {"tp_client.1.log", "tp_client.log"})
@@ -112,7 +112,7 @@ std::string LogBeforeCrash() noexcept
         std::deque<std::string> last;
         for (std::string line; std::getline(file, line);)
         {
-            if (line.find("crash occurred") != std::string::npos)
+            if (line.find(acpMark) != std::string::npos)
             {
                 found.clear();
                 for (const auto& entry : last)
@@ -131,6 +131,11 @@ std::string LogBeforeCrash() noexcept
 
 namespace CrashReport
 {
+std::string LogBeforeHang() noexcept
+{
+    return LogBefore("HangWatch: the game stands still");
+}
+
 fs::path FindDump() noexcept
 {
     // Where CrashHandler.cpp puts it
@@ -195,7 +200,7 @@ std::string Summarize(const fs::path& acDump) noexcept
     for (const auto& [name, value] : cRegisters)
         text += fmt::format("{} {:X} {}\n", name, value, dump.Name(value));
 
-    const std::string cLog = LogBeforeCrash();
+    const std::string cLog = LogBefore("crash occurred");
     const size_t cRoom = kMaxReport - std::min(kMaxReport / 2, cLog.size());
     text += "stack\n";
     for (size_t offset = 0; offset < kStackBytes && text.size() < cRoom; offset += 8)

@@ -69,6 +69,11 @@ enum ClientOpcode : unsigned char
     kRequestModEffect,
     kRequestNpcTalk,
     kRequestVoice,
+    kRequestJoint,
+    kRequestSoul,
+    kRequestBattle,
+    kRequestGamePause,
+    kRequestDodge,
     kClientOpcodeMax
 };
 
@@ -150,5 +155,12 @@ enum ServerOpcode : unsigned char
     kNotifyNpcTalk,
     kNotifyVoiceText,
     kNotifyNpcVoice,
+    kNotifyNpcsAway,
+    kNotifyJoint,
+    kNotifyDragonborn,
+    kNotifyLetter,
+    kNotifyBlessing,
+    kNotifyBattle,
+    kNotifyDodge,
     kServerOpcodeMax
 };

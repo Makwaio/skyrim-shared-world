@@ -87,7 +87,8 @@ void ActorValueService::OnHealthChangeBroadcast(const PacketEvent<RequestHealthC
     {
         auto& actorValuesComponent = actorValuesView.get<ActorValuesComponent>(*it);
         auto currentHealth = actorValuesComponent.CurrentActorValues.ActorValuesList[24];
-        actorValuesComponent.CurrentActorValues.ActorValuesList[24] = currentHealth - message.DeltaHealth;
+        // A hit is negative. It was subtracted here, so whoever came later got someone healthier than before the hit
+        actorValuesComponent.CurrentActorValues.ActorValuesList[24] = currentHealth > 0.f ? std::max(currentHealth + message.DeltaHealth, 1.f) : currentHealth; // Dying is told by the owner
     }
 
     NotifyHealthChangeBroadcast notify;

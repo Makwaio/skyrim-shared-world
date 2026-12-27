@@ -23,6 +23,9 @@ struct VoiceService
 
     TP_NOCOPYMOVE(VoiceService);
 
+    // Held down while the game itself gets the keys
+    [[nodiscard]] static bool IsKeyDown(int aKey) noexcept;
+
     // For tests: a wav file (16000 Hz, 16 bit, one channel) instead of the microphone
     void SendFile(const std::string& acPath) noexcept;
 
@@ -56,7 +59,6 @@ struct VoiceService
     };
 
     static void Record(std::shared_ptr<Recording> apRecording) noexcept;
-    [[nodiscard]] static bool IsKeyDown() noexcept;
     void Send(const std::vector<int16_t>& acSamples) noexcept;
     void Show(State aState, std::chrono::milliseconds aFor) noexcept;
 

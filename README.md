@@ -1,5 +1,57 @@
 # Skyrim Together: Shared World
 
+Play Skyrim with your friends in **one world**. Whatever one of you does stays that way for everybody: quests, dead enemies, opened doors, looted chests.
+
+## Play in 3 steps
+
+You need Skyrim **Special Edition** from Steam, and Windows 10 or 11.
+
+### 1. [**Click here to download**](https://github.com/Makwaio/skyrim-shared-world/releases/latest/download/SkyrimTogether-Installer.exe)
+
+If your browser says the file isn't downloaded often: click **Keep**. (In Edge: the three dots next to it, **Keep**, **Show more**, **Keep anyway**.)
+
+### 2. Open it and click Install
+
+A blue window says "Windows protected your PC"? Click **More info**, then **Run anyway**. It says that because Windows doesn't know who made this.
+
+<img src="Installer/pictures/warning.png" width="720" alt="The blue window: first click More info, then Run anyway">
+
+Then this opens. Click **Install**:
+
+<img src="Installer/pictures/install.png" width="480" alt="The installer with the Install button marked">
+
+It finds Skyrim by itself. When it's done, click **Finish**.
+
+### 3. Make up a name and a password
+
+<img src="Installer/pictures/name.png" width="400" alt="Type a name and a password, then click Play">
+
+Remember them: next time you're the same person again. Skyrim starts and puts you in the world, that takes a minute or two. The very first time it downloads some more, about 400 MB, and closes and opens once by itself.
+
+Then you make your character. (Does the face look strange? Pick another race once, then yours again.) When you like it, press **R**, click **Ok**, type a name and press Enter. Now you're in the world with everybody.
+
+**From now on:** double click **Skyrim Together** on your desktop. That's all. Updates come by themselves.
+
+## Something doesn't work
+
+| What you see | What to do |
+|---|---|
+| The antivirus blocks it, or a part is missing | Open your antivirus, look for **Quarantine** or **History**, choose **Restore** or **Allow**, and open the installer again. These programs aren't signed (that costs money every year), so some antivirus programs don't trust them. Everything they're made from is on this page. |
+| "Smart App Control blocked an app" | This Windows only opens programs from companies it knows. Windows Security, App & browser control, Smart App Control settings, **Off**. Only do this if you trust this page. |
+| "Skyrim needs an update first" | Steam, Library, right click Skyrim, Properties, Updates. Then open the installer again. |
+| "We couldn't find Skyrim" | Install Skyrim Special Edition in Steam first. The old Skyrim from 2011 doesn't work. |
+| It asks for your name again | Type the same name and password as before. Capital letters in the password count. |
+| "You are NOT in the shared world" | The name or password was wrong. Close Skyrim and double click the icon again. |
+| Stuck for more than 5 minutes | Restart your PC and double click the icon again. |
+
+Still stuck? Send a picture of your screen to the person who invited you.
+
+**Taking it off:** Windows Settings, Apps, "Skyrim Together: Shared World", Uninstall. Skyrim and your own saves stay.
+
+---
+
+# For people who want to know more
+
 An unofficial fork of [Skyrim Together Reborn](https://github.com/tiltedphoques/TiltedEvolution) in which the **server keeps one world for everybody**, the way TES3MP does for Morrowind. You log in with a name and a password, your character comes from the server, and nobody passes save files around.
 
 This is not made or supported by the Together Team. Please report problems with this version here, not to them.
@@ -15,18 +67,22 @@ This is not made or supported by the Together Team. Please report problems with 
 - **Giving items and gold.** Activate another player to trade, or type `!gold 100`.
 - **Updates through the server.** A server can send players a newer version of the mod when they join. Only updates signed with the private key that belongs to the public key in `Code/client/Services/Generic/UpdateService.cpp` are accepted. If you make your own builds and want this, put your own public key there.
 - **Mods through the server.** A server can also send its players the files of extra mods, signed the same way.
-- **NPCs that talk**, optional. Type to an NPC, or hold V and say it, and it answers in character, remembers you and can follow, fight or refuse, the same on every screen. Needs the helper in `npc` running next to the server, with [Player2](https://player2.game) or a small AI on the graphics card behind it, and whisper.cpp for speech, and `uHelperPort=8350` under `[TalkingNpcs]` in `STServer.ini`.
+- **NPCs that talk**, optional. Type to an NPC, or hold V and say it, and it answers in character, remembers you and can follow, fight or refuse, the same on every screen. Needs the helper in `npc` running next to the server, with [Player2](https://player2.game) or a small AI on the graphics card behind it, and whisper.cpp for speech, and `uHelperPort=8350` under `[TalkingNpcs]` in `STServer.ini`. The helper in this repository is older than the newest server, so newer NPC features may stay quiet with it.
+- **Open cities.** Walk into the big cities without a loading screen. Our server sends the mods for this, they aren't in this repository.
+- **City battles**, set on the server: the Jarl of Whiterun sends you into them, with hundreds of soldiers, the same battle in every game.
+- **Players can kill each other**, if the server allows it.
+- **Dodge.** Press the sprint key while you move sideways or backwards with a weapon in your hand.
+- **People with a life of their own.** They take shelter from rain, remember what they saw, write letters and guard their chests.
+- **The Dragonborn** walks the world as somebody of his own, with his own gear, books and home. This also comes from our server.
 - Many crash and sync fixes.
 
 ## Status
 
 Built for a small group and mostly tested with two players on Skyrim SE 1.7.104 (Steam). Expect bugs, and back up your saves. Everyone on a server needs the same version of this mod. It does not work together with servers or clients of the normal Skyrim Together.
 
-## Install
+## Play on another server
 
-1. Close Skyrim and download the zip from the Releases page.
-2. Unpack it and double click `INSTALL - double click me.bat`. Everything is in the zip: Skyrim Together 1.8.4, this version on top of it, and the Address Library. You only need Skyrim Special Edition 1.7.104 from Steam.
-3. Double click **Skyrim Together** on your desktop. The first time it asks for a name and password: make them up and remember them. It connects to our server by itself, there is no join code. To play on another server, delete `server.txt` in `Data\SkyrimTogetherReborn\install` and start again: then it asks for a join code or an address.
+Delete `server.txt` in `Data\SkyrimTogetherReborn\install` and start again: then it asks for a join code or an address.
 
 ## Host a server
 
@@ -45,6 +101,8 @@ xmake build -y
 ```
 
 The Together Team's [build guide](https://wiki.tiltedphoques.com/tilted-online/technical-documentation/build-guide) has the details. `Libraries/TiltedConnect` has a small change in this fork, so it is included here as normal files instead of a submodule.
+
+The installer is made with `Installer/make.py`, which explains itself. It needs [Inno Setup 6](https://jrsoftware.org/isinfo.php).
 
 ## Credits
 

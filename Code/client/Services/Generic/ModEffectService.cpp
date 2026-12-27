@@ -139,6 +139,14 @@ void ModEffectService::PlayHere(TESForm* apVisualEffect, Actor* apActor, bool aS
         RealStopVisual(pVm, 0, apVisualEffect, apActor);
 }
 
+void ModEffectService::PlayOnMe(const char* apEvent) noexcept
+{
+    if (!IsFromPack(0, apEvent))
+        return;
+    std::scoped_lock lock(m_lock);
+    m_waiting.push_back({apEvent, std::chrono::steady_clock::now() + kPuttingAway});
+}
+
 bool ModEffectService::PutWeaponAwayFirst(const TESObjectREFR* apReference, const char* apEvent) noexcept
 {
     const PlayerCharacter* pPlayer = PlayerCharacter::Get();

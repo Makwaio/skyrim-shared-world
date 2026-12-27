@@ -93,6 +93,7 @@ struct SharedWorldService final : BSTEventSink<TESLoadGameEvent>, BSTEventSink<T
     void QueueUploadFiles() noexcept;
     void TryAutoLogin() noexcept;
     void SendCrashReport() noexcept;
+    void SendTroubles() noexcept;
     void UpdateCharacter() noexcept;
     void SendCharacter() noexcept;
     void FinishCharacterApply() noexcept;

@@ -1,4 +1,5 @@
 #include <Services/PlayerService.h>
+#include <Interface/UI.h>
 #include <Services/GoldDrops.h>
 
 #include <World.h>
@@ -254,6 +255,63 @@ void PlayerService::RunRespawnUpdates() noexcept
     }
 }
 
+// The bones of a player far from where the player is, for whatever reason: nobody sees them, not even themselves. In every
+// game, for its own player and for the others, since each game has its own copy of the body.
+static void BringBodiesBack() noexcept
+{
+    struct Away
+    {
+        std::chrono::steady_clock::time_point Since{};
+        int Tries = 0;
+    };
+    static std::unordered_map<uint32_t, Away> s_away;
+    static std::chrono::steady_clock::time_point s_next{};
+    const auto cNow = std::chrono::steady_clock::now();
+    if (cNow < s_next)
+        return;
+    s_next = cNow + 500ms;
+
+    UI* pUI = UI::Get();
+    if (pUI && pUI->GetMenuOpen(BSFixedString("Loading Menu")))
+    {
+        s_away.clear();
+        return;
+    }
+
+    static BSFixedString s_middle("NPC COM [COM ]");
+    constexpr size_t kLocalPlace = 0x6C; // of a node, from the one above it
+    constexpr float kTooFar = 250.f;
+    const auto check = [&](Actor* apActor)
+    {
+        NiNode* pBody = apActor ? apActor->GetNiNode() : nullptr;
+        const auto* pMiddle = pBody ? reinterpret_cast<const uint8_t*>(pBody->GetByName(s_middle)) : nullptr;
+        if (!pMiddle || !apActor->currentProcess || apActor->IsDead() || apActor->actorState.IsBleedingOut())
+            return;
+        const auto* pPlace = reinterpret_cast<const float*>(pMiddle + kLocalPlace);
+        const float cAway = std::hypot(pPlace[0], pPlace[1], pPlace[2]);
+        if (!(cAway > kTooFar))
+        {
+            s_away.erase(apActor->formID);
+            return;
+        }
+        auto& away = s_away.try_emplace(apActor->formID, Away{cNow, 0}).first->second;
+        if (cNow - away.Since < 2s || away.Tries >= 3)
+            return;
+        ++away.Tries;
+        away.Since = cNow + 6s; // time to fall and get up
+        spdlog::warn("The body of {:X} is {:.0f} away from where they are (state {}), bringing it back (try {})", apActor->formID, cAway, apActor->actorState.GetKnockState(), away.Tries);
+        apActor->actorState.SetKnockState(0);
+        apActor->currentProcess->KnockExplosion(apActor, &apActor->position, 0.f);
+    };
+
+    check(PlayerCharacter::Get());
+    for (const auto view = World::Get().view<FormIdComponent, PlayerComponent>(); const auto entity : view)
+    {
+        if (auto* pActor = Cast<Actor>(TESForm::GetById(view.get<FormIdComponent>(entity).Id)); pActor && pActor != PlayerCharacter::Get())
+            check(pActor);
+    }
+}
+
 // Doesn't seem to respawn quite yet
 void PlayerService::RunPostDeathUpdates() noexcept
 {
@@ -285,6 +343,39 @@ void PlayerService::RunPostDeathUpdates() noexcept
 
         m_godmodeStart = false;
     }
+
+    // Teleported while still on the ground: the place that loads never finishes getting up, and the game goes on taking the
+    // player for knocked down, minutes later still (27/12). Thrown down once more, they get up the usual way.
+    static std::chrono::steady_clock::time_point s_downSince{};
+    static int s_tries = 0;
+    PlayerCharacter* pMe = PlayerCharacter::Get();
+    constexpr uint32_t cParalysis = 53;
+    UI* pUI = UI::Get();
+    if (!pMe || !pMe->GetNiNode() || !pMe->currentProcess || pMe->IsDead() || pMe->actorState.IsBleedingOut() || m_knockdownStart || !pMe->actorState.IsKnockedDown() || pMe->GetActorValue(cParalysis) > 0.f ||
+        (pUI && pUI->GetMenuOpen(BSFixedString("Loading Menu"))))
+    {
+        if (pMe && !pMe->actorState.IsKnockedDown())
+            s_tries = 0;
+        s_downSince = cNow;
+    }
+    else if (cNow - s_downSince > 15s && s_tries < 3)
+    {
+        ++s_tries;
+        s_downSince = cNow;
+        // On their feet and only counted as down: that goes away by itself no more, and a new fall doesn't start either (05:40, 27/12)
+        static BSFixedString s_head("NPC Head [Head]"), s_hips("NPC Pelvis [Pelv]");
+        constexpr size_t kWorldHeight = 0xA8; // of a node
+        const auto* pHead = reinterpret_cast<const uint8_t*>(pMe->GetNiNode()->GetByName(s_head));
+        const auto* pHips = reinterpret_cast<const uint8_t*>(pMe->GetNiNode()->GetByName(s_hips));
+        const float cHeight = pHead && pHips ? *reinterpret_cast<const float*>(pHead + kWorldHeight) - *reinterpret_cast<const float*>(pHips + kWorldHeight) : 0.f;
+        const bool cStands = cHeight > 35.f;
+        spdlog::info("This player has been on the ground for 15 seconds (state {}, head {:.0f} above the hips), {} (try {})", pMe->actorState.GetKnockState(), cHeight, cStands ? "stands already, falling once more" : "getting up again", s_tries);
+        pMe->actorState.SetKnockState(0);
+        // Also those who stand: only the count would be gone, while the bones stay tied to the spot of the fall. Every door
+        // then leaves the body behind, and it glides back for minutes (11:00, 27/12). A real fall lets go of them.
+        pMe->currentProcess->KnockExplosion(pMe, &pMe->position, 0.f);
+    }
+    BringBodiesBack();
 }
 
 void PlayerService::RunDifficultyUpdates() const noexcept

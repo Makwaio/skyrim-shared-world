@@ -1,5 +1,6 @@
 #include <GameServer.h>
 
+#include <Services/DragonbornService.h>
 #include <Services/OverlayService.h>
 
 #include <ChatMessageTypes.h>
@@ -74,6 +75,7 @@ void OverlayService::HandleChatMessage(const PacketEvent<SendChatMessageRequest>
         return;
 
     sendPlayerMessage(acMessage.Packet.MessageType, acMessage.Packet.ChatMessage, acMessage.pPlayer);
+    m_world.ctx().at<DragonbornService>().Hear(acMessage.pPlayer, std::string(acMessage.Packet.ChatMessage.c_str(), acMessage.Packet.ChatMessage.size())); // commands never come this far
 }
 
 void OverlayService::OnPlayerDialogue(const PacketEvent<PlayerDialogueRequest>& acMessage) const noexcept

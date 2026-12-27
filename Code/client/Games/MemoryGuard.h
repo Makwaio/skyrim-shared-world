@@ -1,0 +1,29 @@
+#pragma once
+
+#include <cstddef>
+#include <string>
+
+// The game's own small-block pools hand a freed block straight to the next one asking, and keep their list of free blocks in
+// the blocks themselves. Something that is freed twice, or written to after it was freed, then breaks a stranger's data or the
+// list, and the game crashes somewhere else, minutes later (0xCEA87C, 26/12). Here freed small blocks rest for a while before
+// they are given out again: a second free is ignored, a late write hurts nobody, and both are written down. What was caught
+// once is never given out again, because whoever did it usually isn't done with it.
+//
+// Actors and other references are the special case. Their count of references stands 0x20 into the block. Whoever holds on to a
+// deleted one counts itself in, and out again, the count is 0 once more, and the game "deletes" the address of that count.
+// Giving that back put a free block across a used one: a crash in a message's list of values, half a minute after a soldier
+// was deleted (a battle in Windhelm, 18:56, 27/12).
+namespace MemoryGuard
+{
+// Once, before the game asks for memory. Off next to Engine Fixes (it brings an allocator of its own) and when there is a file
+// no_memory_guard.txt in the mod's folder.
+void Init() noexcept;
+
+// nullptr: not for us, the game's own way
+[[nodiscard]] void* Allocate(size_t aSize, size_t aAlignment, bool aAligned) noexcept;
+// False when it isn't from here
+[[nodiscard]] bool Free(void* apData, const void* apCaller) noexcept;
+
+// What was caught since the last time, one line each. For the main thread.
+[[nodiscard]] std::string TakeFindings() noexcept;
+} // namespace MemoryGuard

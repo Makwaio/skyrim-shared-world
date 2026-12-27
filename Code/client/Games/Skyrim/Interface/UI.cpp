@@ -104,6 +104,15 @@ bool UI::IsUnpausedMenuOpen() const
     return false;
 }
 
+bool UI::IsGamePaused() const
+{
+    for (uint32_t i = 0; i < menuStack.length; ++i)
+    {
+        if (menuStack[i] && menuStack[i]->PausesGame())
+            return true;
+    }
+    return false;
+}
 static void* (*UI_AddToActiveQueue)(UI*, IMenu*, void*);
 
 static void* UI_AddToActiveQueue_Hook(UI* apSelf, IMenu* apMenu, void* apFoundItem /*In reality a reference*/)

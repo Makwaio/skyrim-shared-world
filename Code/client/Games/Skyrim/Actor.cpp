@@ -4,7 +4,12 @@
 #include <Misc/MiddleProcess.h>
 #include <Misc/GameVM.h>
 #include <DefaultObjectManager.h>
+#include <Games/Skyrim/BelongingsAtOnce.h>
 #include <Forms/TESNPC.h>
+#include <Forms/BGSOutfit.h>
+#include <Forms/TESObjectARMO.h>
+#include <Components/TESLeveledList.h>
+#include <Components/TESContainer.h>
 #include <Forms/TESFaction.h>
 #include <Forms/TESQuest.h>
 #include <Components/TESActorBaseData.h>
@@ -19,6 +24,8 @@
 #include <Events/DialogueEvent.h>
 #include <Games/Misc/MenuTopicManager.h>
 #include <Events/HitEvent.h>
+#include <Services/DragonbornService.h>
+#include <Services/OwnCrimesService.h>
 #include <Events/RemoveSpellEvent.h>
 
 #include <Games/TES.h>
@@ -29,6 +36,8 @@
 #include <Forms/TESRace.h>
 
 #include <Effects/ValueModifierEffect.h>
+#include <Forms/EffectSetting.h>
+#include <Magic/EffectItem.h>
 
 #include <Games/Skyrim/Misc/InventoryEntry.h>
 #include <Games/Skyrim/ExtraData/ExtraCount.h>
@@ -39,6 +48,7 @@
 #include <ExtraData/ExtraCount.h>
 #include <ExtraData/ExtraEnchantment.h>
 #include <ExtraData/ExtraHealth.h>
+#include <ExtraData/ExtraOutfitItem.h>
 #include <ExtraData/ExtraPoison.h>
 #include <ExtraData/ExtraSoul.h>
 #include <ExtraData/ExtraTextDisplayData.h>
@@ -178,7 +188,7 @@ void Actor::ForcePosition(const NiPoint3& acPosition) noexcept
     ScopedReferencesOverride recursionGuard;
 
     bool updateController = true;
-    if (GetExtension()->IsRemote() && currentProcess)
+    if ((GetExtension()->IsRemote() || DragonbornService::IsCarried(this)) && currentProcess)
     {
         if (auto* pController = currentProcess->GetCharController())
         {
@@ -306,6 +316,28 @@ void Actor::SetWeaponDrawnEx(bool aDraw) noexcept
     SetWeaponDrawn(aDraw);
     g_forceAnimation = false;
 }
+// In the copy of somebody another game runs, this game's mind wants to draw or to put away as well, often the other way round than
+// their owner's. It isn't allowed the animation (HookPerformAction), and the game then writes down "wants to put it away" (4) or
+// "wants to draw it" (1) although nothing moved. The weapon was out, counted as away, was drawn once more, which can't be done twice,
+// and hung in 1: every tenth soldier in the battle for Windhelm did that for minutes (18:26 to 18:46, 27/12). Only we may do it.
+TP_THIS_FUNCTION(TDrawWeapon, void, Actor, bool aDraw);
+static TDrawWeapon* RealDrawWeapon = nullptr;
+
+void TP_MAKE_THISCALL(HookDrawWeapon, Actor, bool aDraw)
+{
+    const ActorExtension* pExtension = apThis->GetExtension();
+    if (pExtension && pExtension->IsRemote() && !g_forceAnimation)
+        return;
+    TiltedPhoques::ThisCall(RealDrawWeapon, apThis, aDraw);
+}
+
+static TiltedPhoques::Initializer s_drawWeaponHook(
+    []()
+    {
+        POINTER_SKYRIMSE(TDrawWeapon, s_drawWeapon, 37279); // everybody but the player
+        RealDrawWeapon = s_drawWeapon.Get();
+        TP_HOOK(&RealDrawWeapon, HookDrawWeapon);
+    });
 
 static thread_local bool s_execInitPackage = false;
 
@@ -628,6 +660,15 @@ void Actor::ForceActorValue(ActorValueOwner::ForceMode aMode, uint32_t aId, floa
     if (aValue == initialValue)
         return;
 
+    // Less health at most takes the same off what is left, and whoever is badly hurt falls dead: a 286 of 3000 who may only have 600.
+    // They keep what they have, up to the new most.
+    if (aMode == ActorValueOwner::ForceMode::PERMANENT && aId == ActorValueInfo::kHealth && aValue > 0.f && aValue < initialValue && !IsDead())
+    {
+        const float cNow = GetActorValue(aId), cAfter = cNow - (initialValue - aValue), cKeeps = std::min(cNow, aValue);
+        if (cNow > 0.f && cAfter < cKeeps)
+            actorValueOwner.ForceCurrent(ActorValueOwner::ForceMode::DAMAGE, aId, cKeeps - cAfter);
+    }
+
     actorValueOwner.ForceCurrent(aMode, aId, aValue - initialValue);
 }
 
@@ -688,9 +729,277 @@ void Actor::SetActorInventory(const Inventory& acInventory) noexcept
     else
         SetInventory(acInventory);
 
+    MarkOutfit();
     SetMagicEquipment(acInventory.CurrentMagicEquipment);
 }
 
+namespace
+{
+// A piece of a loot list the way the game reads it (14751): the list's pointer points at the first one
+struct LootPiece
+{
+    TESForm* pForm;
+    uint16_t Count;
+    uint16_t Level;
+    uint32_t Pad;
+    void* pExtra;
+};
+static_assert(sizeof(LootPiece) == 0x18);
+
+// Whatever can come out of a form: itself, or everything in the loot list, and in the lists in there
+void CollectPieces(const TESForm* apForm, std::set<const TESForm*>& aSeen, std::set<const TESForm*>& aPieces) noexcept
+{
+    if (!apForm || !aSeen.insert(apForm).second)
+        return;
+    if (apForm->formType != FormType::LeveledItem)
+    {
+        aPieces.insert(apForm);
+        return;
+    }
+    const auto* pList = reinterpret_cast<const TESLeveledList*>(reinterpret_cast<const uint8_t*>(apForm) + 0x30);
+    const auto* pPieces = reinterpret_cast<const LootPiece*>(pList->content);
+    for (uint32_t i = 0; pPieces && i < pList->count; ++i)
+        CollectPieces(pPieces[i].pForm, aSeen, aPieces);
+}
+
+std::set<const TESForm*> GetPieces(const BGSOutfit* apOutfit) noexcept
+{
+    std::set<const TESForm*> seen, pieces;
+    for (uint32_t i = 0; apOutfit && apOutfit->outfitItems.data && i < apOutfit->outfitItems.length; ++i)
+        CollectPieces(apOutfit->outfitItems.data[i], seen, pieces);
+    return pieces;
+}
+} // namespace
+
+// The game puts a mark on every piece of the uniform it hands out. When somebody loads and nothing they have is marked, they get a
+// whole new uniform (418622, 19691, 16155). Our belongings from the server came without the mark, so guards got one more uniform
+// each time, that went to the server as well, and after some days they carried six (28 guards in the world of 27/12). Which one of
+// the six was on was another one in every game.
+void Actor::MarkOutfit() noexcept
+{
+    const TESNPC* pNpc = Cast<TESNPC>(baseForm);
+    if (!pNpc || GetExtension()->IsPlayer() || IsDead())
+        return;
+
+    ScopedInventoryOverride inventoryOverride;
+    ScopedEquipOverride equipOverride;
+    for (const BGSOutfit* pOutfit : {pNpc->defaultOutfit, pNpc->sleepOutfit})
+    {
+        if (!pOutfit)
+            continue;
+        const std::set<const TESForm*> cPieces = GetPieces(pOutfit);
+
+        struct Found
+        {
+            TESForm* pForm;
+            ExtraDataList* pList; // none: only plain ones
+            bool IsWorn;
+        };
+        Vector<Found> found;
+        uint32_t slots = 0;
+        const auto* pChanges = GetContainerChanges();
+        if (!pChanges || !pChanges->entries)
+            return;
+        for (auto* pEntry : *pChanges->entries)
+        {
+            if (!pEntry || !pEntry->form || !cPieces.count(pEntry->form))
+                continue;
+            const auto* pArmor = Cast<TESObjectARMO>(pEntry->form);
+            Found piece{pEntry->form, nullptr, false};
+            int32_t lists = 0;
+            bool isMarked = false;
+            if (pEntry->dataList)
+            {
+                for (ExtraDataList* pList : *pEntry->dataList)
+                {
+                    if (!pList)
+                        continue;
+                    ++lists;
+                    if (const auto* pMark = static_cast<const ExtraOutfitItem*>(pList->GetByType(ExtraDataType::OutfitItem)))
+                    {
+                        isMarked |= pMark->outfitId == pOutfit->formID;
+                        continue;
+                    }
+                    const bool cIsWorn = pList->Contains(ExtraDataType::Worn) || pList->Contains(ExtraDataType::WornLeft);
+                    if (!piece.pList || (cIsWorn && !piece.IsWorn))
+                    {
+                        piece.pList = pList;
+                        piece.IsWorn = cIsWorn;
+                    }
+                }
+            }
+            if (isMarked)
+                slots |= pArmor ? pArmor->slotType : 0;
+            else if (piece.pList || pEntry->count > lists)
+                found.push_back(piece);
+        }
+
+        // What's on counts first, then one for every part of the body that has none yet
+        std::stable_partition(found.begin(), found.end(), [](const Found& acPiece) { return acPiece.IsWorn; });
+        for (const Found& cPiece : found)
+        {
+            if (const auto* pArmor = Cast<TESObjectARMO>(cPiece.pForm))
+            {
+                if (pArmor->slotType & slots)
+                    continue;
+                slots |= pArmor->slotType;
+            }
+            if (cPiece.pList)
+            {
+                cPiece.pList->SetOutfit(pOutfit);
+                continue;
+            }
+            // One of the plain ones gets its own data, that takes a new piece
+            auto* pObject = Cast<TESBoundObject>(cPiece.pForm);
+            if (!pObject)
+                continue;
+            ExtraDataList* pList = ExtraDataList::New();
+            pList->SetOutfit(pOutfit);
+            RemoveItem(pObject, 1, ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
+            AddObjectToContainer(pObject, pList, 1, nullptr);
+        }
+    }
+}
+
+// Whole uniforms a nobody (guard, soldier, bandit) got more than once, see MarkOutfit. Only pieces of their own outfit, what a player
+// may have left stays (Inventory::TakeOutSpares). People with a name keep everything.
+uint32_t Actor::TakeOutSpares(Inventory& aInventory) noexcept
+{
+    constexpr uint32_t kUnique = 1 << 5;
+    const TESNPC* pNpc = Cast<TESNPC>(baseForm);
+    if (!pNpc || GetExtension()->IsPlayer() || IsDead() || pNpc->actorData.actorBaseFlags & kUnique)
+        return 0;
+
+    const ModSystem& modSystem = World::Get().GetModSystem();
+    uint32_t taken = 0;
+    for (const BGSOutfit* pOutfit : {pNpc->defaultOutfit, pNpc->sleepOutfit})
+    {
+        TiltedPhoques::Map<GameId, uint32_t> slots;
+        for (const TESForm* pPiece : GetPieces(pOutfit))
+        {
+            GameId id{};
+            const auto* pArmor = Cast<TESObjectARMO>(pPiece);
+            if (pArmor && pArmor->slotType && modSystem.GetServerModId(pPiece->formID, id))
+                slots[id] = pArmor->slotType;
+        }
+        taken += aInventory.TakeOutSpares(slots);
+    }
+    if (taken > 0)
+        spdlog::info("Actor {:X} had {} pieces of its uniform too many, the game gave them out more than once", formID, taken);
+    return taken;
+}
+
+// Setting everything anew takes the clothes off and puts them on again and the weapon away, in the middle of a fight because of one
+// arrow. Here only the pieces that are too many or missing move, and only what isn't on, or shouldn't be, changes.
+void Actor::CorrectInventory(const Inventory& acWanted) noexcept
+{
+    using Id = std::pair<uint32_t, uint32_t>;
+    const auto cId = [](const Inventory::Entry& acEntry) { return Id{acEntry.BaseId.ModId, acEntry.BaseId.BaseId}; };
+    // Home-made ones have another number in every game
+    const auto cCounts = [](const Inventory::Entry& acEntry) { return acEntry.Count > 0 && !acEntry.IsQuestItem && acEntry.BaseId.ModId != std::numeric_limits<uint32_t>::max(); };
+    // Plain ones are moved first, what's on last
+    const auto cKind = [](const Inventory::Entry& acEntry) { return acEntry.IsWorn() ? 2 : acEntry.ContainsExtraData() ? 1 : 0; };
+
+    const ModSystem& modSystem = World::Get().GetModSystem();
+    const auto cObject = [&](const Id& acId) { return Cast<TESBoundObject>(TESForm::GetById(modSystem.GetGameId(GameId(acId.first, acId.second)))); };
+    auto* pEquipManager = EquipManager::Get();
+    const auto& objects = DefaultObjectManager::Get();
+    ScopedInventoryOverride inventoryOverride;
+    ScopedEquipOverride equipOverride;
+
+    // By item and hand (true: the left one), how many
+    const auto cWorn = [&](const Inventory& acInventory)
+    {
+        std::map<std::pair<Id, bool>, int32_t> worn;
+        for (const auto& entry : acInventory.Entries)
+        {
+            if (!cCounts(entry))
+                continue;
+            if (entry.ExtraWorn)
+                worn[{cId(entry), false}] = entry.Count;
+            if (entry.ExtraWornLeft)
+                worn[{cId(entry), true}] = entry.Count;
+        }
+        return worn;
+    };
+    const auto cWanted = cWorn(acWanted);
+    const bool cIsAlive = !IsDead();
+    if (cIsAlive)
+    {
+        for (const auto& [piece, count] : cWorn(GetInventory()))
+        {
+            if (TESBoundObject* pObject = cWanted.count(piece) ? nullptr : cObject(piece.first))
+                pEquipManager->UnEquip(this, pObject, nullptr, count, piece.second ? objects.leftEquipSlot : objects.rightEquipSlot, false, true, false, false, nullptr);
+        }
+    }
+
+    const Inventory cHere = GetInventory();
+    std::map<Id, int32_t> missing; // below zero: too many
+    for (const auto& entry : acWanted.Entries)
+    {
+        if (cCounts(entry))
+            missing[cId(entry)] += entry.Count;
+    }
+    for (const auto& entry : cHere.Entries)
+    {
+        if (cCounts(entry))
+            missing[cId(entry)] -= entry.Count;
+    }
+    for (const int kind : {0, 1, 2})
+    {
+        for (const auto& entry : cHere.Entries)
+        {
+            if (!cCounts(entry) || cKind(entry) != kind)
+                continue;
+            int32_t& left = missing[cId(entry)];
+            TESBoundObject* pObject = left < 0 ? cObject(cId(entry)) : nullptr;
+            if (!pObject)
+                continue;
+            int32_t gone = std::min(-left, entry.Count);
+            left += gone;
+            if (kind == 0 || pObject->formType == FormType::Ammo)
+            {
+                RemoveItem(pObject, gone, ITEM_REMOVE_REASON::kRemove, kind == 0 ? nullptr : FindExtraData(pObject, entry), nullptr);
+                continue;
+            }
+            // Each has its own data
+            for (; gone > 0; --gone)
+            {
+                ExtraDataList* pList = FindExtraData(pObject, entry);
+                if (!pList)
+                    break;
+                RemoveItem(pObject, 1, ITEM_REMOVE_REASON::kRemove, pList, nullptr);
+            }
+        }
+        for (const auto& entry : acWanted.Entries)
+        {
+            if (!cCounts(entry) || cKind(entry) != kind)
+                continue;
+            int32_t& left = missing[cId(entry)];
+            if (left <= 0)
+                continue;
+            Inventory::Entry given = entry;
+            given.Count = std::min(left, entry.Count);
+            given.ExtraWorn = given.ExtraWornLeft = false;
+            left -= given.Count;
+            AddOrRemoveItem(given, true);
+        }
+    }
+
+    if (cIsAlive)
+    {
+        const auto cOn = cWorn(GetInventory());
+        for (const auto& [piece, count] : cWanted)
+        {
+            if (TESBoundObject* pObject = cOn.count(piece) ? nullptr : cObject(piece.first))
+                pEquipManager->Equip(this, pObject, nullptr, count, piece.second ? objects.leftEquipSlot : objects.rightEquipSlot, false, true, false, false);
+        }
+    }
+    DropStaleHands();
+    MarkOutfit();
+    if (cIsAlive && GetMagicEquipment() != acWanted.CurrentMagicEquipment)
+        SetMagicEquipment(acWanted.CurrentMagicEquipment);
+}
 void Actor::SetMagicEquipment(const MagicEquipment& acEquipment) noexcept
 {
     auto* pEquipManager = EquipManager::Get();
@@ -913,9 +1222,14 @@ bool Actor::PlayIdle(TESIdleForm* apIdle) noexcept
     return s_pPlayIdle(this, apIdle);
 }
 
+void Actor::GetUp(bool aResetInventory) noexcept
+{
+    Resurrect(aResetInventory, GetNiNode() != nullptr);
+}
+
 void Actor::Respawn() noexcept
 {
-    Resurrect(false);
+    GetUp();
     Reset();
 }
 
@@ -1006,7 +1320,7 @@ bool TP_MAKE_THISCALL(HookSpawnActorInWorld, Actor)
     const auto* pNpc = Cast<TESNPC>(apThis->baseForm);
     if (pNpc)
     {
-        spdlog::info("Spawn Actor: {:X}, and NPC {}", apThis->formID, pNpc->fullName.value);
+        spdlog::info("Spawn Actor: {:X}, and NPC {}{}{}", apThis->formID, pNpc->fullName.value, apThis->IsDeleted() ? " (deleted)" : "", apThis->IsDisabled() ? " (disabled)" : "");
     }
 
     return TiltedPhoques::ThisCall(RealSpawnActorInWorld, apThis);
@@ -1018,6 +1332,10 @@ static TDamageActor* RealDamageActor = nullptr;
 // TODO: this is flawed, since it does not account for invulnerable actors
 bool TP_MAKE_THISCALL(HookDamageActor, Actor, float aDamage, Actor* apHitter, bool aKillMove)
 {
+    if (DragonbornService::IsPeace(apHitter, apThis))
+        return false;
+    DragonbornService::OnBlow(apHitter, apThis);
+    aDamage = DragonbornService::Weigh(apHitter, apThis, aDamage);
     if (apHitter)
         World::Get().GetRunner().Trigger(HitEvent(apHitter->formID, apThis->formID));
 
@@ -1034,6 +1352,8 @@ bool TP_MAKE_THISCALL(HookDamageActor, Actor, float aDamage, Actor* apHitter, bo
             if (apHitter && apHitter->GetExtension()->IsRemotePlayer())
                 return false;
         }
+        if (OwnCrimesService::IsMeantForSomeoneElse(apHitter))
+            return false;
 
         World::Get().GetRunner().Trigger(HealthChangeEvent(apThis->formID, -realDamage));
         return TiltedPhoques::ThisCall(RealDamageActor, apThis, aDamage, apHitter, aKillMove);
@@ -1077,15 +1397,25 @@ void TP_MAKE_THISCALL(HookApplyActorEffect, ActiveEffect, Actor* apTarget, float
 
     if (pValueModEffect)
     {
-        if (pValueModEffect->actorValueIndex == ActorValueInfo::kHealth && aEffectValue > 0.0f)
+        // An effect that is taken back at its end (a potion, a disease, a ring) changes the most, and heals nobody. The game adds it
+        // and takes it off again with this same function. Others' games let only the less through, so every such effect that came and
+        // went took a bit away for good: a friend went from 3000 to -100 in four minutes, healthy in their own game (14:57, 27/12).
+        constexpr uint32_t kRecover = 1 << 1;
+        const auto* pEffectItem = static_cast<const EffectItem*>(pValueModEffect->pEffect);
+        const bool cIsTakenBack = pEffectItem && pEffectItem->pEffectSetting && (pEffectItem->pEffectSetting->flags & kRecover);
+
+        if (pValueModEffect->actorValueIndex == ActorValueInfo::kHealth && aEffectValue > 0.0f && !cIsTakenBack)
         {
             if (apTarget && apTarget->GetExtension())
             {
                 const auto pExTarget = apTarget->GetExtension();
                 if (pExTarget->IsLocal())
                 {
-                    World::Get().GetRunner().Trigger(HealthChangeEvent(apTarget->formID, aEffectValue));
-                    return TiltedPhoques::ThisCall(RealApplyActorEffect, apThis, apTarget, aEffectValue, unk1);
+                    const float cBefore = apTarget->GetActorValue(ActorValueInfo::kHealth);
+                    TiltedPhoques::ThisCall(RealApplyActorEffect, apThis, apTarget, aEffectValue, unk1);
+                    if (const float cHealed = apTarget->GetActorValue(ActorValueInfo::kHealth) - cBefore; cHealed > 0.f)
+                        World::Get().GetRunner().Trigger(HealthChangeEvent(apTarget->formID, cHealed));
+                    return;
                 }
                 return;
             }
@@ -1111,12 +1441,21 @@ void* TP_MAKE_THISCALL(HookRegenAttributes, Actor, int aId, float aRegenValue)
         return 0;
     }
 
-    World::Get().GetRunner().Trigger(HealthChangeEvent(apThis->formID, aRegenValue));
-    return TiltedPhoques::ThisCall(RealRegenAttributes, apThis, aId, aRegenValue);
+    // Somebody whose most is lowered, by an illness for instance, is healed all the time and doesn't get any better. The others' games
+    // got it as healing: a friend who was ill had 2975, 3000, 2975 there, once a second for seven minutes (14:47, 27/12).
+    const float cBefore = apThis->GetActorValue(ActorValueInfo::kHealth);
+    void* pResult = TiltedPhoques::ThisCall(RealRegenAttributes, apThis, aId, aRegenValue);
+    if (const float cHealed = apThis->GetActorValue(ActorValueInfo::kHealth) - cBefore; cHealed != 0.f)
+        World::Get().GetRunner().Trigger(HealthChangeEvent(apThis->formID, cHealed));
+    return pResult;
 }
 
 void TP_MAKE_THISCALL(HookAddInventoryItem, Actor, TESBoundObject* apItem, ExtraDataList* apExtraData, int32_t aCount, TESObjectREFR* apOldOwner)
 {
+    // The arrow in somebody another game runs: that game counts it and tells us. Counted here as well, everybody who had been hit
+    // carried one more in this game each time and was undressed and dressed again to put that right (142 and 175 people, 27/12).
+    if (!ScopedInventoryOverride::IsOverriden() && apItem && !apExtraData && !apOldOwner && apItem->formType == FormType::Ammo && apThis->GetExtension()->IsRemote())
+        return;
     if (!ScopedInventoryOverride::IsOverriden())
     {
         auto& modSystem = World::Get().GetModSystem();
@@ -1131,6 +1470,7 @@ void TP_MAKE_THISCALL(HookAddInventoryItem, Actor, TESBoundObject* apItem, Extra
         QueueActorInventoryChange(InventoryChangeEvent(apThis->formID, std::move(item)), apOldOwner);
     }
 
+    const BelongingsAtOnce cAtOnce(apThis, apItem, "adding");
     TiltedPhoques::ThisCall(RealAddInventoryItem, apThis, apItem, apExtraData, aCount, apOldOwner);
 }
 
@@ -1330,11 +1670,25 @@ float TP_MAKE_THISCALL(HookSpeakSoundFunction, Actor, const char* apName, uint32
     return TiltedPhoques::ThisCall(RealSpeakSoundFunction, apThis, apName, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14);
 }
 
-float Actor::SpeakSound(const char* pFile)
+float Actor::SpeakSound(const char* pFile, SoundHandle* apHandle)
 {
-    uint32_t handle[3]{};
-    handle[0] = -1;
-    return TiltedPhoques::ThisCall(RealSpeakSoundFunction, this, pFile, handle, 0, 0x32, 0, 0, 0, 0, 0, 0, 0, 1, 1);
+    static_assert(sizeof(SoundHandle) == 0xC);
+    SoundHandle handle{};
+    const float cResult = TiltedPhoques::ThisCall(RealSpeakSoundFunction, this, pFile, reinterpret_cast<uint32_t*>(&handle), 0, 0x32, 0, 0, 0, 0, 0, 0, 0, 1, 1);
+    if (apHandle)
+        *apHandle = handle;
+    return cResult;
+}
+
+void Actor::FadeSound(SoundHandle& aHandle, uint16_t aMilliseconds) noexcept
+{
+    if (aHandle.Id == 0xFFFFFFFF)
+        return;
+    // BSSoundHandle::FadeOutAndRelease
+    TP_THIS_FUNCTION(TFadeOutAndRelease, bool, SoundHandle, uint16_t);
+    POINTER_SKYRIMSE(TFadeOutAndRelease, s_fadeOutAndRelease, 67646);
+    TiltedPhoques::ThisCall(s_fadeOutAndRelease, &aHandle, aMilliseconds);
+    aHandle = {};
 }
 
 void Actor::SetMouth(float aOpen, float aRound) noexcept
@@ -1365,7 +1719,7 @@ void Actor::SetMouth(float aOpen, float aRound) noexcept
 char TP_MAKE_THISCALL(HookActorProcess, Actor, float aDeltaTime)
 {
     // Suppress local movement for remote actors, but preserve controller timing.
-    if (apThis->GetExtension()->IsRemote())
+    if (apThis->GetExtension()->IsRemote() || DragonbornService::IsCarried(apThis))
     {
         if (apThis->currentProcess)
         {
@@ -1465,7 +1819,7 @@ static TAddCombatTarget* RealAddCombatTarget = nullptr;
 
 static void HookAddCombatTarget(CombatController* apController, Actor* apActor, Actor* apTarget)
 {
-    if (apController)
+    if (apController && !OwnCrimesService::IsNoneOfTheirBusiness(apActor, apTarget))
         RealAddCombatTarget(apController, apActor, apTarget);
 }
 
@@ -1522,6 +1876,22 @@ float TP_MAKE_THISCALL(HookGetHeldCharge, Actor, InventoryEntry* apHeld, uint32_
     if (apHeld)
         apThis->DropStaleHands();
     return TiltedPhoques::ThisCall(RealGetHeldCharge, apThis, apHeld, aLeft);
+}
+
+// The game puts this off, and by then the actor can be gone: deleted, with only that job still holding on to it. A new
+// movement controller looks its actor up by form id, finds nobody and brings the game down (0x7964F2, 25/12 and 26/12).
+TP_THIS_FUNCTION(TEnableMovement, void, Actor, bool);
+static TEnableMovement* RealEnableMovement = nullptr;
+
+void TP_MAKE_THISCALL(HookEnableMovement, Actor, bool aIsEnabled)
+{
+    const bool cHasController = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(apThis) + 0x150) != nullptr;
+    if (!cHasController && TESForm::GetById(apThis->formID) != apThis)
+    {
+        spdlog::warn("Actor {:X} is gone, it doesn't need to move any more", apThis->formID);
+        return;
+    }
+    TiltedPhoques::ThisCall(RealEnableMovement, apThis, aIsEnabled);
 }
 
 static TiltedPhoques::Initializer s_actorHooks(
@@ -1611,4 +1981,8 @@ static TiltedPhoques::Initializer s_actorHooks(
         POINTER_SKYRIMSE(TGetHeldCharge, s_getHeldCharge, 38823);
         RealGetHeldCharge = s_getHeldCharge.Get();
         TP_HOOK(&RealGetHeldCharge, HookGetHeldCharge);
+
+        POINTER_SKYRIMSE(TEnableMovement, s_enableMovement, 38065);
+        RealEnableMovement = s_enableMovement.Get();
+        TP_HOOK(&RealEnableMovement, HookEnableMovement);
     });

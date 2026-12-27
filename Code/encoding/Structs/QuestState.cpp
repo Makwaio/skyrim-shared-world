@@ -20,11 +20,34 @@ void QuestState::Serialize(TiltedPhoques::Buffer::Writer& aWriter) const noexcep
         aWriter.WriteBits(objective.Index, 16);
         aWriter.WriteBits(objective.State, 8);
     }
-    Serialization::WriteVarInt(aWriter, Roles.size());
-    for (const Role& role : Roles)
+    SerializeRoles(aWriter, Roles);
+    Serialization::WriteVarInt(aWriter, Journal.size());
+    for (const uint16_t cStage : Journal)
+        aWriter.WriteBits(cStage, 16);
+}
+
+void QuestState::SerializeRoles(TiltedPhoques::Buffer::Writer& aWriter, const TiltedPhoques::Vector<Role>& acRoles) noexcept
+{
+    Serialization::WriteVarInt(aWriter, acRoles.size());
+    for (const Role& role : acRoles)
     {
         aWriter.WriteBits(role.Index, 16);
         role.Target.Serialize(aWriter);
+    }
+}
+
+void QuestState::DeserializeRoles(TiltedPhoques::Buffer::Reader& aReader, TiltedPhoques::Vector<Role>& aRoles) noexcept
+{
+    aRoles.clear();
+    const uint32_t cRoles = ReadCount(aReader);
+    for (uint32_t i = 0; i < cRoles && i < 1024; ++i)
+    {
+        Role role{};
+        uint64_t value = 0;
+        aReader.ReadBits(value, 16);
+        role.Index = static_cast<uint16_t>(value);
+        role.Target.Deserialize(aReader);
+        aRoles.push_back(role);
     }
 }
 
@@ -60,15 +83,14 @@ void QuestState::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept
         Objectives.push_back(objective);
     }
 
-    Roles.clear();
-    const uint32_t cRoles = ReadCount(aReader);
-    for (uint32_t i = 0; i < cRoles && i < 1024; ++i)
+    DeserializeRoles(aReader, Roles);
+
+    Journal.clear();
+    const uint32_t cJournal = ReadCount(aReader);
+    for (uint32_t i = 0; i < cJournal && i < 1024; ++i)
     {
-        Role role{};
         value = 0;
         aReader.ReadBits(value, 16);
-        role.Index = static_cast<uint16_t>(value);
-        role.Target.Deserialize(aReader);
-        Roles.push_back(role);
+        Journal.push_back(static_cast<uint16_t>(value));
     }
 }

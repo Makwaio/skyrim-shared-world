@@ -1,6 +1,8 @@
+#include <Interface/LootWindow.h>
 #include "Forms/TESObjectCELL.h"
 #include "Forms/TESWorldSpace.h"
 #include "Services/PapyrusService.h"
+#include <Services/BattleService.h>
 #include <Services/WorldActorsService.h>
 #include <Services/PartyService.h>
 
@@ -72,6 +74,10 @@
 
 #include <World.h>
 #include <Games/TES.h>
+#include <Components/TESFullName.h>
+#include <NetImmerse/NiNode.h>
+#include <EquipManager.h>
+#include <DefaultObjectManager.h>
 
 CharacterService::CharacterService(World& aWorld, entt::dispatcher& aDispatcher, TransportService& aTransport) noexcept
     : m_world(aWorld)
@@ -118,6 +124,288 @@ CharacterService::CharacterService(World& aWorld, entt::dispatcher& aDispatcher,
     m_partyJoinedConnection = aDispatcher.sink<PartyJoinedEvent>().connect<&CharacterService::OnPartyJoinedEvent>(this);
 }
 
+// A deleted actor stays in its cell's list, and the game built it again when a player came back there: a copy of another
+// player that just stands around (seen near Morthal, 26/12). What is disabled isn't built.
+// Disabling only queues a task. Deleting right after it takes away what that task still needs, and the game crashes in
+// MovementControllerNPC (26/12, a player walking out of the inn). So it's deleted once it's gone from the screen.
+static std::map<uint32_t, std::chrono::steady_clock::time_point> s_beingRemoved;
+
+static void RemoveForGood(Actor* apActor) noexcept
+{
+    if (!s_beingRemoved.try_emplace(apActor->formID, std::chrono::steady_clock::now()).second)
+        return;
+    if (!apActor->IsDisabled())
+        apActor->DisableImpl();
+}
+
+static void ProcessBeingRemoved() noexcept
+{
+    const auto cNow = std::chrono::steady_clock::now();
+    for (auto it = s_beingRemoved.begin(); it != s_beingRemoved.end();)
+    {
+        const auto cFor = cNow - it->second;
+        Actor* pActor = Cast<Actor>(TESForm::GetById(it->first));
+        if (pActor && pActor->IsTemporary() && !pActor->IsDeleted())
+        {
+            const bool cIsGone = pActor->IsDisabled() && !pActor->GetNiNode();
+            if (cFor < 1s || (!cIsGone && cFor < 20s))
+            {
+                ++it;
+                continue;
+            }
+            // Never hidden, which happens to those in a place that's no longer there. Nothing is queued for it by now.
+            if (!cIsGone)
+                spdlog::warn("Actor {:X} wasn't hidden after 20 seconds, deleting it anyway", it->first);
+            pActor->Delete();
+        }
+        it = s_beingRemoved.erase(it);
+    }
+}
+
+// Beds, bedrolls and coffins are furniture, only their names tell them from chairs
+static bool IsAtBed(const Actor* apActor) noexcept
+{
+    const auto* pCell = apActor->parentCell;
+    if (!pCell)
+        return true; // when in doubt
+    for (TESObjectREFR* pRef : pCell->GetRefsByFormTypes({static_cast<FormType>(40)}))
+    {
+        const auto* pName = pRef && pRef->baseForm ? Cast<TESFullName>(pRef->baseForm) : nullptr;
+        const char* cpName = pName ? pName->value.AsAscii() : nullptr;
+        if (!cpName || std::hypot(pRef->position.x - apActor->position.x, pRef->position.y - apActor->position.y) > 150.f || std::abs(pRef->position.z - apActor->position.z) > 100.f)
+            continue;
+        std::string name = cpName;
+        std::transform(name.begin(), name.end(), name.begin(), [](unsigned char aLetter) { return static_cast<char>(std::tolower(aLetter)); });
+        for (const char* cpBed : {"bed", "coffin", "hay", "hammock", "cot"})
+        {
+            if (name.find(cpBed) != std::string::npos)
+                return true;
+        }
+    }
+    return false;
+}
+
+static void ProcessSharedPoses() noexcept;
+
+// On the way to drawing or putting away a weapon and staying there: the animation that would end it got lost while another
+// game ran them. They'd stand in the middle of a fight and do nothing (a draugr in Volunruud, 27/12).
+static void ProcessStuckWeapons() noexcept
+{
+    static std::unordered_map<uint32_t, std::pair<uint32_t, int>> s_seen; // By form id: the state and for how many seconds
+    static std::chrono::steady_clock::time_point s_next{};
+    const auto cNow = std::chrono::steady_clock::now();
+    if (cNow < s_next)
+        return;
+    s_next = cNow + 1s;
+    UI* pUI = UI::Get();
+    if (pUI && pUI->GetMenuOpen(BSFixedString("Loading Menu")))
+    {
+        s_seen.clear();
+        return;
+    }
+    for (const auto view = World::Get().view<FormIdComponent, LocalComponent>(entt::exclude<ObjectComponent, PlayerComponent>); const auto entity : view)
+    {
+        const uint32_t cFormId = view.get<FormIdComponent>(entity).Id;
+        Actor* pActor = Cast<Actor>(TESForm::GetById(cFormId));
+        const uint32_t cState = pActor && pActor != PlayerCharacter::Get() && pActor->GetNiNode() && !pActor->IsDead() && !pActor->actorState.IsInFurniture() ? pActor->actorState.GetWeaponState() : 0;
+        if (cState == 0 || cState == 3)
+        {
+            s_seen.erase(cFormId);
+            continue;
+        }
+        auto& [state, seconds] = s_seen[cFormId];
+        seconds = state == cState ? seconds + 1 : 0;
+        state = cState;
+        if (seconds < 5)
+            continue;
+        s_seen.erase(cFormId);
+        spdlog::info("Weapon of {:X} is stuck halfway (state {}), starting over, fighting {}", cFormId, cState, pActor->IsInCombat());
+        static std::unordered_map<uint32_t, int> s_tries;
+        pActor->actorState.ClearWeaponState();
+        if (++s_tries[cFormId] > 1) // The animation itself hangs, a new draw alone does nothing
+        {
+            BSFixedString stand("IdleForceDefaultState");
+            spdlog::info("Weapon of {:X}: animation from the start {}", cFormId, pActor->SendAnimationEvent(&stand));
+        }
+        if (pActor->IsInCombat())
+            pActor->SetWeaponDrawnEx(true);
+    }
+}
+
+// A weapon that is worn but has no model, neither in the hand nor put away: their things were set again while they were
+// already there, and the game takes a worn weapon as shown (two draugr in Volunruud hit with bare air, 27/12).
+static void ProcessUnseenWeapons() noexcept
+{
+    struct Unseen
+    {
+        int Seconds{};
+        int Tries{};
+        uint32_t PutOn{}; // Taken off a second ago, goes on again now
+    };
+    static std::unordered_map<uint32_t, Unseen> s_unseen;
+    static std::chrono::steady_clock::time_point s_next{};
+    const auto cNow = std::chrono::steady_clock::now();
+    if (cNow < s_next)
+        return;
+    s_next = cNow + 1s;
+    UI* pUI = UI::Get();
+    if (pUI && pUI->GetMenuOpen(BSFixedString("Loading Menu")))
+        return;
+    for (const auto view = World::Get().view<FormIdComponent>(entt::exclude<ObjectComponent, PlayerComponent>); const auto entity : view)
+    {
+        const uint32_t cFormId = view.get<FormIdComponent>(entity).Id;
+        Actor* pActor = Cast<Actor>(TESForm::GetById(cFormId));
+        NiNode* pRoot = pActor && pActor != PlayerCharacter::Get() && !pActor->IsDead() ? static_cast<NiNode*>(pActor->GetNiNode()) : nullptr;
+        const auto cIt = s_unseen.find(cFormId);
+        if (cIt != s_unseen.end() && cIt->second.PutOn)
+        {
+            TESForm* pItem = TESForm::GetById(std::exchange(cIt->second.PutOn, 0));
+            if (pRoot && pItem && pActor->IsItemInInventory(pItem->formID))
+                EquipManager::Get()->Equip(pActor, pItem, nullptr, 1, DefaultObjectManager::Get().rightEquipSlot, false, true, false, false);
+            continue;
+        }
+        const uint32_t cState = pRoot ? pActor->actorState.GetWeaponState() : 1;
+        TESForm* pWeapon = cState == 0 || cState == 3 ? pActor->GetEquippedWeapon(1) : nullptr;
+        if (!pWeapon || pWeapon->formType != FormType::Weapon)
+        {
+            if (cIt != s_unseen.end())
+                cIt->second.Seconds = 0;
+            continue;
+        }
+        bool hasHand = false;
+        bool isSeen = false;
+        for (const char* cpNode : {"WEAPON", "SHIELD", "WeaponBack", "WeaponSword", "WeaponAxe", "WeaponMace", "WeaponDagger", "WeaponBow"})
+        {
+            BSFixedString name(cpNode);
+            auto* pNode = static_cast<NiNode*>(pRoot->GetByName(name));
+            if (!pNode)
+                continue;
+            hasHand |= std::string_view(cpNode) == "WEAPON";
+            for (uint16_t i = 0; i < pNode->children.length; ++i)
+                isSeen |= pNode->children.data[i] != nullptr;
+        }
+        auto& unseen = s_unseen[cFormId];
+        if (!hasHand || isSeen)
+        {
+            unseen = {};
+            continue;
+        }
+        if (++unseen.Seconds < 4 || unseen.Tries >= 2)
+            continue;
+        unseen.Seconds = 0;
+        ++unseen.Tries;
+        spdlog::info("Weapon {:X} of {:X} can't be seen (state {}), putting it on again (try {})", pWeapon->formID, cFormId, cState, unseen.Tries);
+        EquipManager::Get()->UnEquip(pActor, pWeapon, nullptr, 1, DefaultObjectManager::Get().rightEquipSlot, false, true, false, false, nullptr);
+        unseen.PutOn = pWeapon->formID;
+    }
+}
+
+// Who sits, sleeps or waits in a coffin in their owner's game
+struct SharedPose
+{
+    bool IsInFurniture{}; // In their owner's game
+    int Seconds{};        // Lying here although they aren't
+    int Tries{};
+};
+static std::unordered_map<uint32_t, SharedPose> s_sharedPoses; // By form id
+// Whoever this game runs can lose their body for a moment without going anywhere: they were moved, or built anew. Given back at once
+// they went to the other game, which put its own copy where ours had been, lost its body for that and gave them back in turn. While
+// their place is still loaded here they stay ours for a moment. Found again, the server simply says that they are.
+struct Release
+{
+    RequestOwnershipTransfer Request{};
+    std::chrono::steady_clock::time_point At{};
+};
+static std::unordered_map<uint32_t, Release> s_releases; // By form id
+constexpr auto kStaysOurs = std::chrono::milliseconds(1500);
+
+// Somebody who was in bed when their place loaded, and is then put where the server has them, keeps the sleeping pose at
+// their desk (Malur Seloth, 26/12): the game itself knows they are up, only the animation doesn't.
+static void ProcessStuckSleepers() noexcept
+{
+    struct Seen
+    {
+        NiPoint3 Position;
+        int Lies{};
+        int Tries{};
+        bool WasInBed{};
+        bool IsLogged{};
+    };
+    static std::unordered_map<uint32_t, Seen> s_seen;
+    static std::chrono::steady_clock::time_point s_next{};
+    const auto cNow = std::chrono::steady_clock::now();
+    if (cNow < s_next)
+        return;
+    s_next = cNow + 1s;
+    UI* pUI = UI::Get();
+    if (pUI && pUI->GetMenuOpen(BSFixedString("Loading Menu")))
+    {
+        s_seen.clear();
+        return;
+    }
+
+    static const auto s_find = [](const char* acpName)
+    {
+        auto& service = World::Get().ctx().at<PapyrusService>();
+        const void* pFunction = service.Get("Actor", acpName);
+        return pFunction ? pFunction : service.Get("ObjectReference", acpName);
+    };
+    static const void* s_pSleepState = s_find("GetSleepState");
+    if (!s_pSleepState)
+        return;
+
+    // Lying: the head no higher than the hips. In bed about 5, sitting and sneaking more than 30, in the game's own units.
+    constexpr size_t kWorldHeight = 0xA8; // of a node
+    static BSFixedString s_head("NPC Head [Head]"), s_hips("NPC Pelvis [Pelv]");
+    for (const auto view = World::Get().view<FormIdComponent, LocalComponent>(entt::exclude<ObjectComponent, PlayerComponent>); const auto entity : view)
+    {
+        const uint32_t cFormId = view.get<FormIdComponent>(entity).Id;
+        Actor* pActor = Cast<Actor>(TESForm::GetById(cFormId));
+        auto* pRoot = pActor && pActor != PlayerCharacter::Get() ? pActor->GetNiNode() : nullptr;
+        const bool cIsUp = pRoot && !pActor->IsDead() && !pActor->IsDisabled() && !pActor->IsInCombat() && !pActor->actorState.IsKnockedDown() && !pActor->actorState.IsBleedingOut();
+        const auto* pHead = cIsUp ? reinterpret_cast<const uint8_t*>(pRoot->GetByName(s_head)) : nullptr;
+        const auto* pHips = cIsUp ? reinterpret_cast<const uint8_t*>(pRoot->GetByName(s_hips)) : nullptr;
+        if (!pHead || !pHips)
+        {
+            s_seen.erase(cFormId);
+            continue;
+        }
+        auto& seen = s_seen.try_emplace(cFormId, Seen{pActor->position}).first->second;
+        const float cMoved = std::hypot(pActor->position.x - seen.Position.x, pActor->position.y - seen.Position.y);
+        if (PapyrusFunction<int32_t, Actor>(s_pSleepState)(pActor) != 0)
+        {
+            seen = {pActor->position, 0, seen.Tries, true, false};
+            continue;
+        }
+        const float cHeight = *reinterpret_cast<const float*>(pHead + kWorldHeight) - *reinterpret_cast<const float*>(pHips + kWorldHeight);
+        const bool cLies = std::abs(cHeight) < 18.f;
+        if (cLies && !seen.IsLogged)
+        {
+            seen.IsLogged = true;
+            spdlog::info("Actor {:X} lies there, head {:.0f} above the hips, asleep for the game: no", cFormId, cHeight);
+        }
+        if (!cLies)
+        {
+            seen.Lies = 0;
+            seen.Position = pActor->position;
+            continue;
+        }
+        // Wrong is only the pose for a bed, up in the air: no bed there, or they've gone away from where they lay
+        const float cHips = *reinterpret_cast<const float*>(pHips + kWorldHeight) - pActor->position.z;
+        if (cHips < 25.f)
+            continue;
+        const bool cIsWrong = cMoved > 60.f || !IsAtBed(pActor);
+        if (!cIsWrong || ++seen.Lies < 5 || seen.Tries >= 3)
+            continue;
+        seen.Lies = 0;
+        ++seen.Tries;
+        BSFixedString leave("IdleBedExitStart"), stand("IdleForceDefaultState");
+        const bool cLeaves = pActor->SendAnimationEvent(&leave);
+        const bool cStands = pActor->SendAnimationEvent(&stand);
+        spdlog::info("Actor {:X} is up but still lies there like in bed, getting it on its feet ({}): {} {}, hips {:.0f} up, moved {:.0f}", cFormId, seen.Tries, cLeaves, cStands, cHips, cMoved);
+    }
+}
+
 void CharacterService::DeleteRemoteEntityComponents(entt::entity aEntity) const noexcept
 {
     m_world.remove<FaceGenComponent, InterpolationComponent, RemoteAnimationComponent, RemoteComponent, CacheComponent, WaitingFor3D, PlayerComponent>(aEntity);
@@ -159,7 +447,12 @@ void CharacterService::ReconcileActorData(
     {
         const Inventory currentInventory = apActor->GetActorInventory();
         if (currentInventory.Entries != acActorData.InitialInventory.Entries || currentInventory.CurrentMagicEquipment != acActorData.InitialInventory.CurrentMagicEquipment)
-            apActor->SetActorInventory(acActorData.InitialInventory);
+        {
+            if (apActor->GetNiNode() && !apActor->GetExtension()->IsPlayer())
+                apActor->CorrectInventory(acActorData.InitialInventory);
+            else
+                apActor->SetActorInventory(acActorData.InitialInventory);
+        }
     }
 
     if (apActor->IsDead() != acActorData.IsDead)
@@ -233,7 +526,7 @@ void CharacterService::DeleteTempActor(const uint32_t aFormId) noexcept
     Actor* pActor = Cast<Actor>(TESForm::GetById(aFormId));
     if (pActor && ((pActor->formID & 0xFF000000) == 0xFF000000))
     {
-        pActor->Delete();
+        RemoveForGood(pActor);
         spdlog::info("\tDeleted actor {:X}", aFormId);
     }
 }
@@ -320,11 +613,32 @@ void CharacterService::OnUpdate(const UpdateEvent& acUpdateEvent) noexcept
     RunFactionsUpdates();
     RunRemoteUpdates();
     RunExperienceUpdates();
-    ApplyCachedWeaponDraws(acUpdateEvent);
     ProcessLeveledConforms();
     ProcessNewlyOwned();
+    // While this game stands still nobody in it draws a weapon, sits down or gets up. All of these would think they're stuck,
+    // use up their tries for nothing and set them upright.
+    static const BSFixedString s_loading("Loading Menu"); // they know about that one
+    if (const UI* pUI = UI::Get(); pUI && pUI->IsGamePaused() && !pUI->GetMenuOpen(s_loading))
+    {
+        m_frozenFighters.clear();
+        for (auto it = m_lyingDown.begin(); it != m_lyingDown.end(); ++it)
+            it.value().Since = std::chrono::steady_clock::now();
+    }
+    else
+    {
+        ApplyCachedWeaponDraws(acUpdateEvent);
+        ProcessLyingDown();
+        ProcessFrozenFighters();
+        ProcessStuckSleepers();
+        ProcessSharedPoses();
+        ProcessStuckWeapons();
+        ProcessUnseenWeapons();
+    }
     CheckRemoteInventories();
     ProcessMissingSpawns();
+    ProcessBeingRemoved();
+    ProcessLeftCopies();
+    ProcessBounces();
 }
 
 void CharacterService::OnConnected(const ConnectedEvent& acConnectedEvent) const noexcept
@@ -341,7 +655,7 @@ void CharacterService::OnConnected(const ConnectedEvent& acConnectedEvent) const
         {
             Actor* pActor = Cast<Actor>(TESForm::GetById(formIdComponent.Id));
             if (pActor)
-                pActor->Delete();
+                RemoveForGood(pActor);
 
             continue;
         }
@@ -362,7 +676,7 @@ void CharacterService::OnDisconnected(const DisconnectedEvent& acDisconnectedEve
             continue;
 
         if (pActor->GetExtension()->IsRemotePlayer())
-            pActor->Delete();
+            RemoveForGood(pActor);
         else
             pActor->GetExtension()->SetRemote(false);
     }
@@ -384,10 +698,60 @@ void CharacterService::OnDisconnected(const DisconnectedEvent& acDisconnectedEve
 
     m_pendingLeveledConforms.clear();
     m_newlyOwned.clear();
+    s_sharedPoses.clear();
+    s_releases.clear();
     m_deadThere.clear();
     m_missingSpawns.clear();
     m_standIns.clear();
 }
+
+// Moving someone rebuilds them, so the game finds them anew. Some, like Serana while a quest has her, count as nearby
+// although their cell isn't, and were found, moved and lost again 13 times a second (26/12). They aren't moved again when
+// they are already there, and when they still come and go they are left alone for a while.
+namespace
+{
+struct Bounce
+{
+    std::chrono::steady_clock::time_point Since{};
+    std::chrono::steady_clock::time_point HeldUntil{};
+    uint32_t Count{};
+};
+std::unordered_map<uint32_t, Bounce> s_bounces;
+constexpr auto kBounceWindow = std::chrono::seconds(10);
+constexpr auto kHoldFor = std::chrono::seconds(60);
+constexpr uint32_t kBounces = 4;
+
+// Called when they go: should they stay as they are, without plans of their own?
+bool IsBouncing(uint32_t aFormId) noexcept
+{
+    const auto cNow = std::chrono::steady_clock::now();
+    auto& bounce = s_bounces[aFormId];
+    if (cNow < bounce.HeldUntil)
+        return true;
+    if (cNow - bounce.Since > kBounceWindow)
+        bounce = {cNow, {}, 0};
+    if (++bounce.Count < kBounces)
+        return false;
+    bounce.HeldUntil = cNow + kHoldFor;
+    spdlog::info("{:X} came and went {} times, our game leaves them alone for a while", aFormId, bounce.Count);
+    return true;
+}
+
+bool IsHeld(uint32_t aFormId) noexcept
+{
+    const auto it = s_bounces.find(aFormId);
+    return it != s_bounces.end() && std::chrono::steady_clock::now() < it->second.HeldUntil;
+}
+
+bool IsAt(const Actor* apActor, const GameId& acWorldSpaceId, const GameId& acCellId, const glm::vec3& acPosition, float aWithin) noexcept
+{
+    const auto* pWorldSpace = apActor->GetWorldSpace();
+    const auto* pCell = apActor->GetParentCellEx();
+    const uint32_t cPlace = World::Get().GetModSystem().GetGameId(acWorldSpaceId ? acWorldSpaceId : acCellId);
+    const uint32_t cIsIn = acWorldSpaceId ? (pWorldSpace ? pWorldSpace->formID : 0) : (pCell && !pWorldSpace ? pCell->formID : 0);
+    return cPlace && cPlace == cIsIn && glm::distance(glm::vec3(apActor->position.x, apActor->position.y, apActor->position.z), acPosition) < aWithin;
+}
+} // namespace
 
 void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessage) noexcept
 {
@@ -478,6 +842,17 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
 
         // Nobody was near it, but the server remembers how the last ones left it. Not while our own game counts as its owner,
         // or every step of this would be reported as a change.
+        Inventory belongings = acMessage.Restored ? actorData.InitialInventory : pActor->GetActorInventory();
+        const uint32_t cSpares = pActor->TakeOutSpares(belongings);
+        if (cSpares && acMessage.Restored)
+            actorData.InitialInventory = belongings;
+        else if (cSpares)
+        {
+            pActor->GetExtension()->SetRemote(true);
+            pActor->SetActorInventory(belongings);
+        }
+        else if (!acMessage.Restored)
+            pActor->MarkOutfit();
         if (acMessage.Restored)
         {
             pActor->GetExtension()->SetRemote(true);
@@ -514,6 +889,7 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
             request.ServerId = acMessage.ServerId;
             request.OwnershipEpoch = acMessage.OwnershipEpoch;
             request.CurrentInventory = currentInventory;
+            request.Spares = cSpares;
             m_transport.Send(request);
         }
     }
@@ -521,7 +897,7 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
     {
         spdlog::info("Received remote actor, form id: {:X}, isweapondrawn: {}", pActor->formID, acMessage.IsWeaponDrawn);
 
-        m_world.emplace_or_replace<RemoteComponent>(cEntity, acMessage.ServerId, formIdComponent->Id, acMessage.OwnershipEpoch);
+        m_world.emplace_or_replace<RemoteComponent>(cEntity, acMessage.ServerId, formIdComponent->Id, acMessage.OwnershipEpoch).IsDead = acMessage.IsDead;
 
         pActor->GetExtension()->SetRemote(true);
 
@@ -536,7 +912,14 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
 
         ReconcileActorData(cEntity, pActor, acMessage.OwnershipEpoch, actorData, true, false);
 
-        MoveActor(pActor, acMessage.WorldSpaceId, acMessage.CellId, acMessage.Position);
+        constexpr float kSamePlace = 150.f;
+        const auto* pWorldSpace = pActor->GetWorldSpace();
+        const auto* pCell = pActor->GetParentCellEx();
+        const uint32_t cPlace = m_world.GetModSystem().GetGameId(acMessage.WorldSpaceId ? acMessage.WorldSpaceId : acMessage.CellId);
+        const uint32_t cIsIn = acMessage.WorldSpaceId ? (pWorldSpace ? pWorldSpace->formID : 0) : (pCell ? pCell->formID : 0);
+        const bool cIsThere = cPlace && cPlace == cIsIn && glm::distance(glm::vec3(pActor->position.x, pActor->position.y, pActor->position.z), glm::vec3(acMessage.Position.x, acMessage.Position.y, acMessage.Position.z)) < kSamePlace;
+        if (!cIsThere && !IsHeld(pActor->formID))
+            MoveActor(pActor, acMessage.WorldSpaceId, acMessage.CellId, acMessage.Position);
 
         // The owner's leveled pick rides the assignment response for actors we discovered ourselves
         ApplyLeveledNpcPick(pActor, acMessage.LeveledNpcPickId);
@@ -566,6 +949,7 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
         // A transfer was missed, so the updates relayed since then were dropped as stale. Catch up from the spawn state.
         spdlog::info("Adopting ownership epoch {} for spawned actor {:X}, the transfer from epoch {} was missed", acMessage.OwnershipEpoch, acMessage.ServerId, remoteComponent.OwnershipEpoch);
         remoteComponent.OwnershipEpoch = acMessage.OwnershipEpoch;
+        remoteComponent.IsDead = acMessage.IsDead;
 
         InventoryService::ApplyRemoteInventory(m_world, *remoteItor, acMessage.InventoryContent);
 
@@ -717,7 +1101,7 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
     if (acMessage.FormId != GameId{})
         ApplyLeveledNpcPick(pActor, acMessage.LeveledNpcPickId);
 
-    m_world.emplace_or_replace<RemoteComponent>(*entity, acMessage.ServerId, pActor->formID, acMessage.OwnershipEpoch);
+    m_world.emplace_or_replace<RemoteComponent>(*entity, acMessage.ServerId, pActor->formID, acMessage.OwnershipEpoch).IsDead = acMessage.IsDead;
 
     auto& interpolationComponent = InterpolationSystem::Setup(m_world, *entity);
     interpolationComponent.Position = acMessage.Position;
@@ -733,6 +1117,53 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
 #if (!IS_MASTER)
     m_world.emplace_or_replace<ReplayedActionsDebugComponent>(*entity, acMessage.ActionsToReplay);
 #endif
+}
+
+// Bodies of other players that nobody moves any more must be gone
+void CharacterService::ProcessLeftCopies() noexcept
+{
+    static std::chrono::steady_clock::time_point s_next{};
+    const auto cNow = std::chrono::steady_clock::now();
+    if (cNow < s_next)
+        return;
+    s_next = cNow + 2s;
+
+    const auto view = m_world.view<RemoteComponent>();
+    for (const auto entity : view)
+    {
+        const uint32_t cFormId = view.get<RemoteComponent>(entity).CachedRefId;
+        if (Actor* pActor = Cast<Actor>(TESForm::GetById(cFormId)); pActor && pActor->IsTemporary() && pActor->GetExtension()->IsRemotePlayer())
+            m_playerCopies[cFormId] = cNow;
+    }
+    for (auto it = m_playerCopies.begin(); it != m_playerCopies.end();)
+    {
+        if (cNow - it->second < 3s)
+        {
+            ++it;
+            continue;
+        }
+        // The number may belong to something else by now
+        Actor* pActor = Cast<Actor>(TESForm::GetById(it->first));
+        if (!pActor || !pActor->IsTemporary() || !pActor->GetExtension()->IsRemotePlayer())
+        {
+            it = m_playerCopies.erase(it);
+            continue;
+        }
+        if (s_beingRemoved.contains(it->first))
+        {
+            ++it;
+            continue;
+        }
+        if (pActor->GetNiNode() || !pActor->IsDisabled() || !pActor->IsDeleted())
+        {
+            const auto* pName = Cast<TESFullName>(pActor->baseForm);
+            spdlog::warn("Copy of {} left behind, removing it: {:X}, shown {}, disabled {}, deleted {}", pName && pName->value.AsAscii() ? pName->value.AsAscii() : "someone", it->first, pActor->GetNiNode() != nullptr,
+                         pActor->IsDisabled(), pActor->IsDeleted());
+            RemoveForGood(pActor);
+            it.value() = cNow + 1min; // hiding takes a moment
+        }
+        ++it;
+    }
 }
 
 // An NPC another player sees can be somewhere else in this game: it followed someone out, or was moved when the place was last
@@ -811,6 +1242,21 @@ void CharacterService::RemoveStandIn(const uint32_t aFormId) noexcept
     DeleteTempActor(cStandIn);
 }
 
+namespace
+{
+// Weapons are drawn and put away by animation events. When one gets lost, a guard fights with an empty hand on the other
+// screen for good, so what the owner's game says is compared as well.
+struct WeaponCheck
+{
+    bool Wanted{};
+    double Seconds{}; // How long it has been different
+    int Tries{};
+};
+Map<uint32_t, WeaponCheck> s_weaponChecks; // By form id
+constexpr double cWeaponDifferentFor = 3.0;
+constexpr int cWeaponTries = 3;
+} // namespace
+
 void CharacterService::OnReferencesMoveRequest(const ServerReferencesMoveRequest& acMessage) const noexcept
 {
     // When it came off the network, not when this frame got to it. Otherwise a long frame on our side would look like
@@ -827,6 +1273,15 @@ void CharacterService::OnReferencesMoveRequest(const ServerReferencesMoveRequest
             continue;
 
         auto& interpolationComponent = view.get<InterpolationComponent>(*itor);
+
+        if (const auto* pFormId = m_world.try_get<FormIdComponent>(*itor))
+        {
+            s_weaponChecks[pFormId->Id].Wanted = movement.IsWeaponDrawn;
+            auto& pose = s_sharedPoses[pFormId->Id];
+            if (movement.IsInFurniture)
+                pose.Tries = 0;
+            pose.IsInFurniture = movement.IsInFurniture;
+        }
 
         InterpolationComponent::TimePoint point;
         point.Tick = acMessage.Tick;
@@ -974,7 +1429,7 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
             if (m_world.all_of<RemoteComponent>(cEntity))
                 m_world.get<RemoteComponent>(cEntity).OwnershipEpoch = acMessage.OwnershipEpoch;
             else if (cachedRefId != 0)
-                m_world.emplace<RemoteComponent>(cEntity, acMessage.ServerId, cachedRefId, acMessage.OwnershipEpoch);
+                m_world.emplace<RemoteComponent>(cEntity, acMessage.ServerId, cachedRefId, acMessage.OwnershipEpoch).IsDead = acMessage.CurrentActorData.IsDead;
 
             spdlog::warn("Declined ownership of actor {:X} at epoch {} because the actor is not ready", acMessage.ServerId, acMessage.OwnershipEpoch);
             DeclineOwnership(acMessage.ServerId, acMessage.OwnershipEpoch);
@@ -1011,7 +1466,7 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
 
     if (pFormIdComponent)
     {
-        m_world.emplace_or_replace<RemoteComponent>(cEntity, acMessage.ServerId, pFormIdComponent->Id, acMessage.OwnershipEpoch);
+        m_world.emplace_or_replace<RemoteComponent>(cEntity, acMessage.ServerId, pFormIdComponent->Id, acMessage.OwnershipEpoch).IsDead = acMessage.CurrentActorData.IsDead;
 
         // The new owner carries on from its own, older view of the actor and stamps snapshots with its own clock, so the
         // previous owner's snapshots and timing estimates would only drag the actor back. Start over from where it is now.
@@ -1025,6 +1480,7 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
     else if (auto* pRemoteComponent = m_world.try_get<RemoteComponent>(cEntity))
     {
         pRemoteComponent->OwnershipEpoch = acMessage.OwnershipEpoch;
+        pRemoteComponent->IsDead = acMessage.CurrentActorData.IsDead;
     }
 
     ReconcileActorData(cEntity, pActor, acMessage.OwnershipEpoch, acMessage.CurrentActorData, pActor && pActor->GetNiNode(), false);
@@ -1199,6 +1655,8 @@ void CharacterService::OnMountEvent(const MountEvent& acEvent) const noexcept
 
 void CharacterService::OnNotifyMount(const NotifyMount& acMessage) const noexcept
 {
+    if (acMessage.Kind != MountRequest::kGetsOn)
+        return; // see RiderService
     auto remoteView = m_world.view<RemoteComponent, FormIdComponent>();
 
     const auto riderIt = std::find_if(std::begin(remoteView), std::end(remoteView), [remoteView, Id = acMessage.RiderId](auto entity) { return remoteView.get<RemoteComponent>(entity).Id == Id; });
@@ -1447,6 +1905,12 @@ void CharacterService::OnNotifyActorTeleport(const NotifyActorTeleport& acMessag
         return;
     }
 
+    // Moving somebody builds them anew. An elk and a deer at the edge of what both games had loaded lost their bodies for that, were
+    // given back, moved in the other game and lost there as well, twice a second for four minutes (13:41, 27/12). Whoever is there
+    // already, or stands here close by, stays: whoever runs them next puts them right if they have to be.
+    if (IsHeld(cActorId) || IsAt(pActor, acMessage.WorldSpaceId, acMessage.CellId, glm::vec3(acMessage.Position.x, acMessage.Position.y, acMessage.Position.z), pActor->GetNiNode() ? 1000.f : 100.f))
+        return;
+
     MoveActor(pActor, acMessage.WorldSpaceId, acMessage.CellId, acMessage.Position);
 
     spdlog::info("Successfully teleported actor, form id: {:X}, world space: {:X}, cell: {:X}, position: ({}, {}, {})", pActor->formID, acMessage.WorldSpaceId.BaseId, acMessage.CellId.BaseId, acMessage.Position.x, acMessage.Position.y, acMessage.Position.z);
@@ -1469,7 +1933,7 @@ void CharacterService::OnPartyJoinedEvent(const PartyJoinedEvent& acEvent) noexc
 void CharacterService::PlaceLikeServer(Actor* apActor, const GameId& acWorldSpaceId, const GameId& acCellId, const Vector3_NetQuantize& acPosition) const noexcept
 {
     const float cX = apActor->position.x - acPosition.x, cY = apActor->position.y - acPosition.y, cZ = apActor->position.z - acPosition.z;
-    if ((!acWorldSpaceId && !acCellId) || cX * cX + cY * cY + cZ * cZ < 100.f * 100.f || apActor->IsMount())
+    if ((!acWorldSpaceId && !acCellId) || cX * cX + cY * cY + cZ * cZ < 100.f * 100.f || apActor->IsMount() || BattleService::IsLedOut(apActor->formID) || IsHeld(apActor->formID))
         return;
     spdlog::info("Actor {:X} goes to where the server has it, {:.0f} units away", apActor->formID, std::sqrt(cX * cX + cY * cY + cZ * cZ));
     MoveActor(apActor, acWorldSpaceId, acCellId, acPosition);
@@ -1717,12 +2181,47 @@ void CharacterService::RequestServerAssignment(const entt::entity aEntity) const
     pActor->SaveAnimationVariables(message.LatestAction.Variables);
 
     spdlog::info("Request id: {:X}, cookie: {:X}, entity: {:X}", formIdComponent.Id, sCookieSeed, to_integral(aEntity));
+    if (s_releases.erase(formIdComponent.Id))
+        spdlog::info("{:X} is back before they were given back", formIdComponent.Id);
 
     if (m_transport.Send(message))
     {
         m_world.emplace<WaitingForAssignmentComponent>(aEntity, sCookieSeed);
 
         sCookieSeed++;
+    }
+}
+
+void CharacterService::ProcessBounces() const noexcept
+{
+    const auto cNow = std::chrono::steady_clock::now();
+    for (auto it = s_releases.begin(); it != s_releases.end();)
+    {
+        if (cNow - it->second.At < kStaysOurs)
+        {
+            ++it;
+            continue;
+        }
+        spdlog::info("{:X} didn't come back, giving them back, server id: {:X}", it->first, it->second.Request.ServerId);
+        m_transport.Send(it->second.Request);
+        it = s_releases.erase(it);
+    }
+    for (auto it = s_bounces.begin(); it != s_bounces.end();)
+    {
+        const bool cWasHeld = it->second.HeldUntil != std::chrono::steady_clock::time_point{};
+        if (cNow < it->second.HeldUntil || cNow - it->second.Since < kBounceWindow)
+        {
+            ++it;
+            continue;
+        }
+        const auto cView = m_world.view<FormIdComponent>();
+        const bool cIsKnown = std::any_of(cView.begin(), cView.end(), [&](auto aEntity) { return cView.get<FormIdComponent>(aEntity).Id == it->first; });
+        if (cWasHeld && !cIsKnown)
+        {
+            if (Actor* pActor = Cast<Actor>(TESForm::GetById(it->first)))
+                pActor->GetExtension()->SetRemote(false);
+        }
+        it = s_bounces.erase(it);
     }
 }
 
@@ -1737,9 +2236,9 @@ void CharacterService::CancelServerAssignment(const entt::entity aEntity, const 
             if (pActor->IsTemporary())
             {
                 spdlog::info("Temporary Remote Deleted {:X}", aFormId);
-                pActor->Delete();
+                RemoveForGood(pActor);
             }
-            else
+            else if (!IsBouncing(aFormId))
             {
                 pActor->GetExtension()->SetRemote(false);
             }
@@ -1766,11 +2265,15 @@ void CharacterService::CancelServerAssignment(const entt::entity aEntity, const 
         request.ServerId = localComponent.Id;
         request.OwnershipEpoch = localComponent.OwnershipEpoch;
         request.Reason = OwnershipReleaseReason::Relinquish;
+        bool isStillHere = false;
+        IsBouncing(aFormId); // counts for the ones this game runs too
 
         if (Actor* pActor = Cast<Actor>(TESForm::GetById(aFormId)))
         {
             if (!pActor->IsTemporary())
             {
+                const TESObjectCELL* pPlace = pActor->GetParentCellEx();
+                isStillHere = pPlace && pPlace->IsAttached() && !pActor->IsDeleted() && !pActor->IsDisabled();
                 auto& modSystem = m_world.GetModSystem();
 
                 if (TESWorldSpace* pWorldSpace = pActor->GetWorldSpace())
@@ -1794,7 +2297,10 @@ void CharacterService::CancelServerAssignment(const entt::entity aEntity, const 
             "({}, {}, {})",
             request.ServerId, request.OwnershipEpoch, request.WorldSpaceId.BaseId, request.CellId.BaseId, request.Position.x, request.Position.y, request.Position.z);
 
-        m_transport.Send(request);
+        if (isStillHere)
+            s_releases[aFormId] = {request, std::chrono::steady_clock::now()};
+        else
+            m_transport.Send(request);
 
         m_world.remove<LocalAnimationComponent, LocalComponent>(aEntity);
     }
@@ -1996,7 +2502,7 @@ void CharacterService::ProcessLeveledConforms() noexcept
                     if (pActor->IsDead() && cDead != m_deadThere.end() && !cDead->second && cHealth != cValues->second.ActorValuesList.end() && cHealth->second > 0.f)
                     {
                         spdlog::info("Actor {:X} is alive for the others, getting it up", it->first);
-                        pActor->Resurrect(false);
+                        pActor->GetUp();
                     }
                     m_leveledConformValues.erase(cValues);
                 }
@@ -2062,6 +2568,61 @@ void CharacterService::ProcessLeveledConforms() noexcept
     }
 }
 
+// Someone sitting, in bed or in a coffin: another game only shares the pose. Once this game runs them it thinks they're
+// standing, and they'd stay frozen like that, or keep the pose while they go about and fight (26/12). On their feet they
+// go back to it by themselves.
+static bool IsLyingPose(Actor* apActor, float& aHead, float& aHips) noexcept
+{
+    static BSFixedString s_head("NPC Head [Head]"), s_hips("NPC Pelvis [Pelv]");
+    constexpr size_t kWorldHeight = 0xA8; // of a node
+    auto* pRoot = apActor->GetNiNode();
+    const auto* pHead = pRoot ? reinterpret_cast<const uint8_t*>(pRoot->GetByName(s_head)) : nullptr;
+    const auto* pHips = pRoot ? reinterpret_cast<const uint8_t*>(pRoot->GetByName(s_hips)) : nullptr;
+    if (!pHead || !pHips)
+        return false;
+    aHead = *reinterpret_cast<const float*>(pHead + kWorldHeight) - apActor->position.z;
+    aHips = *reinterpret_cast<const float*>(pHips + kWorldHeight) - apActor->position.z;
+    return std::abs(aHead - aHips) < 18.f;
+}
+
+static void LeaveSharedPose(Actor* apActor, const char* acpWhy) noexcept
+{
+    float head = 0.f, hips = 0.f;
+    static_cast<void>(IsLyingPose(apActor, head, hips));
+    // People know this one. For everybody else their animations start over, which says it failed and works.
+    BSFixedString stand("IdleForceDefaultState");
+    const bool cStands = apActor->SendAnimationEvent(&stand);
+    if (!cStands)
+        apActor->animationGraphHolder.RevertAnimationGraphManager();
+    spdlog::info("Actor {:X} leaves a shared pose, {}: head {:.0f}, hips {:.0f}, stands up {}", apActor->formID, acpWhy, head, hips, cStands);
+}
+
+// The other way round: up in their owner's game, but the end of the pose got lost here
+static void ProcessSharedPoses() noexcept
+{
+    static std::chrono::steady_clock::time_point s_next{};
+    const auto cNow = std::chrono::steady_clock::now();
+    if (cNow < s_next)
+        return;
+    s_next = cNow + 1s;
+    for (auto& [id, pose] : s_sharedPoses)
+    {
+        Actor* pActor = Cast<Actor>(TESForm::GetById(id));
+        float head = 0.f, hips = 0.f;
+        if (!pActor || pose.IsInFurniture || !pActor->GetNiNode() || !pActor->GetExtension() || !pActor->GetExtension()->IsRemote() || pActor->IsDead() || pActor->IsDisabled() || pActor->actorState.IsKnockedDown() ||
+            pActor->actorState.IsBleedingOut() || !IsLyingPose(pActor, head, hips))
+        {
+            pose.Seconds = 0;
+            continue;
+        }
+        if (++pose.Seconds < 4 || pose.Tries >= 3)
+            continue;
+        pose.Seconds = 0;
+        ++pose.Tries;
+        LeaveSharedPose(pActor, "their owner has them on their feet");
+    }
+}
+
 // While another game ran an NPC, this one only put that game's packages on it, without what comes with them. It would go on
 // with such a copy, and a scene waiting for the NPC would wait forever (Borri bowing at High Hrothgar, 24/12). So it chooses
 // again once this game runs it.
@@ -2081,10 +2642,133 @@ void CharacterService::ProcessNewlyOwned() noexcept
             continue;
         }
         Actor* pActor = Cast<Actor>(TESForm::GetById(it->first));
+        if (pActor && pActor != PlayerCharacter::Get() && pActor->GetNiNode() && !pActor->IsDead() && !pActor->IsDisabled() && !pActor->GetExtension()->IsRemote() && !pActor->GetExtension()->IsPlayer() &&
+            !pActor->actorState.IsInFurniture() && !pActor->actorState.IsKnockedDown() && !pActor->actorState.IsBleedingOut())
+        {
+            const auto poseIt = s_sharedPoses.find(it->first);
+            float head = 0.f, hips = 0.f;
+            const bool cLies = IsLyingPose(pActor, head, hips);
+            if ((poseIt != s_sharedPoses.end() && poseIt->second.IsInFurniture) || cLies || hips < head * 0.5f) // the last one is sitting
+                LeaveSharedPose(pActor, "this game runs them now");
+        }
+        s_sharedPoses.erase(it->first);
         if (pActor && pActor != PlayerCharacter::Get() && pActor->GetNiNode() && !pActor->IsDeleted() && !pActor->IsDisabled() && !pActor->IsDead() && !pActor->IsInCombat() && !pActor->GetExtension()->IsRemote() &&
             !pActor->GetExtension()->IsPlayer() && pActor->GetExtension()->Reconciliation == ActorExtension::ReconciliationStage::None)
             SharedCharacter::Reconsider(pActor);
         it = m_newlyOwned.erase(it);
+    }
+}
+
+// Being thrown down isn't shared, and getting up can fail in one game: the NPC then lies there for one player and stands for
+// the others (Faralda, 26/12). Nobody lies on the ground for this long, so it's put on its feet again.
+void CharacterService::ProcessLyingDown() noexcept
+{
+    static std::chrono::steady_clock::time_point s_next{};
+    const auto cNow = std::chrono::steady_clock::now();
+    if (cNow < s_next)
+        return;
+    s_next = cNow + 500ms;
+    UI* pUI = UI::Get();
+    if (pUI && pUI->GetMenuOpen(BSFixedString("Loading Menu")))
+        return;
+
+    constexpr uint32_t cParalysis = 53;
+    for (auto it = m_lyingDown.begin(); it != m_lyingDown.end(); ++it)
+        it.value().IsSeen = false;
+    for (const auto view = m_world.view<FormIdComponent>(entt::exclude<ObjectComponent, PlayerComponent>); const auto entity : view)
+    {
+        const uint32_t cFormId = view.get<FormIdComponent>(entity).Id;
+        Actor* pActor = Cast<Actor>(TESForm::GetById(cFormId));
+        if (!pActor || pActor == PlayerCharacter::Get() || !pActor->GetNiNode() || pActor->IsDeleted() || pActor->IsDisabled() || pActor->IsDead() || pActor->GetExtension()->IsPlayer() ||
+            pActor->GetExtension()->Reconciliation != ActorExtension::ReconciliationStage::None)
+            continue;
+        if (!pActor->actorState.IsKnockedDown() || pActor->GetActorValue(cParalysis) > 0.f)
+            continue;
+        const auto [it, first] = m_lyingDown.try_emplace(cFormId, LyingDown{cNow});
+        it.value().IsSeen = true;
+    }
+
+    for (auto it = m_lyingDown.begin(); it != m_lyingDown.end();)
+    {
+        LyingDown& entry = it.value();
+        Actor* pActor = Cast<Actor>(TESForm::GetById(it->first));
+        if (!pActor || pActor->IsDeleted())
+        {
+            it = m_lyingDown.erase(it);
+            continue;
+        }
+        if (entry.IsHidden)
+        {
+            if (pActor->IsDisabled() && !pActor->GetNiNode())
+            {
+                pActor->EnableImpl();
+                entry.IsHidden = false;
+                entry.Since = cNow;
+            }
+            else if (!pActor->IsDisabled() && cNow - entry.Since > 10s) // something else did
+                entry.IsHidden = false;
+            ++it;
+            continue;
+        }
+        if (!entry.IsSeen)
+        {
+            // Up again. Kept for a while so that one that never manages isn't rebuilt forever.
+            if (!entry.Tries || cNow - entry.Since > 5min)
+                it = m_lyingDown.erase(it);
+            else
+                ++it;
+            continue;
+        }
+        if (cNow - entry.Since > 12s && entry.Tries < 3)
+        {
+            ++entry.Tries;
+            entry.Since = cNow;
+            entry.IsHidden = true;
+            spdlog::info("Actor {:X} has been on the ground for 12 seconds, putting it on its feet ({})", it->first, entry.Tries);
+            pActor->DisableImpl();
+        }
+        ++it;
+    }
+}
+
+// An NPC taken over from another game can still be in the middle of what it did there, like warming its hands. This game
+// doesn't know, so it never ends that: the NPC wants to fight, but stands there without a weapon (Whiterun's guards, 26/12).
+void CharacterService::ProcessFrozenFighters() noexcept
+{
+    static std::chrono::steady_clock::time_point s_next{};
+    const auto cNow = std::chrono::steady_clock::now();
+    if (cNow < s_next)
+        return;
+    s_next = cNow + 500ms;
+    UI* pUI = UI::Get();
+    if (pUI && pUI->GetMenuOpen(BSFixedString("Loading Menu")))
+        return;
+
+    for (const auto view = m_world.view<FormIdComponent, LocalComponent>(entt::exclude<ObjectComponent, PlayerComponent>); const auto entity : view)
+    {
+        const uint32_t cFormId = view.get<FormIdComponent>(entity).Id;
+        Actor* pActor = Cast<Actor>(TESForm::GetById(cFormId));
+        if (!pActor || pActor == PlayerCharacter::Get() || !pActor->GetNiNode() || pActor->IsDead() || pActor->IsDisabled() || !pActor->IsInCombat() || !pActor->GetCombatTarget() ||
+            pActor->actorState.GetWeaponState() != 0 || pActor->actorState.IsKnockedDown())
+        {
+            m_frozenFighters.erase(cFormId);
+            continue;
+        }
+        const auto [it, isNew] = m_frozenFighters.try_emplace(cFormId, FrozenFighter{cNow, pActor->position});
+        FrozenFighter& entry = it.value();
+        if (isNew || glm::distance<3, float, glm::packed_highp>(pActor->position, entry.Position) > 30.f)
+        {
+            entry.Since = cNow;
+            entry.Position = pActor->position;
+            continue;
+        }
+        if (cNow - entry.Since < 4s || entry.Tries >= 3)
+            continue;
+        entry.Since = cNow;
+        ++entry.Tries;
+        BSFixedString name("IdleForceDefaultState");
+        const bool cIsDone = pActor->SendAnimationEvent(&name);
+        spdlog::info("Actor {:X} is in a fight but stood still for 4 seconds, waking it up ({}): {}", cFormId, entry.Tries, cIsDone);
     }
 }
 
@@ -2096,7 +2780,7 @@ void CharacterService::CheckRemoteInventories() noexcept
         return;
     s_next = cNow + 100ms;
     UI* pUI = UI::Get();
-    if (pUI && pUI->GetMenuOpen(BSFixedString("Loading Menu")))
+    if ((pUI && pUI->GetMenuOpen(BSFixedString("Loading Menu"))) || IsLootWindowOpen())
         return;
 
     const auto cCount = [](const Inventory& acInventory, const bool aWorn)
@@ -2109,6 +2793,22 @@ void CharacterService::CheckRemoteInventories() noexcept
                 counts[{entry.BaseId.ModId, entry.BaseId.BaseId}] += aWorn ? 1 : entry.Count;
         }
         return counts;
+    };
+    const auto cDiffer = [&](const Inventory& acHere, const Inventory& acThere, const bool aWorn)
+    {
+        auto here = cCount(acHere, aWorn), there = cCount(acThere, aWorn);
+        for (const auto& entry : there)
+            here.try_emplace(entry.first, 0);
+        std::string text;
+        int left = 6;
+        for (const auto& [id, count] : here)
+        {
+            const auto it = there.find(id);
+            const int32_t cThere = it != there.end() ? it->second : 0;
+            if (count != cThere && left-- > 0)
+                text += fmt::format(" {:X}:{:X} {} instead of {}{},", id.first, id.second, count, cThere, aWorn ? " worn" : "");
+        }
+        return text;
     };
 
     Vector<entt::entity> settled;
@@ -2131,8 +2831,18 @@ void CharacterService::CheckRemoteInventories() noexcept
         settled.push_back(entity);
         if (pActor && cCount(pActor->GetActorInventory(), false) != cCount(expected.Content, false))
         {
-            spdlog::info("Actor {:X}, just taken over, doesn't carry what it did, putting that right", cFormId);
-            pActor->SetActorInventory(expected.Content);
+            spdlog::info("Actor {:X}, just taken over, doesn't carry what it did, putting that right:{}", cFormId, cDiffer(pActor->GetActorInventory(), expected.Content, false));
+            pActor->CorrectInventory(expected.Content);
+        }
+        // What they put on in the meantime wasn't told to anybody
+        if (const Inventory cHas = pActor ? pActor->GetActorInventory() : Inventory{}; pActor && cCount(cHas, true) != cCount(expected.Content, true))
+        {
+            const auto& local = cLocalView.get<LocalComponent>(entity);
+            RequestInventorySnapshot request{};
+            request.ServerId = local.Id;
+            request.OwnershipEpoch = local.OwnershipEpoch;
+            request.CurrentInventory = cHas;
+            m_transport.Send(request);
         }
     }
     for (auto entity : settled)
@@ -2159,12 +2869,20 @@ void CharacterService::CheckRemoteInventories() noexcept
         if (expected.Tries >= 3)
             continue;
         const Inventory cCurrent = pActor->GetActorInventory();
-        if (cCount(cCurrent, false) == cCount(expected.Content, false) && (!expected.WornKnown || pActor->IsDead() || cCount(cCurrent, true) == cCount(expected.Content, true)))
+        if (cCount(cCurrent, false) == cCount(expected.Content, false) && (pActor->IsDead() || cCount(cCurrent, true) == cCount(expected.Content, true)))
+        {
+            expected.Tries = 0;
             continue;
+        }
         ++expected.Tries;
         expected.CheckAt = cNow + 2s;
-        spdlog::info("Actor {:X} doesn't carry what it does in its owner's game, putting that right", cFormId);
-        pActor->SetActorInventory(expected.Content);
+        if (++expected.Corrected <= 10)
+            spdlog::info("Actor {:X} doesn't carry what it does in its owner's game, putting that right ({}):{}{}", cFormId, expected.Tries, cDiffer(cCurrent, expected.Content, false), cDiffer(cCurrent, expected.Content, true));
+        // Everything anew only when twice wasn't enough
+        if (expected.Tries < 3)
+            pActor->CorrectInventory(expected.Content);
+        else
+            pActor->SetActorInventory(expected.Content);
     }
 }
 
@@ -2452,6 +3170,52 @@ void CharacterService::ApplyCachedWeaponDraws(const UpdateEvent& acUpdateEvent) 
 {
     std::vector<uint32_t> toRemove{};
 
+    for (auto& [cId, _] : s_weaponChecks)
+    {
+        auto& check = s_weaponChecks[cId];
+        Actor* pActor = Cast<Actor>(TESForm::GetById(cId));
+        if (!pActor || !pActor->GetExtension()->IsRemote())
+        {
+            toRemove.push_back(cId);
+            continue;
+        }
+
+        // 4 is out as well: this game sees no reason for it and wants it put away, but only the owner's game may do that. It was
+        // taken for put away, so it was drawn once more, came out, was wanted away again and so on, every few seconds (the
+        // Dragonborn fighting somebody in the other game, 15:03, 27/12).
+        const uint32_t cIs = pActor->actorState.GetWeaponState();
+        if (check.Wanted ? cIs == 3 || cIs == 4 : cIs != 3)
+        {
+            check.Seconds = 0.0;
+            check.Tries = 0;
+            continue;
+        }
+
+        if (check.Tries >= cWeaponTries || pActor->IsDead() || pActor->actorState.IsBleedingOut() || !pActor->GetNiNode() || m_weaponDrawUpdates.contains(cId))
+            continue;
+
+        check.Seconds += acUpdateEvent.Delta;
+        // Longer apart with every try, in case this one just can't
+        if (check.Seconds < cWeaponDifferentFor * (1 + 2 * check.Tries))
+            continue;
+
+        check.Seconds = 0.0;
+        check.Tries++;
+        spdlog::info("Weapon of {:X} is {} in its owner's game, putting it right (try {}), state {} here", cId, check.Wanted ? "drawn" : "put away", check.Tries, cIs);
+        if (const uint32_t cState = pActor->actorState.GetWeaponState(); cState != 0 && cState != 3 && !pActor->actorState.IsInFurniture())
+        {
+            pActor->actorState.ClearWeaponState();
+            BSFixedString stand("IdleForceDefaultState");
+            if (check.Tries > 1)
+                spdlog::info("Weapon of {:X} hangs in state {}, animation from the start {}", cId, cState, pActor->SendAnimationEvent(&stand));
+        }
+        m_weaponDrawUpdates[cId] = {check.Wanted};
+    }
+
+    for (uint32_t id : toRemove)
+        s_weaponChecks.erase(id);
+    toRemove.clear();
+
     for (auto& [cId, _] : m_weaponDrawUpdates)
     {
         auto& data = m_weaponDrawUpdates[cId];
@@ -2471,7 +3235,11 @@ void CharacterService::ApplyCachedWeaponDraws(const UpdateEvent& acUpdateEvent) 
         }
 
         // It is put away already. Doing it once more would leave it stuck on its way back, and drawing it later wouldn't show.
-        if (data.m_drawWeapon || pActor->actorState.GetWeaponState() != 0)
+        // The same goes for the second pass on one that is out by now or on its way: drawing starts over, the animation has nothing
+        // left to do, and it never counts as drawn. Repaired again every five seconds (10:37, 27/12).
+        const uint32_t cState = pActor->actorState.GetWeaponState();
+        const bool cIsOut = !data.m_isFirstPass && cState >= 1 && cState <= 4;
+        if (data.m_drawWeapon ? !cIsOut : cState != 0)
             pActor->SetWeaponDrawnEx(data.m_drawWeapon);
 
         if (!data.m_isFirstPass)

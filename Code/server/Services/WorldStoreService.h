@@ -55,11 +55,20 @@ struct WorldStoreService
 
     [[nodiscard]] bool IsEnabled() const noexcept;
     [[nodiscard]] bool IsLoggedIn(const Player* apPlayer) const noexcept;
+    // Their favorites hotkeys cast spells at once (Gameplay:sQuickCast)
+    [[nodiscard]] bool IsQuickCaster(const Player* apPlayer) const noexcept;
     // Their game has the server's world and their own character
     [[nodiscard]] bool IsInWorld(const Player* apPlayer) const noexcept;
     // A game that just got the world catches up with quests that are over: what it reports of them isn't news
     [[nodiscard]] bool IsCatchingUp(const Player* apPlayer, const RequestQuestUpdate& acUpdate) noexcept;
+    // Who and what a quest that just started is about, for the other games. The first one to start it decides.
+    [[nodiscard]] Vector<QuestState::Role> AgreeOnRoles(const Player* apPlayer, const RequestQuestUpdate& acUpdate) noexcept;
     [[nodiscard]] std::filesystem::path WorldDir() const noexcept;
+
+    // Something for one player, the way /give does it
+    void GiveOne(Player* apPlayer, const GameId& acForm, const std::string& acName, int32_t aCount = 1) noexcept;
+    // Someone fills a role in a quest that is in the journal now, with something left to do
+    [[nodiscard]] bool IsInQuest(const GameId& acId) const noexcept;
 
     // The server window's /give: "<player or all> <item name or id> [how many]"
     void Give(const std::string& acLine) noexcept;
@@ -83,6 +92,8 @@ struct WorldStoreService
     {
         String Name;
         bool LoggedIn{false};
+        std::chrono::steady_clock::time_point JoinedAt{std::chrono::steady_clock::now()};
+        bool ToldHow{false}; // how to log in through the chat, only for somebody the login window didn't help
         bool WaitingForWorld{false}; // logged in, waits for the holder's fresh upload before downloading
         std::chrono::steady_clock::time_point WaitingSince{};
         std::chrono::steady_clock::time_point DownloadDoneAt{}; // last world sent to them, they load it after
@@ -182,7 +193,9 @@ struct WorldStoreService
         std::map<ConnectionId_t, uint32_t> Sent;
         // Who fills its roles, from the first game to report one. A script that changes it later changes it for everybody.
         std::map<uint16_t, GameId> Roles;
+        std::optional<ConnectionId_t> RolesFrom; // who started it
         std::map<ConnectionId_t, uint32_t> RolesSent;
+        std::map<ConnectionId_t, uint32_t> JournalSent;
     };
     std::map<std::pair<uint32_t, uint32_t>, QuestStates> m_questStates; // by quest id, until it starts over or stops
     QuestRecord* FindQuestRecord(const GameId& acId, std::string& aModName) noexcept;

@@ -251,6 +251,24 @@ void WorldStoreService::Give(const std::string& acLine) noexcept
     }
 }
 
+void WorldStoreService::GiveOne(Player* apPlayer, const GameId& acForm, const std::string& acName, int32_t aCount) noexcept
+{
+    const auto it = m_accounts.find(apPlayer->GetConnectionId());
+    if (it == m_accounts.end() || !it->second.LoggedIn || !it->second.InWorld)
+        return;
+    if (!m_nextGiftId)
+        m_nextGiftId = kGiftBit | static_cast<uint32_t>(std::time(nullptr) & 0x7FFFFFFF);
+    Gift gift{};
+    gift.Id = m_nextGiftId++;
+    gift.Owner = AccountKey(it->second.Name);
+    gift.Form = acForm;
+    gift.Count = aCount;
+    gift.Name = acName;
+    m_gifts.push_back(gift);
+    LogWorldEvent(apPlayer, "give", gift.Form, std::to_string(aCount) + " " + acName);
+    SendGifts(apPlayer);
+}
+
 // The gifts they don't have yet: a new one, or those from just before they dropped out
 void WorldStoreService::SendGifts(Player* apPlayer) noexcept
 {

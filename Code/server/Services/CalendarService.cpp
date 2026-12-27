@@ -11,6 +11,8 @@
 #include <Messages/RequestTimeSkip.h>
 #include <Messages/ServerTimeSettings.h>
 
+#include <sstream>
+
 #include "Game/Player.h"
 
 CalendarService::CalendarService(World& aWorld, entt::dispatcher& aDispatcher)
@@ -26,6 +28,11 @@ void CalendarService::OnUpdate(const UpdateEvent&) noexcept
 {
     if (!m_lastTick)
         m_lastTick = GameServer::Get()->GetTick();
+    if (!m_clockRead)
+    {
+        m_clockRead = true;
+        ReadClock();
+    }
 
     auto now = GameServer::Get()->GetTick();
 
@@ -38,6 +45,47 @@ void CalendarService::OnUpdate(const UpdateEvent&) noexcept
     m_dateTime.Update(delta);
     if (m_daysPassed > 0.0)
         m_daysPassed += m_dateTime.GetDeltaTime(delta) / 24.0;
+    if (now - m_clockAt >= 15000)
+    {
+        m_clockAt = now;
+        WriteClock();
+    }
+}
+
+void CalendarService::ReadClock() noexcept
+{
+    const auto& store = m_world.GetWorldStoreService();
+    std::error_code ec;
+    std::string text;
+    if (!store.IsEnabled() || !std::filesystem::exists(store.WorldDir() / "world.ess", ec) || !WorldFiles::Read(store.WorldDir() / "clock.txt", text))
+        return;
+
+    std::istringstream file(text);
+    double days = 0.0;
+    float time = -1.f;
+    uint32_t day = 0, month = 12, year = 0;
+    if (!(file >> days >> time >> day >> month >> year) || !(days > 0.0 && days < 1000000.0) || !(time >= 0.f && time < 24.f) || day < 1 || month > 11 || year > 9999 || day > DateTime::GetNumberOfDaysByMonthIndex(month))
+    {
+        spdlog::warn("Shared world: clock.txt makes no sense, the first player brings the date");
+        return;
+    }
+    m_daysPassed = days;
+    m_dateTime.m_timeModel.Time = time;
+    m_dateTime.m_timeModel.Day = day;
+    m_dateTime.m_timeModel.Month = month;
+    m_dateTime.m_timeModel.Year = year;
+    m_timeSetFromFirstPlayer = true;
+    m_isClockFromFile = true;
+    spdlog::info("Shared world: the clock goes on at {:.2f} days", days);
+}
+
+void CalendarService::WriteClock() noexcept
+{
+    const auto& store = m_world.GetWorldStoreService();
+    if (m_daysPassed <= 0.0 || !store.IsEnabled())
+        return;
+    const auto& time = m_dateTime.m_timeModel;
+    WorldFiles::Write(store.WorldDir() / "clock.txt", fmt::format("{:.6f} {:.5f} {} {} {}\n", m_daysPassed, time.Time, time.Day, time.Month, time.Year));
 }
 
 void CalendarService::OnPlayerJoin(const PlayerJoinEvent& acEvent) noexcept
@@ -114,7 +162,7 @@ void CalendarService::OnWorldTime(double aDaysPassed, uint32_t aDay, uint32_t aM
         return;
     if (aDaysPassed > m_daysPassed)
     {
-        const bool cFirst = m_daysPassed == 0.0;
+        const bool cFirst = m_daysPassed == 0.0 || (m_isClockFromFile && aDaysPassed - m_daysPassed > 0.5); // or a world from elsewhere, further along than the clock
         spdlog::info("Shared world: {} days old, was {} here", aDaysPassed, m_daysPassed);
         m_daysPassed = aDaysPassed;
         if (cFirst)
@@ -124,6 +172,7 @@ void CalendarService::OnWorldTime(double aDaysPassed, uint32_t aDay, uint32_t aM
             m_dateTime.m_timeModel.Year = aYear;
         }
     }
+    m_isClockFromFile = false;
     SendTimeResync();
 }
 

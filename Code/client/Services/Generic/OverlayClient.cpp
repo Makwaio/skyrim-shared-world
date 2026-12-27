@@ -6,6 +6,7 @@
 #include <Services/OverlayClient.h>
 #include <Services/TransportService.h>
 #include <Services/NpcTalkService.h>
+#include <Services/UpdateService.h>
 #include <Services/WorldActorsService.h>
 
 #include <Messages/SendChatMessageRequest.h>
@@ -106,7 +107,12 @@ void OverlayClient::ProcessConnectMessage(CefRefPtr<CefListValue> aEventArgs)
 
     std::string endpoint = baseIp + ":" + std::to_string(port);
 
-    World::Get().GetRunner().Queue([endpoint] { World::Get().GetTransport().Connect(endpoint); });
+    World::Get().GetRunner().Queue(
+        [endpoint]
+        {
+            if (!World::Get().ctx().at<UpdateService>().IsBusy())
+                World::Get().GetTransport().Connect(endpoint);
+        });
 }
 
 void OverlayClient::ProcessDisconnectMessage()

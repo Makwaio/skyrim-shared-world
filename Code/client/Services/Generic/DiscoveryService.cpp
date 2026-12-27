@@ -211,6 +211,24 @@ void DiscoveryService::VisitForms() noexcept
     static Set<uint32_t> s_previousForms;
     s_previousForms = m_forms;
 
+    // The game can count somebody as nearby although their place isn't loaded, and drops them again a quarter of a second later
+    using Clock = std::chrono::steady_clock;
+    static std::unordered_map<uint32_t, Clock::time_point> s_passing;
+    std::unordered_map<uint32_t, Clock::time_point> passing;
+    const auto cNow = Clock::now();
+    const auto cIsPassing = [&](const TESObjectREFR* apReference)
+    {
+        if (m_forms.count(apReference->formID))
+            return false;
+        const auto* pCell = apReference->GetParentCellEx();
+        if (pCell && pCell->IsAttached())
+            return false;
+        const auto it = s_passing.find(apReference->formID);
+        const auto cSince = it != s_passing.end() ? it->second : cNow;
+        passing[apReference->formID] = cSince;
+        return cNow - cSince < std::chrono::seconds(1);
+    };
+
     const auto visitor = [this](TESObjectREFR* apReference)
     {
         const auto formId = apReference->formID;
@@ -234,12 +252,13 @@ void DiscoveryService::VisitForms() noexcept
         TESObjectREFR* const pRefr = TESObjectREFR::GetByHandle(pProcessLists->highActorHandleArray[i]);
         if (pRefr)
         {
-            if (pRefr->GetNiNode())
+            if (pRefr->GetNiNode() && !cIsPassing(pRefr))
             {
                 visitor(pRefr);
             }
         }
     }
+    s_passing = std::move(passing);
 
     // Not in actor holder
     visitor(PlayerCharacter::Get());

@@ -38,7 +38,7 @@ namespace SharedCharacter
 {
 namespace
 {
-constexpr uint32_t kVersion = 7; // 7: + effects of a home-made poison on a weapon, 6: + followers, 2: + face complexion, 3: + bounties, 4: + carry weight, race made as, favorites, 5: + item names
+constexpr uint32_t kVersion = 8; // 8: + vampires and werewolves, 7: + effects of a home-made poison on a weapon, 6: + followers, 2: + face complexion, 3: + bounties, 4: + carry weight, race made as, favorites, 5: + item names
 
 // Skyrim SE form types: the game keeps one array per type in its data handler, from 0x10, 0x18 bytes apart
 // (quests sit at 0x748 = type 77, factions at 0x118 = type 11, as in TES.h)
@@ -691,6 +691,12 @@ bool IsRaceMenuOpen() noexcept
     return pUI && pUI->GetMenuOpen(BSFixedString("RaceSex Menu"));
 }
 
+bool IsInBeastForm() noexcept
+{
+    const PlayerCharacter* pPlayer = PlayerCharacter::Get();
+    return pPlayer && IsBeastRace(pPlayer->race);
+}
+
 bool CanCapture() noexcept
 {
     PlayerCharacter* pPlayer = PlayerCharacter::Get();
@@ -873,6 +879,27 @@ std::string Capture(World& aWorld) noexcept
     {
         const Actor* pFollower = CurrentFollower(slot);
         w.PutForm(pFollower && !pFollower->IsTemporary() ? pFollower->formID : 0);
+    }
+
+    // v8
+    const OwnNature::State cNature = OwnNature::Capture();
+    w.Put(cNature.VampireStatus);
+    w.Put(cNature.LastFed);
+    w.Put(cNature.TurnsOn);
+    w.Put(static_cast<uint32_t>(cNature.Values.size()));
+    for (const float cValue : cNature.Values)
+        w.Put(cValue);
+    w.Put<uint8_t>(cNature.IsCureRunning);
+    w.Put<uint8_t>(cNature.IsCureCompleted);
+    w.Put(cNature.CureStage);
+    w.Put(static_cast<uint32_t>(cNature.CureDone.size()));
+    for (const uint16_t cStage : cNature.CureDone)
+        w.Put(cStage);
+    w.Put(static_cast<uint32_t>(cNature.CureObjectives.size()));
+    for (const auto& [index, state] : cNature.CureObjectives)
+    {
+        w.Put(index);
+        w.Put(state);
     }
 
     return std::move(w.Out);
@@ -1058,6 +1085,29 @@ bool Parse(World& aWorld, const std::string& acBlob, Data& aOut) noexcept
             follower = r.GetForm();
     }
 
+    if (cVersion >= 8)
+    {
+        aOut.Nature.IsKnown = true;
+        aOut.Nature.VampireStatus = r.Get<int32_t>();
+        aOut.Nature.LastFed = r.Get<float>();
+        aOut.Nature.TurnsOn = r.Get<float>();
+        const uint32_t cNatureValues = r.Get<uint32_t>();
+        for (uint32_t i = 0; i < cNatureValues && !r.Failed && i < 256; ++i)
+            aOut.Nature.Values.push_back(r.Get<float>());
+        aOut.Nature.IsCureRunning = r.Get<uint8_t>() != 0;
+        aOut.Nature.IsCureCompleted = r.Get<uint8_t>() != 0;
+        aOut.Nature.CureStage = r.Get<uint16_t>();
+        const uint32_t cCureDone = r.Get<uint32_t>();
+        for (uint32_t i = 0; i < cCureDone && !r.Failed && i < 256; ++i)
+            aOut.Nature.CureDone.push_back(r.Get<uint16_t>());
+        const uint32_t cCureObjectives = r.Get<uint32_t>();
+        for (uint32_t i = 0; i < cCureObjectives && !r.Failed && i < 256; ++i)
+        {
+            const uint16_t cIndex = r.Get<uint16_t>();
+            aOut.Nature.CureObjectives.push_back({cIndex, r.Get<uint8_t>()});
+        }
+    }
+
     if (r.Failed)
     {
         spdlog::error("Shared world: the stored character is cut short or damaged");
@@ -1214,6 +1264,7 @@ void ApplyState(World& aWorld, const Data& acData) noexcept
         ApplyFavorites(pPlayer, acData);
 
     ApplyBounties(acData);
+    OwnNature::Apply(acData.Nature, [&acData](uint32_t aId) { return std::find(acData.Spells.begin(), acData.Spells.end(), aId) != acData.Spells.end(); });
 
     // Full health, magicka and stamina
     for (uint32_t actorValue : {ActorValueInfo::kHealth, ActorValueInfo::kMagicka, ActorValueInfo::kStamina})
@@ -1404,6 +1455,7 @@ void ResetForNewCharacter(World& aWorld) noexcept
         entry.ExtraWorn = true;
         fresh.Items.Entries.push_back(std::move(entry));
     }
+    fresh.Nature = OwnNature::MakeNone();
     ApplyState(aWorld, fresh);
     ApplyFollowers(fresh);
     FinishNewCharacter(aWorld);
@@ -1468,7 +1520,7 @@ void ListGivenSpells(Vector<uint32_t>& aOut) noexcept
     for (uint32_t i = 0; i < spells.size; ++i)
     {
         TESForm* pForm = reinterpret_cast<TESForm*>(spells.Get(i));
-        if (!pForm || static_cast<uint32_t>(pForm->formType) != kFormTypeSpell)
+        if (!pForm || static_cast<uint32_t>(pForm->formType) != kFormTypeSpell || OwnNature::IsOwnPower(pForm->formID))
             continue;
         const SpellItem* pSpell = reinterpret_cast<const SpellItem*>(pForm);
         // Spells, powers, lesser powers and abilities. Not diseases, poisons and the like.
@@ -1487,7 +1539,7 @@ void ListShouts(Vector<uint32_t>& aOut) noexcept
     auto& shouts = FormsOfType(kFormTypeShout);
     for (uint32_t i = 0; i < shouts.length; ++i)
     {
-        if (shouts.data[i] && HasSpellOrShout(pPlayer, shouts.data[i]))
+        if (shouts.data[i] && !OwnNature::IsOwnPower(shouts.data[i]->formID) && HasSpellOrShout(pPlayer, shouts.data[i]))
             aOut.push_back(shouts.data[i]->formID);
     }
 }
@@ -1574,6 +1626,11 @@ bool GiveReward(uint8_t aKind, uint32_t aFormId, int32_t aCount) noexcept
     TESForm* pForm = TESForm::GetById(aFormId);
     if (!pPlayer || !pForm)
         return false;
+    if (OwnNature::IsOwnPower(aFormId)) // from before these stayed with their owner
+    {
+        spdlog::info("Shared world: {:X} is what a vampire or werewolf can do, not a reward", aFormId);
+        return true;
+    }
 
     switch (aKind)
     {

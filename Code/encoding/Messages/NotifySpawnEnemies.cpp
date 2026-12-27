@@ -17,6 +17,7 @@ void NotifySpawnEnemies::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) co
     {
         member.BaseId.Serialize(aWriter);
         Serialization::WriteVarInt(aWriter, member.Count);
+        Serialization::WriteBool(aWriter, member.OnHorse);
     }
 }
 
@@ -36,6 +37,7 @@ void NotifySpawnEnemies::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) 
         Member member{};
         member.BaseId.Deserialize(aReader);
         member.Count = Serialization::ReadVarInt(aReader) & 0xFF;
+        member.OnHorse = Serialization::ReadBool(aReader);
         Members.push_back(member);
     }
 }

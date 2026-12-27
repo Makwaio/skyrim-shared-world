@@ -77,6 +77,7 @@ struct WorldMarksService
     void UpdatePillars() noexcept;
     void UpdateValues() noexcept;
     void UpdateScripts() noexcept;
+    void UpdateNpcDoors() noexcept;
     [[nodiscard]] bool IsScripted(uint32_t aFormId) const noexcept;
     void UpdateRolled() noexcept;
     void CompareRolled(const Vector<std::pair<uint32_t, uint32_t>>& acLoaded, bool aInterior) noexcept;
@@ -90,6 +91,14 @@ struct WorldMarksService
     std::map<uint32_t, Mark> m_marks;     // form id in this game
     std::map<uint32_t, TimePoint> m_look; // just used by the player: see what became of it
     std::map<uint32_t, bool> m_levers;    // of those, levers and the like: were they pulled before
+    // Doors that people of this game went through. They close them behind them, so it only counts once the door is at rest
+    struct NpcDoor
+    {
+        TimePoint Used{};
+        TimePoint Since{};
+        bool Open{};
+    };
+    std::map<uint32_t, NpcDoor> m_npcDoors;
     std::map<uint32_t, std::vector<std::pair<uint32_t, bool>>> m_before; // the gates and doors around when a button was used, open or not
     std::map<uint32_t, Pillar> m_pillars;
     std::map<uint32_t, uint32_t> m_rolled; // loose things the game picks from a list, and what they are for everyone
@@ -111,6 +120,9 @@ struct WorldMarksService
         TimePoint Since{};
         TimePoint Seen{};
         bool Gate{};
+        bool Moved{};       // since the place loaded
+        uint8_t PoseTries{}; // coffin lids: how often the picture was put right, and when
+        TimePoint PoseAt{};
     };
     std::map<uint32_t, Script> m_scripts;
     std::map<uint32_t, std::pair<std::string, float>> m_scriptsFromServer;

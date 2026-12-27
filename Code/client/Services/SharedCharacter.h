@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Structs/Inventory.h>
+#include <Services/OwnNature.h>
 
 struct World;
 
@@ -90,11 +91,16 @@ struct Data
 
     // v6: who follows them: a person and an animal, 0 for nobody
     uint32_t Followers[2]{};
+
+    // v8: vampire or werewolf, see OwnNature
+    OwnNature::State Nature;
 };
 
 // True when the player is in the game, in their own body and in no menu that changes them
 [[nodiscard]] bool CanCapture() noexcept;
 [[nodiscard]] bool IsLoadingScreenUp() noexcept;
+// A werewolf or vampire lord right now
+[[nodiscard]] bool IsInBeastForm() noexcept;
 [[nodiscard]] bool IsRaceMenuOpen() noexcept;
 
 [[nodiscard]] std::string Capture(World& aWorld) noexcept;

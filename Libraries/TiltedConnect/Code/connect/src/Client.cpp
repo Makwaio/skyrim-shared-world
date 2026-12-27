@@ -132,9 +132,22 @@ namespace TiltedPhoques
 
     bool Client::Connect(const SteamNetworkingIPAddr& acEndpoint) noexcept
     {
-        SteamNetworkingConfigValue_t opt = {};
-        opt.SetPtr(k_ESteamNetworkingConfig_Callback_ConnectionStatusChanged, reinterpret_cast<void*>(&SteamNetConnectionStatusChangedCallback));
-        m_connection = m_pInterface->ConnectByIPAddress(acEndpoint, 1, &opt);
+        // What doesn't fit in the send buffer is dropped, reliable or not, and the default is only 512 KB
+        SteamNetworkingConfigValue_t opt[2] = {};
+        opt[0].SetPtr(k_ESteamNetworkingConfig_Callback_ConnectionStatusChanged, reinterpret_cast<void*>(&SteamNetConnectionStatusChangedCallback));
+        opt[1].SetInt32(k_ESteamNetworkingConfig_SendBufferSize, 8 * 1024 * 1024);
+        // One at a time: the old one would stay open with nobody reading what it receives, and the server would keep sending.
+        // Its clock goes too, a new connection only counts as connected (and says who it is) once the clock runs.
+        if (m_connection != k_HSteamNetConnection_Invalid)
+        {
+            const bool cWasConnected = m_clock.IsSynchronized();
+            m_pInterface->CloseConnection(m_connection, 0, nullptr, false);
+            m_connection = k_HSteamNetConnection_Invalid;
+            m_clock.Reset();
+            if (cWasConnected)
+                OnDisconnected(kAborted);
+        }
+        m_connection = m_pInterface->ConnectByIPAddress(acEndpoint, 2, opt);
 
         return m_connection != k_HSteamNetConnection_Invalid;
     }
@@ -279,6 +292,10 @@ namespace TiltedPhoques
         case k_ESteamNetworkingConnectionState_ClosedByPeer:
         case k_ESteamNetworkingConnectionState_ProblemDetectedLocally:
         {
+            // News about one that was replaced already
+            if (apInfo->m_hConn != m_connection)
+                break;
+
             m_pInterface->CloseConnection(m_connection, 0, nullptr, false);
             m_connection = k_HSteamNetConnection_Invalid;
 

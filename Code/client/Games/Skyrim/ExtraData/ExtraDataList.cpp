@@ -128,6 +128,12 @@ void ExtraDataList::SetHealth(float aHealth) noexcept
     TiltedPhoques::ThisCall(setHealth, this, aHealth);
 }
 
+void ExtraDataList::SetOutfit(const TESForm* apOutfit) noexcept
+{
+    TP_THIS_FUNCTION(TSetOutfitItem, void, ExtraDataList, const TESForm* apOutfit);
+    POINTER_SKYRIMSE(TSetOutfitItem, setOutfitItem, 11647);
+    TiltedPhoques::ThisCall(setOutfitItem, this, apOutfit);
+}
 void ExtraDataList::SetEnchantmentData(EnchantmentItem* apItem, uint16_t aCharge, bool aRemoveOnUnequip) noexcept
 {
     TP_THIS_FUNCTION(TSetEnchantmentData, void, ExtraDataList, EnchantmentItem* apItem, uint16_t aCharge, bool aRemoveOnUnequip);

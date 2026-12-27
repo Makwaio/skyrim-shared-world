@@ -122,6 +122,59 @@ bool SwitchOn(const std::vector<std::string>& acOld, const std::vector<std::stri
     return WriteAll(cPath, result);
 }
 
+// Our own two, before those of the packs. Without them the world of a shared server can't be loaded, and the installer that
+// switches them on is what some antivirus programs block (26/12).
+void SwitchOnOwn()
+{
+    const fs::path cPath = PluginsFile();
+    std::error_code ec;
+    std::string text;
+    if (cPath.empty())
+        return;
+    const bool cExists = ReadAll(cPath, text);
+    if (!cExists && fs::exists(cPath, ec))
+        return; // there, but not readable now
+    std::string missing;
+    for (const std::string name : {"SkyrimTogether.esp", "SkyrimTogetherQuestPatches.esp"})
+    {
+        if (!fs::exists(Data() / name, ec))
+            continue;
+        bool isOn = false;
+        size_t from = 0;
+        while (from < text.size())
+        {
+            const size_t cEnd = std::min(text.find('\n', from), text.size());
+            std::string line = Lower(text.substr(from, cEnd - from));
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
+                line.pop_back();
+            const bool cIsOn = line == "*" + Lower(name);
+            if (cIsOn || line == Lower(name))
+            {
+                isOn = isOn || cIsOn;
+                if (!cIsOn)
+                {
+                    text.erase(from, cEnd - from + (cEnd < text.size() ? 1 : 0));
+                    continue;
+                }
+            }
+            from = cEnd + 1;
+        }
+        if (!isOn)
+            missing += "*" + name + "\r\n";
+    }
+    if (missing.empty())
+        return;
+    // After the remarks at the top
+    size_t at = 0;
+    while (at < text.size() && text[at] == '#')
+        at = std::min(text.find('\n', at), text.size() - 1) + 1;
+    if (at && text[at - 1] != '\n')
+        missing = "\r\n" + missing;
+    text.insert(at, missing);
+    fs::create_directories(cPath.parent_path(), ec);
+    WriteAll(cPath, text);
+}
+
 bool IsPresent(const std::vector<File>& acPresent, const File& acFile)
 {
     const std::string cKey = KeyOf(acFile);
@@ -183,7 +236,7 @@ bool IsAllowed(const std::string& acPath) noexcept
     const size_t cDot = cPath.rfind('.');
     if (cDot == std::string::npos)
         return false;
-    static constexpr const char* kTypes[] = {"esp", "esm", "esl", "bsa", "pex", "psc", "nif", "dds", "hkx", "tri", "wav", "xwm", "fuz", "lip", "swf", "txt", "ini", "json", "xml", "seq", "strings", "dlstrings", "ilstrings"};
+    static constexpr const char* kTypes[] = {"esp", "esm", "esl", "bsa", "pex", "psc", "nif", "dds", "hkx", "tri", "wav", "xwm", "fuz", "lip", "swf", "txt", "ini", "json", "xml", "seq", "btr", "bto", "strings", "dlstrings", "ilstrings"};
     if (std::none_of(std::begin(kTypes), std::end(kTypes), [&](const char* apType) { return cPath.compare(cDot + 1, std::string::npos, apType) == 0; }))
         return false;
     static constexpr const char* kNever[] = {"skyrim.", "skyrim -", "update.", "dawnguard.", "hearthfires.", "dragonborn.", "_resourcepack", "marketplacetextures", "cc", "skyrimtogether"};
@@ -341,6 +394,7 @@ void OnStart() noexcept
         else if (cOld.Number && !IsMissingFiles(cOld))
             SwitchOn(cOld.Plugins, cOld.Plugins);
         fs::remove_all(StageFolder(), ec);
+        SwitchOnOwn();
     }
     catch (const std::exception&)
     {

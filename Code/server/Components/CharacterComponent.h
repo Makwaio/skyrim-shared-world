@@ -87,4 +87,5 @@ struct CharacterComponent
     uint16_t Flags{};
     int32_t PlayerId{};
     GameId SpawnTag{}; // shared world: an enemy the server had added
+    std::optional<uint32_t> RidesOn{}; // the horse under somebody who came on it, by its server id
 };

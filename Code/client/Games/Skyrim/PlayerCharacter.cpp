@@ -7,6 +7,7 @@
 #include <Games/Overrides.h>
 
 #include <Events/InventoryChangeEvent.h>
+#include <Services/NpcTalkService.h>
 #include <Events/BeastFormChangeEvent.h>
 #include <Events/AddExperienceEvent.h>
 #include <Events/SetWaypointEvent.h>
@@ -171,6 +172,8 @@ bool PlayerCharacter::IsSleepingOrWaiting() const noexcept
 
 char TP_MAKE_THISCALL(HookPickUpObject, PlayerCharacter, TESObjectREFR* apObject, int32_t aCount, bool aUnk1, bool aUnk2)
 {
+    World::Get().ctx().at<NpcTalkService>().OnTaking(apObject);
+
     auto& modSystem = World::Get().GetModSystem();
 
     Inventory::Entry item{};

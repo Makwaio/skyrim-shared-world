@@ -3,7 +3,9 @@
 #include <TiltedCore/Buffer.hpp>
 #include <TiltedCore/Serialization.hpp>
 
+#include <limits>
 #include <optional>
+#include <sstream>
 
 #include <glm/vec2.hpp>
 #include <glm/vec3.hpp>
@@ -15,6 +17,7 @@
 
 #include <Messages/ClientMessageFactory.h>
 #include <Messages/ServerMessageFactory.h>
+#include <Structs/CityFloors.h>
 #include <Structs/Vector2_NetQuantize.h>
 
 #include <TiltedCore/Math.hpp>
@@ -427,7 +430,192 @@ TEST_CASE("Packets", "[encoding.packets]")
         sendMessage.Position.y = 5000.f;
         sendMessage.Position.z = -300.f;
         sendMessage.WaitForCombat = true;
-        sendMessage.Members.push_back({GameId(0, 0x3053F), 2});
+        sendMessage.Members.push_back({GameId(0, 0x3053F), 2, true});
+
+        Buffer::Writer writer(&buff);
+        sendMessage.Serialize(writer);
+
+        Buffer::Reader reader(&buff);
+
+        uint64_t trash;
+        reader.ReadBits(trash, 8); // pop opcode
+
+        recvMessage.DeserializeRaw(reader);
+
+        REQUIRE(sendMessage == recvMessage);
+    }
+
+    SECTION("NotifyBattle")
+    {
+        Buffer buff(1000);
+
+        NotifyBattle sendMessage, recvMessage;
+        sendMessage.State = 2;
+        sendMessage.Kind = NotifyBattle::kArgonians;
+        sendMessage.IsHost = true;
+        sendMessage.CityWorld = GameId(0, 0x1A26F);
+        sendMessage.Attackers = 500;
+        sendMessage.AttackersLeft = 499;
+        sendMessage.Defenders = 30;
+        sendMessage.DefendersLeft = 1;
+        sendMessage.Seconds = 3599;
+        sendMessage.Gold = 5550;
+        for (uint8_t i = 0; i < 37; ++i)
+            sendMessage.People.push_back(i % 5);
+        sendMessage.CanChildrenDie = true;
+
+        Buffer::Writer writer(&buff);
+        sendMessage.Serialize(writer);
+
+        Buffer::Reader reader(&buff);
+
+        uint64_t trash;
+        reader.ReadBits(trash, 8); // pop opcode
+
+        recvMessage.DeserializeRaw(reader);
+
+        REQUIRE(sendMessage == recvMessage);
+    }
+
+    SECTION("RequestGamePause")
+    {
+        Buffer buff(8000);
+
+        RequestGamePause sendMessage, recvMessage;
+        sendMessage.IsPaused = true;
+        for (uint32_t i = 0; i < 40; ++i)
+            sendMessage.Idle.push_back(i << 20 | 0x21);
+
+        Buffer::Writer writer(&buff);
+        sendMessage.Serialize(writer);
+
+        Buffer::Reader reader(&buff);
+
+        uint64_t trash;
+        reader.ReadBits(trash, 8); // pop opcode
+
+        recvMessage.DeserializeRaw(reader);
+
+        REQUIRE(sendMessage == recvMessage);
+    }
+    SECTION("MountRequest")
+    {
+        Buffer buff(1000);
+
+        MountRequest sendMessage, recvMessage;
+        sendMessage.Kind = MountRequest::kRides;
+        sendMessage.RiderId = 0x100012;
+        sendMessage.RiderOwnershipEpoch = 3;
+        sendMessage.MountId = 0x100013;
+        sendMessage.MountOwnershipEpoch = 1;
+
+        Buffer::Writer writer(&buff);
+        sendMessage.Serialize(writer);
+
+        Buffer::Reader reader(&buff);
+
+        uint64_t trash;
+        reader.ReadBits(trash, 8); // pop opcode
+
+        recvMessage.DeserializeRaw(reader);
+
+        REQUIRE(sendMessage == recvMessage);
+    }
+
+
+    SECTION("NotifyMount")
+    {
+        Buffer buff(1000);
+
+        NotifyMount sendMessage, recvMessage;
+        sendMessage.Kind = MountRequest::kGotOff;
+        sendMessage.RiderId = 0x100012;
+        sendMessage.MountId = 0x100013;
+
+        Buffer::Writer writer(&buff);
+        sendMessage.Serialize(writer);
+
+        Buffer::Reader reader(&buff);
+
+        uint64_t trash;
+        reader.ReadBits(trash, 8); // pop opcode
+
+        recvMessage.DeserializeRaw(reader);
+
+        REQUIRE(sendMessage == recvMessage);
+    }
+    SECTION("RequestDodge")
+    {
+        Buffer buff(1000);
+
+        RequestDodge sendMessage, recvMessage;
+        sendMessage.Where = RequestDodge::kBack;
+
+        Buffer::Writer writer(&buff);
+        sendMessage.Serialize(writer);
+
+        Buffer::Reader reader(&buff);
+
+        uint64_t trash;
+        reader.ReadBits(trash, 8); // pop opcode
+
+        recvMessage.DeserializeRaw(reader);
+
+        REQUIRE(sendMessage == recvMessage);
+    }
+
+    SECTION("NotifyDodge")
+    {
+        Buffer buff(1000);
+
+        NotifyDodge sendMessage, recvMessage;
+        sendMessage.ActorId = 0x12345;
+        sendMessage.Where = RequestDodge::kRight;
+
+        Buffer::Writer writer(&buff);
+        sendMessage.Serialize(writer);
+
+        Buffer::Reader reader(&buff);
+
+        uint64_t trash;
+        reader.ReadBits(trash, 8); // pop opcode
+
+        recvMessage.DeserializeRaw(reader);
+
+        REQUIRE(sendMessage == recvMessage);
+    }
+
+    SECTION("NotifySettingsChange")
+    {
+        Buffer buff(1000);
+
+        NotifySettingsChange sendMessage, recvMessage;
+        sendMessage.Settings.GoldDropMultiplier = 3;
+        sendMessage.Settings.QuickCastEnabled = true;
+
+        Buffer::Writer writer(&buff);
+        sendMessage.Serialize(writer);
+
+        Buffer::Reader reader(&buff);
+
+        uint64_t trash;
+        reader.ReadBits(trash, 8); // pop opcode
+
+        recvMessage.DeserializeRaw(reader);
+
+        REQUIRE(sendMessage.Settings == recvMessage.Settings);
+        REQUIRE(recvMessage.Settings.QuickCastEnabled);
+        REQUIRE(!recvMessage.Settings.DodgeEnabled);
+    }
+    SECTION("RequestBattle")
+    {
+        Buffer buff(1000);
+
+        RequestBattle sendMessage, recvMessage;
+        sendMessage.What = RequestBattle::kAttack;
+        sendMessage.City = 3;
+        sendMessage.Kind = NotifyBattle::kArgonians;
+        sendMessage.CityWorld = GameId(0, 0x3C);
 
         Buffer::Writer writer(&buff);
         sendMessage.Serialize(writer);
@@ -477,6 +665,8 @@ TEST_CASE("Packets", "[encoding.packets]")
         sendMessage.State.Objectives.push_back({10, 3});
         sendMessage.State.Objectives.push_back({400, 1});
         sendMessage.State.Roles.push_back({33, GameId(0, 0x1B136)});
+        sendMessage.State.Journal = {10, 200, 30};
+        sendMessage.JournalOnly = true;
 
         Buffer::Writer writer(&buff);
         sendMessage.Serialize(writer);
@@ -491,6 +681,55 @@ TEST_CASE("Packets", "[encoding.packets]")
         REQUIRE(sendMessage == recvMessage);
     }
 
+    SECTION("RequestQuestUpdate")
+    {
+        Buffer buff(1000);
+
+        RequestQuestUpdate sendMessage, recvMessage;
+        sendMessage.Id = GameId(0, 0x4E4E1);
+        sendMessage.Stage = 5;
+        sendMessage.Status = RequestQuestUpdate::Started;
+        sendMessage.ClientQuestType = 7;
+        sendMessage.Roles.push_back({9, GameId(0, 0x1B136)});
+        sendMessage.Roles.push_back({10, GameId(0, 0x14)});
+
+        Buffer::Writer writer(&buff);
+        sendMessage.Serialize(writer);
+
+        Buffer::Reader reader(&buff);
+
+        uint64_t trash;
+        reader.ReadBits(trash, 8); // pop opcode
+
+        recvMessage.DeserializeRaw(reader);
+
+        REQUIRE(sendMessage == recvMessage);
+        REQUIRE(recvMessage.Roles.size() == 2);
+    }
+
+    SECTION("NotifyQuestUpdate")
+    {
+        Buffer buff(1000);
+
+        NotifyQuestUpdate sendMessage, recvMessage;
+        sendMessage.Id = GameId(4, 0x3533);
+        sendMessage.Stage = 0;
+        sendMessage.Status = NotifyQuestUpdate::StageUpdate;
+        sendMessage.ClientQuestType = 6;
+        recvMessage.Roles.push_back({1, GameId(0, 1)}); // has to be gone afterwards
+
+        Buffer::Writer writer(&buff);
+        sendMessage.Serialize(writer);
+
+        Buffer::Reader reader(&buff);
+
+        uint64_t trash;
+        reader.ReadBits(trash, 8); // pop opcode
+
+        recvMessage.DeserializeRaw(reader);
+
+        REQUIRE(sendMessage == recvMessage);
+    }
     SECTION("NotifyWorldDrops")
     {
         Buffer buff(1000);
@@ -933,6 +1172,144 @@ TEST_CASE("Packets", "[encoding.packets]")
     }
 }
 
+TEST_CASE("Belongings", "[encoding.inventory]")
+{
+    const auto cItem = [](const uint32_t aId, const int32_t aCount, const bool aWorn = false)
+    {
+        Inventory::Entry entry;
+        entry.BaseId.BaseId = aId;
+        entry.Count = aCount;
+        entry.ExtraWorn = aWorn;
+        return entry;
+    };
+    const auto cAll = [](const Inventory& acInventory, const uint32_t aId, const bool aWornOnly)
+    {
+        int32_t count = 0;
+        for (const auto& entry : acInventory.Entries)
+        {
+            if (entry.BaseId.BaseId == aId && (!aWornOnly || entry.IsWorn()))
+                count += entry.Count;
+        }
+        return count;
+    };
+
+    SECTION("Taken away, whatever it was marked with")
+    {
+        Inventory inventory;
+        inventory.Entries = {cItem(0x1397F, 60, true), cItem(0x1397F, 2), cItem(0xF, 80)};
+        inventory.AddOrRemoveEntry(cItem(0x1397F, -1));
+        REQUIRE(cAll(inventory, 0x1397F, false) == 61);
+        REQUIRE(cAll(inventory, 0x1397F, true) == 60);
+        inventory.AddOrRemoveEntry(cItem(0x1397F, -11));
+        REQUIRE(cAll(inventory, 0x1397F, false) == 50);
+        inventory.AddOrRemoveEntry(cItem(0x1397F, -100, true));
+        REQUIRE(cAll(inventory, 0x1397F, false) == 0);
+        inventory.AddOrRemoveEntry(cItem(0x135B8, -1));
+        REQUIRE(inventory.Entries.size() == 1);
+        for (const auto& entry : inventory.Entries)
+            REQUIRE(entry.Count > 0);
+    }
+
+    SECTION("One of five is on")
+    {
+        Inventory inventory;
+        inventory.Entries = {cItem(0x21615, 5), cItem(0x2150D, 1), cItem(0x1397F, 62)};
+        Inventory worn;
+        worn.Entries = {cItem(0x21615, 1, true), cItem(0x1397F, 62, true)};
+        for (int i = 0; i < 3; ++i)
+        {
+            inventory.UpdateEquipment(worn);
+            REQUIRE(cAll(inventory, 0x21615, false) == 5);
+            REQUIRE(cAll(inventory, 0x21615, true) == 1);
+            REQUIRE(cAll(inventory, 0x2150D, true) == 0);
+            REQUIRE(cAll(inventory, 0x1397F, true) == 62);
+            REQUIRE(inventory.Entries.size() == 4);
+        }
+        inventory.UpdateEquipment({});
+        REQUIRE(cAll(inventory, 0x21615, true) == 0);
+        REQUIRE(cAll(inventory, 0x21615, false) == 5);
+        REQUIRE(inventory.Entries.size() == 3);
+    }
+
+    SECTION("Spare uniforms")
+    {
+        constexpr uint32_t cHelmet = 0x21615, cCuirass = 0x2150D, cBoots = 0x86981, cShield = 0x21514, cSleep = 0x10D2B1, cSteel = 0x13954;
+        const TiltedPhoques::Map<GameId, uint32_t> cOutfit{{GameId(0, cHelmet), 0x1002}, {GameId(0, cCuirass), 0x4}, {GameId(0, cBoots), 0x80}, {GameId(0, cShield), 0x200}};
+        const TiltedPhoques::Map<GameId, uint32_t> cNight{{GameId(0, cSleep), 0x4}};
+        const auto cPlain = [&](const uint32_t aId, const int32_t aCount, const bool aWorn = false)
+        {
+            auto entry = cItem(aId, aCount, aWorn);
+            entry.BaseId.ModId = 0;
+            return entry;
+        };
+        Inventory guard;
+
+        // 37057: six uniforms, two shields, and two steel helmets a player has left
+        guard.Entries = {cPlain(cShield, 2), cPlain(cHelmet, 5), cPlain(cHelmet, 1, true), cPlain(cBoots, 6, true), cPlain(cCuirass, 5), cPlain(cCuirass, 1, true), cPlain(cSleep, 4), cPlain(cSteel, 2)};
+        REQUIRE(guard.TakeOutSpares(cOutfit) == 16);
+        REQUIRE(guard.TakeOutSpares(cNight) == 0);
+        for (const uint32_t cId : {cHelmet, cCuirass, cBoots, cShield})
+            REQUIRE(cAll(guard, cId, false) == 1);
+        for (const uint32_t cId : {cHelmet, cCuirass, cBoots})
+            REQUIRE(cAll(guard, cId, true) == 1);
+        REQUIRE(cAll(guard, cSleep, false) == 4);
+        REQUIRE(cAll(guard, cSteel, false) == 2);
+        REQUIRE(guard.TakeOutSpares(cOutfit) == 0);
+
+        // Something a player left: a helmet like the guard's own, or a helmet and a shield
+        guard.Entries = {cPlain(cHelmet, 2), cPlain(cBoots, 1), cPlain(cCuirass, 1), cPlain(cShield, 1)};
+        REQUIRE(guard.TakeOutSpares(cOutfit) == 0);
+        guard.Entries = {cPlain(cHelmet, 3), cPlain(cBoots, 1), cPlain(cCuirass, 1), cPlain(cShield, 2)};
+        REQUIRE(guard.TakeOutSpares(cOutfit) == 0);
+        REQUIRE(cAll(guard, cHelmet, false) == 3);
+
+        // An improved, a named and a quest item stay, even between spare uniforms
+        auto improved = cPlain(cHelmet, 1);
+        improved.ExtraHealth = 1.5f;
+        auto named = cPlain(cBoots, 1);
+        named.CustomName = "Old boots";
+        auto quest = cPlain(cCuirass, 1);
+        quest.IsQuestItem = true;
+        guard.Entries = {improved, named, quest, cPlain(cHelmet, 3), cPlain(cBoots, 3), cPlain(cCuirass, 3), cPlain(cShield, 3)};
+        guard.TakeOutSpares(cOutfit);
+        for (const auto& cKept : {improved, named, quest})
+            REQUIRE(std::count(guard.Entries.begin(), guard.Entries.end(), cKept) == 1);
+        for (const uint32_t cId : {cHelmet, cCuirass, cBoots, cShield})
+            REQUIRE(cAll(guard, cId, false) >= 1);
+
+        RequestInventorySnapshot sendMessage;
+        sendMessage.ServerId = 0x10042;
+        sendMessage.OwnershipEpoch = 7;
+        sendMessage.CurrentInventory = guard;
+        sendMessage.Spares = 16;
+        Buffer buff(1000);
+        Buffer::Writer writer(&buff);
+        sendMessage.Serialize(writer);
+        Buffer::Reader reader(&buff);
+        const ClientMessageFactory factory;
+        auto pMessage = factory.Extract(reader);
+        REQUIRE(pMessage);
+        REQUIRE(*CastUnique<RequestInventorySnapshot>(std::move(pMessage)) == sendMessage);
+    }
+    SECTION("What's on comes along with a change of clothes")
+    {
+        NotifyEquipmentChanges sendMessage;
+        sendMessage.ServerId = 0x10042;
+        sendMessage.OwnershipEpoch = 7;
+        sendMessage.ItemId.BaseId = 0x21615;
+        sendMessage.Count = 1;
+        sendMessage.CurrentInventory.Entries = {cItem(0x21615, 1, true), cItem(0x2150D, 1, true)};
+
+        Buffer buff(1000);
+        Buffer::Writer writer(&buff);
+        sendMessage.Serialize(writer);
+        Buffer::Reader reader(&buff);
+        const ServerMessageFactory factory;
+        auto pMessage = factory.Extract(reader);
+        REQUIRE(pMessage);
+        REQUIRE(*CastUnique<NotifyEquipmentChanges>(std::move(pMessage)) == sendMessage);
+    }
+}
 TEST_CASE("StringCache", "[encoding.string_cache]")
 {
     SECTION("Messages")
@@ -1006,4 +1383,36 @@ TEST_CASE("Damaged messages", "[encoding.damaged]")
     Factions back;
     back.Deserialize(reader);
     REQUIRE(back == many);
+}
+
+TEST_CASE("City floors", "[encoding.city_floors]")
+{
+    CityFloors floors;
+    // two squares under a terrace at -3000 (the ground is at -3350), the second without a walkway right above it
+    std::istringstream good("CityFloors1 64 130 2\n10 -20 -3350 -3005 0 0 -3000\n11 -20 -3350 -3005 -1 0 -3000\n");
+    REQUIRE(floors.Read(good));
+    REQUIRE(floors.Count() == 2);
+
+    const auto cAbove = floors.WhereFrom(650.f, -1250.f, -3357.f);
+    REQUIRE(cAbove);
+    REQUIRE(cAbove->X == 650.f);
+    REQUIRE(cAbove->Y == -1250.f);
+    REQUIRE(cAbove->Z == -3000.f);
+    const auto cBeside = floors.WhereFrom(710.f, -1250.f, -3357.f);
+    REQUIRE(cBeside);
+    REQUIRE(cBeside->X == 672.f);
+    REQUIRE(cBeside->Y == -1248.f);
+
+    REQUIRE(!floors.WhereFrom(650.f, -1250.f, -3000.f)); // on the terrace
+    REQUIRE(!floors.WhereFrom(650.f, -1250.f, -3080.f)); // on a step of it
+    REQUIRE(!floors.WhereFrom(650.f, -1250.f, -3600.f)); // in a cellar
+    REQUIRE(!floors.WhereFrom(800.f, -1250.f, -3357.f)); // next to it
+    REQUIRE(!floors.WhereFrom(650.f, std::numeric_limits<float>::quiet_NaN(), -3357.f));
+
+    std::istringstream other("something else"), broken("CityFloors1 64 130 2\n10 -20 -3350 -3005 0 0 -3000\n11 -20"), wild("CityFloors1 64 130 1\n10 -20 -3350 -3005 99 0 -3000\n");
+    REQUIRE(!floors.Read(other));
+    REQUIRE(!floors.Read(broken));
+    REQUIRE(floors.Count() == 0);
+    REQUIRE(!floors.Read(wild));
+    REQUIRE(!floors.WhereFrom(650.f, -1250.f, -3357.f));
 }

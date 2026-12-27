@@ -29,7 +29,13 @@
 #include <Services/WorldDropsService.h>
 #include <Services/WorldAreaService.h>
 #include <Services/UpdateService.h>
+#include <Services/DragonbornService.h>
+#include <Services/BattleService.h>
+#include <Services/CityFloorService.h>
+#include <Services/CombatMovesService.h>
+#include <Services/RiderService.h>
 #include <Services/NpcTalkService.h>
+#include <Services/OwnCrimesService.h>
 #include <Services/VoiceService.h>
 
 #include <Events/PreUpdateEvent.h>
@@ -63,6 +69,8 @@ World::World()
     ctx().emplace<PlayerService>(*this, m_dispatcher, m_transport);
     ctx().emplace<StringCacheService>(m_dispatcher);
     ctx().emplace<CombatService>(*this, m_transport, m_dispatcher);
+    ctx().emplace<CombatMovesService>(*this, m_dispatcher, m_transport);
+    ctx().emplace<RiderService>(*this, m_dispatcher, m_transport);
     ctx().emplace<WeatherService>(*this, m_transport, m_dispatcher);
     ctx().emplace<MapService>(*this, m_dispatcher, m_transport);
     ctx().emplace<SharedWorldService>(*this, m_dispatcher, m_transport);
@@ -71,8 +79,12 @@ World::World()
     ctx().emplace<WorldMarksService>(*this, m_dispatcher, m_transport);
     ctx().emplace<WorldDropsService>(*this, m_dispatcher, m_transport);
     ctx().emplace<WorldAreaService>(*this, m_dispatcher, m_transport);
-    ctx().emplace<UpdateService>(m_dispatcher, m_transport);
+    ctx().emplace<UpdateService>(m_dispatcher, m_transport, ctx().at<ImguiService>());
+    ctx().emplace<OwnCrimesService>(*this, m_dispatcher, m_transport);
     ctx().emplace<NpcTalkService>(*this, m_dispatcher, m_transport, ctx().at<ImguiService>());
+    ctx().emplace<DragonbornService>(*this, m_dispatcher, m_transport);
+    ctx().emplace<BattleService>(*this, m_dispatcher, m_transport, ctx().at<ImguiService>());
+    ctx().emplace<CityFloorService>(*this, m_dispatcher);
     ctx().emplace<VoiceService>(*this, m_dispatcher, m_transport, ctx().at<ImguiService>());
 
     BehaviorVar::Get()->Init();

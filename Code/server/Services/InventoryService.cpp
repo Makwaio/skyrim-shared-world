@@ -3,6 +3,7 @@
 #include <Components.h>
 #include <World.h>
 #include <GameServer.h>
+#include <Services/WorldStoreService.h>
 
 #include <Messages/NotifyObjectInventoryChanges.h>
 #include <Messages/RequestInventoryChanges.h>
@@ -18,6 +19,29 @@
 namespace
 {
 Console::Setting bEnableItemDrops{"Gameplay:bEnableItemDrops", "(Experimental) Syncs dropped items by players", false};
+
+// Which pieces of a uniform went from whom, in one line, to check it and to give something back if it was wrong
+void WriteDownSpares(World& aWorld, const entt::entity acEntity, const Inventory& acBefore, const Inventory& acAfter, const uint32_t aSpares) noexcept
+{
+    const auto cName = [&aWorld](const uint32_t aModId, const uint32_t aBaseId)
+    {
+        std::string mod;
+        return WorldFiles::ModIdToName(aWorld, aModId, mod) ? fmt::format("{}|{:X}", mod, aBaseId) : fmt::format("{:X}|{:X}", aModId, aBaseId);
+    };
+    std::map<std::pair<uint32_t, uint32_t>, std::pair<int32_t, int32_t>> counts;
+    for (const auto& entry : acBefore.Entries)
+        counts[{entry.BaseId.ModId, entry.BaseId.BaseId}].first += entry.Count;
+    for (const auto& entry : acAfter.Entries)
+        counts[{entry.BaseId.ModId, entry.BaseId.BaseId}].second += entry.Count;
+    std::string changes;
+    for (const auto& [id, count] : counts)
+    {
+        if (count.first != count.second)
+            changes += fmt::format("{}{} from {} to {}", changes.empty() ? "" : ", ", cName(id.first, id.second), count.first, count.second);
+    }
+    const auto* pForm = aWorld.try_get<FormIdComponent>(acEntity);
+    spdlog::info("Spare uniform: {} had {} pieces too many: {}", pForm && pForm->Id ? cName(pForm->Id.ModId, pForm->Id.BaseId) : fmt::format("number {:X}", entt::to_integral(acEntity)), aSpares, changes);
+}
 }
 
 InventoryService::InventoryService(World& aWorld, entt::dispatcher& aDispatcher)
@@ -125,6 +149,8 @@ void InventoryService::OnInventorySnapshot(const PacketEvent<RequestInventorySna
         return;
     }
 
+    if (message.Spares)
+        WriteDownSpares(m_world, *it, view.get<InventoryComponent>(*it).Content, message.CurrentInventory, message.Spares);
     view.get<InventoryComponent>(*it).Content = message.CurrentInventory;
 
     NotifyInventorySnapshot notify;
@@ -179,6 +205,7 @@ void InventoryService::OnEquipmentChanges(const PacketEvent<RequestEquipmentChan
     notify.Unequip = message.Unequip;
     notify.IsSpell = message.IsSpell;
     notify.IsShout = message.IsShout;
+    notify.CurrentInventory = message.CurrentInventory;
 
     const entt::entity cOrigin = static_cast<entt::entity>(message.ServerId);
     if (!GameServer::Get()->SendToPlayersInRange(notify, cOrigin, acMessage.GetSender()))

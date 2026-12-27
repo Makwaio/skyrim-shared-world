@@ -1,3 +1,4 @@
+#include <Interface/LootWindow.h>
 #include <Services/InventoryService.h>
 
 #include <Messages/RequestObjectInventoryChanges.h>
@@ -218,11 +219,15 @@ void InventoryService::OnNotifyEquipmentChanges(const NotifyEquipmentChanges& ac
     }
 
     if (auto* pExpected = m_world.try_get<RemoteInventoryComponent>(*entity))
-        pExpected->WornKnown = false;
+    {
+        pExpected->Content.UpdateEquipment(acMessage.CurrentInventory);
+        pExpected->CheckAt = std::max(pExpected->CheckAt, std::chrono::steady_clock::now() + 2s); // often several in a row
+    }
 
     // Equipping before the 3D loads would be undone by the spawn request's inventory
     if (auto* pWaitingFor3D = m_world.try_get<WaitingFor3D>(*entity))
     {
+        pWaitingFor3D->SpawnRequest.InventoryContent.UpdateEquipment(acMessage.CurrentInventory);
         pWaitingFor3D->PendingEquipmentChanges.push_back(acMessage);
         return;
     }
@@ -344,12 +349,18 @@ void InventoryService::ApplyRemoteInventory(World& aWorld, const entt::entity aE
 
     const auto* pFormIdComponent = aWorld.try_get<FormIdComponent>(aEntity);
     Actor* pActor = pFormIdComponent ? Cast<Actor>(TESForm::GetById(pFormIdComponent->Id)) : nullptr;
-    if (!pActor || !pActor->GetNiNode())
+    // With a loot window open it waits: what's expected is checked again until it's right
+    if (!pActor || !pActor->GetNiNode() || IsLootWindowOpen())
         return;
 
     const Inventory currentInventory = pActor->GetActorInventory();
     if (currentInventory.Entries != acInventory.Entries || currentInventory.CurrentMagicEquipment != acInventory.CurrentMagicEquipment)
-        pActor->SetActorInventory(acInventory);
+    {
+        if (pActor->GetExtension()->IsPlayer())
+            pActor->SetActorInventory(acInventory);
+        else
+            pActor->CorrectInventory(acInventory);
+    }
 }
 
 void InventoryService::OnNotifyDrawWeapon(const NotifyDrawWeapon& acMessage) noexcept
@@ -360,6 +371,12 @@ void InventoryService::OnNotifyDrawWeapon(const NotifyDrawWeapon& acMessage) noe
 void InventoryService::CheckDrawnWeapons() noexcept
 {
     const auto cNow = std::chrono::steady_clock::now();
+    if (const UI* pUI = UI::Get(); pUI && pUI->IsGamePaused()) // nobody can draw one before it goes on
+    {
+        for (auto it = m_drawnWeapons.begin(); it != m_drawnWeapons.end(); ++it)
+            it.value().CheckAt = cNow + 2s;
+        return;
+    }
     for (auto it = m_drawnWeapons.begin(); it != m_drawnWeapons.end();)
     {
         auto& weapon = it.value();

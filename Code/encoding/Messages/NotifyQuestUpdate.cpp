@@ -8,6 +8,7 @@ void NotifyQuestUpdate::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) con
     aWriter.WriteBits(Stage, 16);
     aWriter.WriteBits(Status, 8);
     aWriter.WriteBits(ClientQuestType, 8);
+    QuestState::SerializeRoles(aWriter, Roles);
 }
 
 void NotifyQuestUpdate::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
@@ -24,4 +25,6 @@ void NotifyQuestUpdate::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) n
 
     aReader.ReadBits(tmp, 8);
     ClientQuestType = tmp & 0xFF;
+
+    QuestState::DeserializeRoles(aReader, Roles);
 }

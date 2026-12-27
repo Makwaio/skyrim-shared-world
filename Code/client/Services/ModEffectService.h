@@ -26,6 +26,8 @@ struct ModEffectService
 
     // Only in this game, the others aren't told
     static void PlayHere(TESForm* apVisualEffect, Actor* apActor, bool aStart) noexcept;
+    // This player's own animation, weapon away first and the others see it too. On the main thread
+    void PlayOnMe(const char* apEvent) noexcept;
     // From the hooks, on a script thread. False: another game's actor already got this one from its owner.
     bool OnPlayed(uint32_t aActorId, uint8_t aWhat, uint32_t aFormId, const char* apEvent, float aTime) noexcept;
     // From the hook, on a script thread. The game loses track of a weapon that is out when such an animation starts: it could

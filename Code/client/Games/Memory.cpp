@@ -1,10 +1,13 @@
 #include <TiltedOnlinePCH.h>
 
 #include <Games/Memory.h>
+#include <Games/MemoryGuard.h>
 #include <Games/References.h>
 
 #include <TiltedCore/MimallocAllocator.hpp>
 #include <mimalloc.h>
+
+#include <intrin.h>
 
 #pragma optimize("", off)
 
@@ -35,7 +38,9 @@ void* TP_MAKE_THISCALL(HookFormAllocate, GameHeap, size_t aSize, size_t aAlignme
     default: break;
     }
 
-    auto* pPointer = TiltedPhoques::ThisCall(RealFormAllocate, apThis, aSize, aAlignment, aAligned);
+    void* pPointer = MemoryGuard::Allocate(aSize, aAlignment, aAligned);
+    if (!pPointer)
+        pPointer = TiltedPhoques::ThisCall(RealFormAllocate, apThis, aSize, aAlignment, aAligned);
 
     if (!pPointer)
         return nullptr;
@@ -57,6 +62,13 @@ void* TP_MAKE_THISCALL(HookFormAllocate, GameHeap, size_t aSize, size_t aAlignme
     return pPointer;
 }
 
+void TP_MAKE_THISCALL(HookFormFree, GameHeap, void* apPtr, bool aAligned)
+{
+    if (apPtr && MemoryGuard::Free(apPtr, _ReturnAddress()))
+        return;
+    TiltedPhoques::ThisCall(RealFormFree, apThis, apPtr, aAligned);
+}
+
 void* Memory::Allocate(const size_t aSize) noexcept
 {
     return TiltedPhoques::ThisCall(HookFormAllocate, GameHeap::Get(), aSize, 0, false);
@@ -64,7 +76,7 @@ void* Memory::Allocate(const size_t aSize) noexcept
 
 void Memory::Free(void* apData) noexcept
 {
-    TiltedPhoques::ThisCall(RealFormFree, GameHeap::Get(), apData, false);
+    TiltedPhoques::ThisCall(HookFormFree, GameHeap::Get(), apData, false);
 }
 
 static bool IsFormAllocateReplacedByEF(TFormAllocate** appOutEngineFixesAlloc) noexcept
@@ -162,7 +174,9 @@ static TiltedPhoques::Initializer s_memoryHooks(
         TP_HOOK_IAT(_aligned_malloc, cModuleName);
         TP_HOOK_IAT(_aligned_free, cModuleName);
 
+        MemoryGuard::Init();
         TP_HOOK(&RealFormAllocate, HookFormAllocate);
+        TP_HOOK(&RealFormFree, HookFormFree);
     });
 
 using T_initterm_e = decltype(&_initterm_e);

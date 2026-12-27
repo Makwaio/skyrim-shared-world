@@ -3,6 +3,7 @@
 #include <Services/ActorValueService.h>
 #include <World.h>
 #include <Forms/ActorValueInfo.h>
+#include <Services/PapyrusService.h>
 #include <Games/References.h>
 #include <Components.h>
 #include <Systems/OwnershipSystem.h>
@@ -40,6 +41,75 @@ ActorValueService::ActorValueService(World& aWorld, entt::dispatcher& aDispatche
     m_dispatcher.sink<NotifyDeathStateChange>().connect<&ActorValueService::OnDeathStateChange>(this);
 }
 
+namespace
+{
+// Health of others goes by the hits both games see. A hit that did nothing to its owner (just back up, a moment of not being
+// hurt) or that got lost left it wrong until they were hurt again. The owner's own number wins once no hit is on its way.
+struct OwnersHealth
+{
+    float Value{};
+    bool IsKnown{};
+    float PutTo{}; // what it was put right to the last time
+    std::chrono::steady_clock::time_point LastHit{};
+};
+TiltedPhoques::Map<uint32_t, OwnersHealth> s_ownersHealth; // By server id
+constexpr auto cQuietAfterHit = 3s;
+
+void RememberHit(const uint32_t aServerId, const float aDelta) noexcept
+{
+    if (aDelta <= -1.f)
+    {
+        auto& health = s_ownersHealth[aServerId];
+        health.LastHit = std::chrono::steady_clock::now();
+        health.PutTo = 0.f;
+    }
+}
+
+void MatchOwnersHealth() noexcept
+{
+    const auto cNow = std::chrono::steady_clock::now();
+    std::vector<uint32_t> gone;
+
+    for (auto& [cId, _] : s_ownersHealth)
+    {
+        auto& health = s_ownersHealth[cId];
+        if (cNow - health.LastHit < cQuietAfterHit)
+            continue;
+
+        Actor* pActor = Utils::GetByServerId<Actor>(cId);
+        // Ours now, or not here anymore: the next owner tells again
+        if (!pActor || !pActor->GetExtension()->IsRemote())
+        {
+            gone.push_back(cId);
+            continue;
+        }
+
+        if (!health.IsKnown || health.Value <= 0.f || pActor->IsDead())
+            continue;
+
+        const float cHere = pActor->GetActorValue(ActorValueInfo::kHealth);
+        if (std::abs(cHere - health.Value) <= 1.f)
+        {
+            health.PutTo = 0.f;
+            continue;
+        }
+
+        if (std::abs(cHere - health.Value) > 20.f)
+            spdlog::info("Health of {:X} is {:.0f} in its owner's game and {:.0f} here, putting it right", pActor->formID, health.Value, cHere);
+        // Healing goes up to the most they can have here and no further. When it did nothing the last time, that most is lower than in
+        // their owner's game (an effect this game hasn't got, or one that was never taken back), so that's what has to go up.
+        const bool cIsFull = health.PutTo > 0.f && cHere < health.PutTo - 1.f && cHere < health.Value;
+        if (cIsFull)
+            spdlog::info("Health of {:X} doesn't get past {:.0f} here, more room for it", pActor->formID, cHere);
+        pActor->ForceActorValue(cIsFull ? ActorValueOwner::ForceMode::TEMPORARY : ActorValueOwner::ForceMode::DAMAGE, ActorValueInfo::kHealth, health.Value);
+        health.PutTo = health.Value;
+    }
+
+    for (const uint32_t cId : gone)
+        s_ownersHealth.erase(cId);
+}
+} // namespace
+
 void ActorValueService::CreateActorValuesComponent(const entt::entity aEntity, Actor* apActor) noexcept
 {
     auto& actorValuesComponent = m_world.emplace_or_replace<ActorValuesComponent>(aEntity);
@@ -71,6 +141,8 @@ void ActorValueService::OnDisconnected(const DisconnectedEvent& acEvent) noexcep
 {
     // TODO: this crashes sometimes, no clue why
     m_world.clear<ActorValuesComponent>();
+    s_ownersHealth.clear();
+    m_oddDeaths.clear();
 }
 
 void ActorValueService::OnActorRemoved(const ActorRemovedEvent& acEvent) noexcept
@@ -190,6 +262,7 @@ void ActorValueService::OnHealthChange(const HealthChangeEvent& acEvent) noexcep
     }
 
     uint32_t serverId = serverIdRes.value();
+    RememberHit(serverId, acEvent.DeltaHealth);
 
     if (acEvent.DeltaHealth > -1.0f && acEvent.DeltaHealth < 1.0f)
     {
@@ -270,10 +343,88 @@ void ActorValueService::RunDeathStateUpdates() noexcept
             requestChange.Id = localComponent.Id;
             requestChange.OwnershipEpoch = localComponent.OwnershipEpoch;
             requestChange.IsDead = isDead;
+            PAPYRUS_FUNCTION(Actor*, Actor, GetKiller);
+            if (const Actor* pKiller = isDead ? s_pGetKiller(pActor) : nullptr)
+            {
+                const auto killers = m_world.view<FormIdComponent>(entt::exclude<ObjectComponent>);
+                const auto killer = std::find_if(killers.begin(), killers.end(), [&](auto aEntity) { return killers.get<FormIdComponent>(aEntity).Id == pKiller->formID; });
+                if (killer != killers.end())
+                    requestChange.KillerId = Utils::GetServerId(*killer).value_or(0);
+            }
 
             m_transport.Send(requestChange);
         }
     }
+
+    MatchOwnersDeaths();
+}
+
+void ActorValueService::MatchOwnersDeaths() noexcept
+{
+    using namespace std::chrono_literals;
+    // Longer than the owner takes to tell of a death, and than one of ours takes to get there and back
+    constexpr auto cUntilDead = 1s, cUntilUp = 4s, cBetween = 8s;
+    constexpr uint32_t cTries = 3;
+
+    const auto cNow = std::chrono::steady_clock::now();
+    std::set<uint32_t> odd;
+
+    const auto view = m_world.view<FormIdComponent, RemoteComponent>(entt::exclude<ObjectComponent, PlayerComponent, WaitingFor3D>);
+    for (const auto entity : view)
+    {
+        const auto& remote = view.get<RemoteComponent>(entity);
+        Actor* const pActor = Cast<Actor>(TESForm::GetById(view.get<FormIdComponent>(entity).Id));
+        if (!pActor || !pActor->GetNiNode() || pActor->IsDeleted() || pActor->IsDisabled() || pActor->GetExtension()->IsPlayer() || !pActor->GetExtension()->IsRemote())
+            continue;
+        const bool cIsDead = pActor->IsDead();
+        if (cIsDead == remote.IsDead)
+            continue;
+
+        odd.insert(remote.Id);
+        auto& death = m_oddDeaths.try_emplace(remote.Id, OddDeath{cNow}).first->second;
+        const auto cSince = cNow - death.Since;
+
+        if (!cIsDead)
+        {
+            if (cSince < cUntilDead || cNow < death.Next || death.Tries >= cTries)
+                continue;
+            ++death.Tries;
+            death.Next = cNow + cBetween;
+            spdlog::info("{:X} is dead in its owner's game and not here, putting it right (try {})", pActor->formID, death.Tries);
+            pActor->Kill();
+            continue;
+        }
+
+        // The one we killed here had more health left over there than here. They die there too, unless a quest needs them.
+        PAPYRUS_FUNCTION(Actor*, Actor, GetKiller);
+        if (death.Told < 2 && cSince >= 500ms * (1 + 2 * death.Told) && s_pGetKiller(pActor) == PlayerCharacter::Get())
+        {
+            ++death.Told;
+            const auto cHealth = s_ownersHealth.find(remote.Id);
+            const float cLeft = cHealth != s_ownersHealth.end() && cHealth->second.IsKnown ? cHealth->second.Value : pActor->GetActorPermanentValue(ActorValueInfo::kHealth);
+            RequestHealthChangeBroadcast request;
+            request.Id = remote.Id;
+            request.DeltaHealth = -(std::max(cLeft, 0.f) + 10.f);
+            m_transport.Send(request);
+            spdlog::info("{:X} was killed by this player and lives in its owner's game, telling it ({:.0f} health left there)", pActor->formID, cLeft);
+        }
+
+        if (cSince < cUntilUp || cNow < death.Next || death.Tries >= cTries)
+            continue;
+        ++death.Tries;
+        death.Next = cNow + cBetween;
+        spdlog::info("{:X} is alive in its owner's game and dead here, getting it up (try {})", pActor->formID, death.Tries);
+        pActor->GetUp();
+    }
+
+    // Tries are only forgotten after a while: whoever something else kills again each time would go up and down for ever
+    std::erase_if(m_oddDeaths, [&](const auto& acEntry) { return !odd.contains(acEntry.first) && cNow > acEntry.second.Next + 60s; });
+    for (auto& [id, death] : m_oddDeaths)
+        if (!odd.contains(id))
+        {
+            death.Since = cNow;
+            death.Told = 0;
+        }
 }
 
 void ActorValueService::RunActorValuesUpdates() noexcept
@@ -288,6 +439,7 @@ void ActorValueService::RunActorValuesUpdates() noexcept
     lastSendTimePoint = now;
 
     BroadcastActorValues();
+    MatchOwnersHealth();
 }
 
 void ActorValueService::OnHealthChangeBroadcast(const NotifyHealthChangeBroadcast& acMessage) const noexcept
@@ -299,15 +451,19 @@ void ActorValueService::OnHealthChangeBroadcast(const NotifyHealthChangeBroadcas
         return;
     }
 
+    RememberHit(acMessage.Id, acMessage.DeltaHealth);
+
     const float newHealth = pActor->GetActorValue(ActorValueInfo::kHealth) + acMessage.DeltaHealth;
     pActor->ForceActorValue(ActorValueOwner::ForceMode::DAMAGE, ActorValueInfo::kHealth, newHealth);
 
     const float health = pActor->GetActorValue(ActorValueInfo::kHealth);
-    if (!pActor->IsDead() && health <= 0.f)
+    if (!pActor->IsDead() && health <= 0.f && acMessage.DeltaHealth < 0.f)
     {
         ActorExtension* pExtension = pActor->GetExtension();
-        // Players should never be killed
-        if (!pExtension->IsPlayer())
+        // Players should never be killed, and whoever a quest needs only goes down. Whoever another game looks after dies when that game
+        // says so, a quarter of a second later at most: there they may only go down (nobody but a player can kill a follower), or have
+        // more health left than here. They lay dead in this game then and went on fighting in the other.
+        if (!pExtension->IsPlayer() && !pActor->IsEssential() && !pExtension->IsRemote())
             pActor->Kill();
     }
 
@@ -332,6 +488,13 @@ void ActorValueService::OnActorValueChanges(const NotifyActorValueChanges& acMes
 
     for (const auto& [key, value] : acMessage.Values)
     {
+        if (key == ActorValueInfo::kHealth)
+        {
+            auto& health = s_ownersHealth[acMessage.Id];
+            health.Value = value;
+            health.IsKnown = true;
+        }
+
         // Syncing dragon souls triggers "Dragon soul collected" event
         if (key == ActorValueInfo::kDragonSouls || key == ActorValueInfo::kHealth)
             continue;
@@ -376,9 +539,25 @@ void ActorValueService::OnActorMaxValueChanges(const NotifyActorMaxValueChanges&
 void ActorValueService::OnDeathStateChange(const NotifyDeathStateChange& acMessage) const noexcept
 {
     const auto entity = OwnershipSystem::AcceptRemoteUpdate(m_world, acMessage.Id, acMessage.OwnershipEpoch);
+    if (entity)
+    {
+        if (auto* pRemote = m_world.try_get<RemoteComponent>(*entity))
+            pRemote->IsDead = acMessage.IsDead;
+
+        // Whoever is still being built becomes what their spawn message says once they stand there, and that was written before they died
+        if (auto* pWaitingFor3D = m_world.try_get<WaitingFor3D>(*entity); pWaitingFor3D && !pWaitingFor3D->SpawnRequest.IsPlayer)
+        {
+            pWaitingFor3D->SpawnRequest.IsDead = acMessage.IsDead;
+            spdlog::info("Death state {} for server id {:X} came while they were being built, kept for later", acMessage.IsDead, acMessage.Id);
+        }
+    }
+
     const auto* pFormIdComponent = entity ? m_world.try_get<FormIdComponent>(*entity) : nullptr;
     if (!pFormIdComponent)
     {
+        if (entity)
+            return;
+
         const auto cEntity = Utils::FindEntityByServerId(acMessage.Id);
         spdlog::info(
             "Dropped death state {} for server id {:X} at epoch {}, entity found: {}, has form id: {}, waiting for 3D: {}", acMessage.IsDead, acMessage.Id, acMessage.OwnershipEpoch,

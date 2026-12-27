@@ -46,6 +46,8 @@ struct SharedMapService
         std::string Name;
         uint32_t MapWorldId{};
         NiPoint3 Position{};
+        bool IsDragonborn{};
+        bool IsDangerous{};
     };
 
     void BuildTables() noexcept;

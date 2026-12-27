@@ -43,6 +43,8 @@ public:
 
     bool GetMenuOpen(const BSFixedString& acName) const;
     bool IsUnpausedMenuOpen() const;
+    // A menu is open that makes the game stand still
+    bool IsGamePaused() const;
     void CloseAllMenus();
     void DebugLogAllMenus();
 

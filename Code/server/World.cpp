@@ -17,7 +17,9 @@
 #include <Services/MapService.h>
 #include <Services/WorldStoreService.h>
 #include <Services/WorldMemoryService.h>
+#include <Services/DragonbornService.h>
 #include <Services/NpcTalkService.h>
+#include <Services/BattleService.h>
 
 #include <es_loader/ESLoader.h>
 
@@ -43,6 +45,8 @@ World::World()
     ctx().emplace<WorldStoreService>(*this, m_dispatcher);
     ctx().emplace<WorldMemoryService>(*this, m_dispatcher);
     ctx().emplace<NpcTalkService>(*this, m_dispatcher);
+    ctx().emplace<DragonbornService>(*this, m_dispatcher);
+    ctx().emplace<BattleService>(*this, m_dispatcher);
 
     ESLoader::ESLoader loader;
     // emplace loaded mods into modscomponent.

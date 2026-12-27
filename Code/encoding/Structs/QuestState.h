@@ -33,12 +33,17 @@ struct QuestState
     TiltedPhoques::Vector<uint16_t> Stages{};
     TiltedPhoques::Vector<Objective> Objectives{};
     TiltedPhoques::Vector<Role> Roles{};
+    // The stages whose lines are in this game's journal, the last one is what the player reads
+    TiltedPhoques::Vector<uint16_t> Journal{};
 
     bool operator==(const QuestState& acRhs) const noexcept
     {
-        return Id == acRhs.Id && QuestType == acRhs.QuestType && Running == acRhs.Running && Completed == acRhs.Completed && Stages == acRhs.Stages && Objectives == acRhs.Objectives && Roles == acRhs.Roles;
+        return Id == acRhs.Id && QuestType == acRhs.QuestType && Running == acRhs.Running && Completed == acRhs.Completed && Stages == acRhs.Stages && Objectives == acRhs.Objectives && Roles == acRhs.Roles && Journal == acRhs.Journal;
     }
 
     void Serialize(TiltedPhoques::Buffer::Writer& aWriter) const noexcept;
     void Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept;
+
+    static void SerializeRoles(TiltedPhoques::Buffer::Writer& aWriter, const TiltedPhoques::Vector<Role>& acRoles) noexcept;
+    static void DeserializeRoles(TiltedPhoques::Buffer::Reader& aReader, TiltedPhoques::Vector<Role>& aRoles) noexcept;
 };

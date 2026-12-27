@@ -36,6 +36,8 @@ public:
     TDate GetDate() const noexcept;
 
     [[nodiscard]] float GetDays() const noexcept { return m_dateTime.GetTimeInDays(); }
+    // Whether that is the shared world's date yet: the server starts with one of its own
+    [[nodiscard]] bool HasDate() const noexcept { return m_daysPassed > 0.0; }
     float GetTimeScale() const noexcept { return m_dateTime.m_timeModel.TimeScale; }
     bool SetTimeScale(float aScale) noexcept;
     // Shared world: a player has loaded it. The one furthest along is right, it only goes forward.
@@ -48,10 +50,16 @@ private:
     void OnTimeSkipRequest(const PacketEvent<RequestTimeSkip>&) noexcept;
     void UpdateTimeSkip() noexcept;
     void SendTimeResync() noexcept;
+    // Shared world: the clock goes on where the server stopped, and not where the last player saved
+    void ReadClock() noexcept;
+    void WriteClock() noexcept;
 
     DateTime m_dateTime;
     uint64_t m_lastTick = 0;
     double m_daysPassed = 0.0;
+    uint64_t m_clockAt = 0;
+    bool m_clockRead = false;
+    bool m_isClockFromFile = false; // and no player has brought their world yet
     bool m_timeSetFromFirstPlayer = false;
     TiltedPhoques::Map<Player*, float> m_timeSkipRequests;
 

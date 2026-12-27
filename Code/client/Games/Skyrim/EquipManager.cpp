@@ -12,6 +12,7 @@
 #include <AI/AIProcess.h>
 #include <Games/Skyrim/Misc/MiddleProcess.h>
 #include <DefaultObjectManager.h>
+#include <Games/Skyrim/BelongingsAtOnce.h>
 
 struct BGSEquipSlot : TESForm
 {
@@ -171,6 +172,7 @@ void* TP_MAKE_THISCALL(EquipHook, EquipManager, Actor* apActor, TESForm* apItem,
 
     ScopedUnequipOverride _;
 
+    const BelongingsAtOnce cAtOnce(apActor, apItem, "putting on");
     return TiltedPhoques::ThisCall(RealEquip, apThis, apActor, apItem, apData);
 }
 
@@ -204,6 +206,7 @@ void* TP_MAKE_THISCALL(UnEquipHook, EquipManager, Actor* apActor, TESForm* apIte
 
     spdlog::debug("UnEquipHook, actor: {:X}", apActor->formID);
 
+    const BelongingsAtOnce cAtOnce(apActor, apItem, "taking off");
     return TiltedPhoques::ThisCall(RealUnEquip, apThis, apActor, apItem, apData);
 }
 

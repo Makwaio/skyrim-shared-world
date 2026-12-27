@@ -28,6 +28,7 @@ struct ExtraDataList
     void SetWorn(bool aWornLeft) noexcept;
     void SetPoison(AlchemyItem* apItem, uint32_t aCount) noexcept;
     void SetHealth(float aHealth) noexcept;
+    void SetOutfit(const TESForm* apOutfit) noexcept; // "this piece is from that outfit"
     void SetEnchantmentData(EnchantmentItem* apItem, uint16_t aCharge, bool aRemoveOnUnequip) noexcept;
 
     [[nodiscard]] bool HasQuestObjectAlias() noexcept;

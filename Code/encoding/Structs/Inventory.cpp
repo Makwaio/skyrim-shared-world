@@ -161,6 +161,33 @@ int32_t Inventory::GetEntryCountById(GameId& aItemId) const noexcept
 // TODO: unit testing
 void Inventory::AddOrRemoveEntry(const Entry& acEntry) noexcept
 {
+    // Taken away: the very same ones first, then plain ones, then whatever there is of it. One that wasn't found used to go in with
+    // a count below zero, and from then on nobody could ever carry what the list said.
+    if (acEntry.Count < 0)
+    {
+        int64_t left = -static_cast<int64_t>(acEntry.Count);
+        const auto cTake = [&](auto&& aFits)
+        {
+            for (auto it = Entries.begin(); it != Entries.end() && left > 0;)
+            {
+                if (it->Count > 0 && !aFits(*it))
+                {
+                    ++it;
+                    continue;
+                }
+                const int64_t cGone = std::min<int64_t>(left, std::max(0, it->Count));
+                it->Count -= static_cast<int32_t>(cGone);
+                left -= cGone;
+                it = it->Count <= 0 ? Entries.erase(it) : it + 1;
+            }
+        };
+        cTake([&](const Entry& acThere) { return acThere.CanBeMerged(acEntry); });
+        cTake([&](const Entry& acThere) { return acThere.IsSameItem(acEntry) && !acThere.ContainsExtraData(); });
+        cTake([&](const Entry& acThere) { return acThere.IsSameItem(acEntry) && !acThere.IsQuestItem && !acThere.IsWorn(); });
+        cTake([&](const Entry& acThere) { return acThere.IsSameItem(acEntry) && !acThere.IsQuestItem; });
+        cTake([&](const Entry& acThere) { return acThere.IsSameItem(acEntry); });
+        return;
+    }
     auto duplicate = std::find_if(Entries.begin(), Entries.end(), [acEntry](Entry& entry) { return entry.CanBeMerged(acEntry); });
 
     if (duplicate != Entries.end())
@@ -184,6 +211,12 @@ void Inventory::UpdateEquipment(const Inventory& acNewInventory) noexcept
             break;
 
         wornEntry->ExtraWorn = wornEntry->ExtraWornLeft = false;
+        const auto same = std::find_if(Entries.begin(), Entries.end(), [&](const auto& acEntry) { return &acEntry != &*wornEntry && acEntry.CanBeMerged(*wornEntry); });
+        if (same != Entries.end())
+        {
+            same->Count += wornEntry->Count;
+            Entries.erase(wornEntry);
+        }
     }
 
     for (const auto& newEntry : acNewInventory.Entries)
@@ -191,19 +224,117 @@ void Inventory::UpdateEquipment(const Inventory& acNewInventory) noexcept
         if (!newEntry.IsWorn())
             continue;
 
-        auto entry = std::find_if(Entries.begin(), Entries.end(), [&newEntry](auto& aEntry) { return aEntry.BaseId == newEntry.BaseId; });
+        // This very one if it's there, or any that isn't on yet
+        Entry bare = newEntry;
+        bare.ExtraWorn = bare.ExtraWornLeft = false;
+        auto entry = std::find_if(Entries.begin(), Entries.end(), [&bare](auto& aEntry) { return aEntry.CanBeMerged(bare); });
+        if (entry == Entries.end())
+            entry = std::find_if(Entries.begin(), Entries.end(), [&newEntry](auto& aEntry) { return aEntry.IsSameItem(newEntry) && !aEntry.IsWorn(); });
+        if (entry == Entries.end())
+            entry = std::find_if(Entries.begin(), Entries.end(), [&newEntry](auto& aEntry) { return aEntry.IsSameItem(newEntry); });
 
         // This shouldn't happen
         if (entry == Entries.end())
             continue;
 
-        entry->ExtraWorn = newEntry.ExtraWorn;
-        entry->ExtraWornLeft = newEntry.ExtraWornLeft;
+        // One helmet out of five is on, not all five
+        const int32_t cWorn = newEntry.Count > 0 ? newEntry.Count : 1;
+        if (!entry->IsWorn() && entry->Count > cWorn)
+        {
+            Entry worn = *entry;
+            worn.Count = cWorn;
+            worn.ExtraWorn = newEntry.ExtraWorn;
+            worn.ExtraWornLeft = newEntry.ExtraWornLeft;
+            entry->Count -= cWorn;
+            Entries.push_back(std::move(worn));
+            continue;
+        }
+        entry->ExtraWorn |= newEntry.ExtraWorn;
+        entry->ExtraWornLeft |= newEntry.ExtraWornLeft;
     }
 
     CurrentMagicEquipment = acNewInventory.CurrentMagicEquipment;
 }
 
+// The game hands out whole uniforms. So there's one too many only when three parts of the body say so (or both, when the outfit has
+// just two): a helmet, or a helmet and a shield, that a player left with a guard is no uniform. What isn't in the outfit, is
+// improved, enchanted, named, a quest item or on right now stays in any case, and one of every kind too.
+uint32_t Inventory::TakeOutSpares(const TiltedPhoques::Map<GameId, uint32_t>& acSlots) noexcept
+{
+    struct Piece
+    {
+        Entry* pEntry;
+        uint32_t Slots;
+    };
+    struct Part
+    {
+        uint32_t Slots;
+        int32_t Count;
+    };
+    std::vector<Piece> pieces;
+    std::vector<Part> parts;
+    for (auto& entry : Entries)
+    {
+        const auto it = entry.Count > 0 ? acSlots.find(entry.BaseId) : acSlots.end();
+        if (it == acSlots.end() || !it->second)
+            continue;
+        pieces.push_back({&entry, it->second});
+        Part part{it->second, entry.Count};
+        for (auto other = parts.begin(); other != parts.end();)
+        {
+            if (!(other->Slots & it->second))
+            {
+                ++other;
+                continue;
+            }
+            part.Slots |= other->Slots;
+            part.Count += other->Count;
+            other = parts.erase(other);
+        }
+        parts.push_back(part);
+    }
+    if (parts.size() < 2)
+        return 0;
+
+    std::sort(parts.begin(), parts.end(), [](const Part& acLeft, const Part& acRight) { return acLeft.Count > acRight.Count; });
+    const int32_t cUniforms = parts[std::min<size_t>(3, parts.size()) - 1].Count - 1;
+
+    const auto cFree = [](const Entry& acEntry)
+    {
+        Entry bare = acEntry;
+        bare.ExtraWorn = bare.ExtraWornLeft = false;
+        return !bare.ContainsExtraData() && acEntry.Count > (acEntry.IsWorn() ? 1 : 0);
+    };
+    uint32_t taken = 0;
+    for (const Part& cPart : parts)
+    {
+        for (int32_t i = std::min(cUniforms, cPart.Count - 1); i > 0; --i)
+        {
+            // Of what there is most
+            Entry* pMost = nullptr;
+            int32_t most = 1;
+            for (const Piece& cPiece : pieces)
+            {
+                if (!(cPiece.Slots & cPart.Slots) || !cFree(*cPiece.pEntry))
+                    continue;
+                int32_t count = 0;
+                for (const Piece& cSame : pieces)
+                    count += cSame.pEntry->BaseId == cPiece.pEntry->BaseId ? cSame.pEntry->Count : 0;
+                if (count > most || (pMost && count == most && !cPiece.pEntry->IsWorn() && pMost->IsWorn()))
+                {
+                    pMost = cPiece.pEntry;
+                    most = count;
+                }
+            }
+            if (!pMost)
+                break;
+            --pMost->Count;
+            ++taken;
+        }
+    }
+    RemoveByFilter([](const Entry& acEntry) { return acEntry.Count == 0; });
+    return taken;
+}
 void Inventory::RemoveByFilter(std::function<bool(const Entry&)> aFilter) noexcept
 {
     Entries.erase(std::remove_if(Entries.begin(), Entries.end(), aFilter), Entries.end());

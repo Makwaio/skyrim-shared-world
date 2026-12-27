@@ -62,6 +62,7 @@ struct WorldActorsService
         std::optional<Inventory> Body; // what was left on it
         std::optional<TimePoint> KilledAt;
         bool Revive{};
+        bool IsSentHome{};
     };
 
     // True when there's nothing left to wait for
@@ -69,6 +70,7 @@ struct WorldActorsService
     bool TrySpawn(PendingSpawn& aPending, TimePoint aNow) noexcept;
     bool TryKill(PendingKill& aPending, TimePoint aNow) noexcept;
     void Place(const NotifySpawnEnemies& acMessage, Actor* apNear, const NiPoint3* apPosition) noexcept;
+    void PlaceHorse(Actor* apRider, Actor* apNear, const NiPoint3& acPosition) noexcept;
 
     // An extra enemy on its way from next to the player, where the game makes it, to where it belongs
     struct Placing

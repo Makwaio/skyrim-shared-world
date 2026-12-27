@@ -1,6 +1,7 @@
 #include <TiltedOnlinePCH.h>
 
 #include <Services/UpdateService.h>
+#include <Services/ImguiService.h>
 #include <Services/TransportService.h>
 #include <Events/UpdateEvent.h>
 #include <Messages/NotifyModPackChunk.h>
@@ -20,6 +21,8 @@
 #include <cryptopp/sha.h>
 #include <cryptopp/xed25519.h>
 #include <cryptopp/zlib.h>
+
+#include <imgui.h>
 
 #include <filesystem>
 #include <fstream>
@@ -263,9 +266,10 @@ void UnpackMods(const uint32_t aNumber)
 }
 } // namespace
 
-UpdateService::UpdateService(entt::dispatcher& aDispatcher, TransportService& aTransport) noexcept
+UpdateService::UpdateService(entt::dispatcher& aDispatcher, TransportService& aTransport, ImguiService& aImgui) noexcept
     : m_transport(aTransport)
 {
+    m_drawConnection = aImgui.OnDraw.connect<&UpdateService::OnDraw>(this);
     m_chunkConnection = aDispatcher.sink<NotifyUpdateChunk>().connect<&UpdateService::OnChunk>(this);
     m_updateConnection = aDispatcher.sink<UpdateEvent>().connect<&UpdateService::OnUpdate>(this);
     m_modPackConnection = aDispatcher.sink<NotifyModPackChunk>().connect<&UpdateService::OnModPackChunk>(this);
@@ -301,6 +305,18 @@ void UpdateService::SendModPackState() noexcept
     m_transport.Send(request);
 }
 
+bool UpdateService::IsBusy() const noexcept
+{
+    const State cState = m_state;
+    if (cState == State::Installing || cState == State::Installed || cState == State::Restarting)
+        Show("Everything is here, putting it in place. The game starts again by itself.");
+    else if (m_lastPiece != std::chrono::steady_clock::time_point{} && std::chrono::steady_clock::now() - m_lastPiece < 20s && m_transport.IsConnected())
+        Show(m_left ? fmt::format("Still downloading the mods, {} MB to go. No need to connect again.", (uint64_t{m_left} * ModPack::kChunkSize >> 20) + 1) : std::string("Still downloading the update. No need to connect again."));
+    else
+        return false;
+    return true;
+}
+
 void UpdateService::OnModPackChunk(const NotifyModPackChunk& acMessage) noexcept
 {
     const State cState = m_state;
@@ -322,6 +338,7 @@ void UpdateService::OnModPackChunk(const NotifyModPackChunk& acMessage) noexcept
         m_nextIndex = acMessage.Index;
         m_lastShown = 0;
         m_total = acMessage.Left + 1;
+        m_barStart = GetTickCount64();
         Show(fmt::format("This server uses other mods. Getting them ({} MB)...", (uint64_t{m_total} * ModPack::kChunkSize >> 20) + 1));
     }
     if (acMessage.Index < m_nextIndex || acMessage.Index >= acMessage.Count || cOffset > ModPack::kMaxSize)
@@ -340,12 +357,17 @@ void UpdateService::OnModPackChunk(const NotifyModPackChunk& acMessage) noexcept
         return;
     }
     m_nextIndex = acMessage.Index + 1;
+    m_left = acMessage.Left;
+    m_lastPiece = std::chrono::steady_clock::now();
+    m_barTotal = uint64_t{m_total} * ModPack::kChunkSize;
+    m_barDone = uint64_t{m_total - std::min(m_total, acMessage.Left)} * ModPack::kChunkSize;
+    m_barLast = GetTickCount64();
     if (acMessage.Left)
     {
-        if (const auto cPercent = static_cast<uint32_t>(uint64_t{m_total - std::min(m_total, acMessage.Left)} * 100 / m_total); cPercent >= m_lastShown + 10)
+        if (const auto cPercent = static_cast<uint32_t>(uint64_t{m_total - std::min(m_total, acMessage.Left)} * 100 / m_total); cPercent >= m_lastShown + 5)
         {
-            m_lastShown = cPercent / 10 * 10;
-            Show(fmt::format("Mods: {}%", m_lastShown));
+            m_lastShown = cPercent / 5 * 5;
+            Show(fmt::format("Mods: {}%, {} MB to go", m_lastShown, (uint64_t{m_left} * ModPack::kChunkSize >> 20) + 1));
         }
         return;
     }
@@ -384,6 +406,7 @@ void UpdateService::OnChunk(const NotifyUpdateChunk& acMessage) noexcept
         m_package.clear();
         m_nextIndex = m_lastShown = 0;
         m_state = State::Idle;
+        m_barStart = GetTickCount64();
         Show("This server has a newer version of Skyrim Together. Getting it...");
     }
     if (acMessage.Number <= UpdatePackage::NumberOf(BUILD_COMMIT) || acMessage.Index != m_nextIndex || acMessage.Index >= acMessage.Count ||
@@ -394,6 +417,11 @@ void UpdateService::OnChunk(const NotifyUpdateChunk& acMessage) noexcept
     }
     m_package.append(acMessage.Data.data(), acMessage.Data.size());
     ++m_nextIndex;
+    m_left = 0;
+    m_lastPiece = std::chrono::steady_clock::now();
+    m_barDone = m_package.size();
+    m_barTotal = uint64_t{m_package.size()} * acMessage.Count / m_nextIndex;
+    m_barLast = GetTickCount64();
     if (m_nextIndex < acMessage.Count)
     {
         if (const uint32_t cPercent = m_nextIndex * 100 / acMessage.Count; cPercent >= m_lastShown + 25)
@@ -441,6 +469,49 @@ void UpdateService::OnUpdate(const UpdateEvent&) noexcept
     }
     else if (m_state == State::Restarting && cNow >= m_restartAt)
         Restart();
+}
+
+// How far the download is, also with the F2 window closed
+void UpdateService::OnDraw() noexcept
+{
+    const uint64_t cNow = GetTickCount64();
+    const uint64_t cTotal = m_barTotal;
+    const uint64_t cDone = std::min<uint64_t>(m_barDone, cTotal);
+    const State cState = m_state;
+    const bool cIsInstalling = cState == State::Installing || cState == State::Installed || cState == State::Restarting;
+    if (!cTotal || cState == State::Failed || (!cIsInstalling && cNow - m_barLast > 20'000))
+        return;
+
+    std::string text;
+    if (cIsInstalling)
+        text = "Putting it in place. The game starts again by itself.";
+    else
+    {
+        constexpr double cMegabyte = 1024. * 1024.;
+        const double cSeconds = std::max(1., static_cast<double>(cNow - m_barStart) / 1000.);
+        const double cSpeed = static_cast<double>(cDone) / cSeconds;
+        text = fmt::format("Downloading from the server: {:.0f} of {:.0f} MB", cDone / cMegabyte, std::ceil(cTotal / cMegabyte));
+        if (cSeconds > 5. && cSpeed > 1.)
+        {
+            const auto cLeft = static_cast<uint64_t>((cTotal - cDone) / cSpeed);
+            text += cLeft >= 60 ? fmt::format(", about {} min left", (cLeft + 59) / 60) : std::string(", less than a minute left");
+        }
+    }
+
+    const auto& io = ImGui::GetIO();
+    ImFont* pFont = io.Fonts->Fonts.Size > 1 ? io.Fonts->Fonts[1] : ImGui::GetFont();
+    const float cFontSize = std::max(16.f, io.DisplaySize.y / 45.f);
+    const ImVec2 cSize = pFont->CalcTextSizeA(cFontSize, FLT_MAX, 0.f, text.c_str());
+    const float cWidth = std::max(cSize.x, io.DisplaySize.x * 0.35f);
+    const ImVec2 cAt((io.DisplaySize.x - cWidth) / 2.f, io.DisplaySize.y * 0.05f);
+    const float cBarTop = cAt.y + cSize.y + 8.f;
+    const float cBarEnd = cBarTop + cFontSize * 0.6f;
+    const float cPart = cIsInstalling ? 1.f : static_cast<float>(static_cast<double>(cDone) / static_cast<double>(cTotal));
+    auto* pDrawList = ImGui::GetForegroundDrawList();
+    pDrawList->AddRectFilled(ImVec2(cAt.x - 14.f, cAt.y - 10.f), ImVec2(cAt.x + cWidth + 14.f, cBarEnd + 12.f), IM_COL32(0, 0, 0, 170), 6.f);
+    pDrawList->AddText(pFont, cFontSize, ImVec2((io.DisplaySize.x - cSize.x) / 2.f, cAt.y), IM_COL32(235, 235, 235, 255), text.c_str());
+    pDrawList->AddRectFilled(ImVec2(cAt.x, cBarTop), ImVec2(cAt.x + cWidth, cBarEnd), IM_COL32(70, 70, 70, 255), 3.f);
+    pDrawList->AddRectFilled(ImVec2(cAt.x, cBarTop), ImVec2(cAt.x + cWidth * cPart, cBarEnd), IM_COL32(120, 180, 230, 255), 3.f);
 }
 
 // The new one waits until this one is gone (Launcher.cpp), then goes back to the same server

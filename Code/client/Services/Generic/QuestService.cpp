@@ -6,7 +6,9 @@
 #include <Events/PartyLeftEvent.h>
 #include <Events/UpdateEvent.h>
 
+#include <Services/BattleService.h>
 #include <Services/QuestService.h>
+#include <Services/OwnNature.h>
 #include <Services/ImguiService.h>
 #include <Services/OverlayService.h>
 #include <Services/TransportService.h>
@@ -14,6 +16,7 @@
 #include <OverlayApp.hpp>
 
 #include <PlayerCharacter.h>
+#include <QuestPicks.h>
 #include <Forms/TESQuest.h>
 #include <Games/TES.h>
 #include <Games/Overrides.h>
@@ -29,6 +32,8 @@
 #include <Services/SceneLocks.h>
 #include <Games/Skyrim/ExtraData/ExtraAliasInstanceArray.h>
 
+void QueueMainLoopTask(std::function<void()> aTask) noexcept;
+
 static TESQuest* FindQuestByNameId(const String& name)
 {
     auto& questRegistry = ModManager::Get()->quests;
@@ -42,6 +47,8 @@ using HeldStages = QuestService::HeldStages;
 static void ApplyHeldStages(TESQuest* apQuest, HeldStages& aHeld, size_t aCount) noexcept;
 static void ReleaseStagesForWaitingPhases(TESQuest* apQuest, HeldStages& aHeld) noexcept;
 static void ReleaseUncheckedStages(TESQuest* apQuest, HeldStages& aHeld) noexcept;
+static void CollectRoles(World& aWorld, TESQuest* apQuest, bool aWithPlayer, Vector<QuestState::Role>& aRoles) noexcept;
+static void FollowRoles(World& aWorld, TESQuest* apQuest, const Vector<QuestState::Role>& acRoles) noexcept;
 
 QuestService::QuestService(World& aWorld, entt::dispatcher& aDispatcher)
     : m_world(aWorld)
@@ -152,6 +159,8 @@ TESQuest::Type QuestService::GetSharedType(TESQuest* apQuest) noexcept
 BSTEventResult QuestService::OnEvent(const TESQuestStartStopEvent* apEvent, const EventDispatcher<TESQuestStartStopEvent>*)
 {
     m_world.GetRunner().Queue([this, formId = apEvent->formId]() { ReportSoon(formId); });
+    if (!apEvent->started)
+        QuestPicks::Forget(apEvent->formId);
 
     if (ScopedQuestOverride::IsOverriden())
         return BSTEventResult::kOk;
@@ -192,6 +201,10 @@ BSTEventResult QuestService::OnEvent(const TESQuestStartStopEvent* apEvent, cons
         m_world.GetRunner().Queue(
             [&, formId = pQuest->formID, stageId = pQuest->currentStage, stopped = pQuest->IsStopped(), type = GetSharedType(pQuest)]()
             {
+                // The start can come through later than the call. The others have it already.
+                const auto startedIt = m_startedForOthers.find(formId);
+                if (!stopped && startedIt != m_startedForOthers.end() && std::chrono::steady_clock::now() - startedIt->second < 15s)
+                    return;
                 GameId Id;
                 auto& modSys = m_world.GetModSystem();
                 if (modSys.GetServerModId(formId, Id))
@@ -200,6 +213,8 @@ BSTEventResult QuestService::OnEvent(const TESQuestStartStopEvent* apEvent, cons
                     update.Id = Id;
                     update.Stage = stageId;
                     update.Status = stopped ? RequestQuestUpdate::Stopped : RequestQuestUpdate::Started;
+                    if (!stopped && type != TESQuest::Type::None)
+                        CollectRoles(m_world, Cast<TESQuest>(TESForm::GetById(formId)), true, update.Roles);
                     update.ClientQuestType = static_cast<std::underlying_type_t<TESQuest::Type>>(type); 
 
                     m_world.GetTransport().Send(update);
@@ -223,6 +238,7 @@ BSTEventResult QuestService::OnEvent(const TESQuestStageEvent* apEvent, const Ev
         return BSTEventResult::kOk;
     }
 
+    m_world.GetRunner().Queue([formId = apEvent->formId]() { OwnNature::OnOwnStage(formId); });
     spdlog::info("Quest stage event: {:X}, stage: {}", apEvent->formId, apEvent->stageId);
 
     // there is no reason to even fetch the quest object, since the event provides everything already....
@@ -333,6 +349,8 @@ BSTEventResult QuestService::OnEvent(const TESTopicInfoEvent* apEvent, const Eve
 {
     spdlog::debug(
         "Dialogue line {:X} {}, speaker: {:X}", apEvent->uiTopicInfoFormID, apEvent->eType == 0 ? "begin" : "end", apEvent->pSpeakerRef ? apEvent->pSpeakerRef->formID : 0);
+    if (apEvent->eType == 0)
+        m_world.GetRunner().Queue([line = apEvent->uiTopicInfoFormID]() { BattleService::OnLine(line); });
     return BSTEventResult::kOk;
 }
 
@@ -580,7 +598,13 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
         return;
     }
 
+    if (IsNonSyncableQuest(pQuest))
+        return;
+
     ReportSoon(formId);
+    OwnNature::OnRemoteStage(formId);
+    if (aUpdate.Status != NotifyQuestUpdate::Stopped)
+        FollowRoles(m_world, pQuest, aUpdate.Roles);
 
     if (aUpdate.Status == NotifyQuestUpdate::StageUpdate && pQuest->IsStageReached(aUpdate.Stage))
     {
@@ -694,7 +718,248 @@ bool HasSharedRoles(const TESQuest* apQuest) noexcept
     constexpr uint32_t cFollowerQuest = 0x750BA;
     return apQuest->formID != cFollowerQuest;
 }
+
+// Something the quest made itself, like an item to look for, and put next to or into whoever has another role
+struct OwnThing
+{
+    explicit OwnThing(const BGSBaseAlias* apAlias) noexcept
+    {
+        constexpr uint16_t kCreated = 4;
+        const auto* pData = reinterpret_cast<const uint8_t*>(apAlias);
+        IsOne = *reinterpret_cast<const uint16_t*>(pData + 0x20) == kCreated;
+        const uint32_t cWhere = *reinterpret_cast<const uint32_t*>(pData + 0x30);
+        Where = cWhere & 0x7FFFFFFF;
+        Inside = cWhere >> 31;
+    }
+
+    bool IsOne{};
+    uint32_t Where{}; // the role
+    bool Inside{};    // in their inventory, or the container
+};
+
+struct RoleChange
+{
+    BGSBaseAlias* pAlias{};
+    TESForm* pBefore{};
+    TESForm* pTarget{};
+};
+
+struct ThingMove
+{
+    TESObjectREFR* pThing{};
+    TESObjectREFR* pFrom{};
+    TESObjectREFR* pTo{};
+    bool Inside{};
+};
+
+// The same people and places as in the other games. Only what's filled here too: an empty one can be on purpose. All of
+// them or none. What the quest has put there already comes along, unless somebody has it or is about to.
+void CorrectRoles(World& aWorld, TESQuest* apQuest, const Vector<QuestState::Role>& acRoles) noexcept
+{
+    if (!HasSharedRoles(apQuest) || acRoles.empty())
+        return;
+
+    const char* cpWhyNot = nullptr;
+    Vector<RoleChange> changes;
+    Vector<std::pair<BGSBaseAlias*, TESObjectREFR*>> own;
+    for (void* pEntry : apQuest->aliases)
+    {
+        auto* pAlias = static_cast<BGSBaseAlias*>(pEntry);
+        TESForm* pCurrent = pAlias ? GetRole(apQuest, pAlias) : nullptr;
+        if (!pCurrent)
+            continue;
+        if (pCurrent->formID >= 0xFF000000)
+        {
+            if (!IsPlaceRole(pAlias) && OwnThing(pAlias).IsOne)
+                own.push_back({pAlias, Cast<TESObjectREFR>(pCurrent)});
+            else
+                cpWhyNot = "someone only this game has is in it";
+            continue;
+        }
+        const auto roleIt = std::find_if(acRoles.begin(), acRoles.end(), [pAlias](const QuestState::Role& acRole) { return acRole.Index == pAlias->aliasId; });
+        if (!IsSharedRole(pCurrent) || roleIt == acRoles.end())
+            continue;
+        const uint32_t cTargetId = aWorld.GetModSystem().GetGameId(roleIt->Target);
+        if (cTargetId == pCurrent->formID || cTargetId == PlayerCharacter::Get()->formID)
+            continue;
+        TESForm* pTarget = TESForm::GetById(cTargetId);
+        if (!pTarget || (!IsPlaceRole(pAlias) && !Cast<TESObjectREFR>(pTarget)))
+            cpWhyNot = "it isn't loaded here";
+        changes.push_back({pAlias, pCurrent, pTarget});
+    }
+    if (changes.empty())
+        return;
+
+    Vector<ThingMove> moves;
+    for (const auto& [pAlias, pThing] : own)
+    {
+        const OwnThing cOwn(pAlias);
+        const auto changeIt = std::find_if(changes.begin(), changes.end(), [&cOwn](const RoleChange& acChange) { return acChange.pAlias->aliasId == cOwn.Where; });
+        if (changeIt == changes.end() || cpWhyNot || !pThing || pThing->IsDeleted())
+            continue;
+        const auto* pHeldBy = static_cast<const ExtraReferenceHandle*>(pThing->extraData.GetByType(ExtraDataType::ReferenceHandle));
+        const TESObjectREFR* pHolder = pHeldBy ? TESObjectREFR::GetByHandle(pHeldBy->handle) : nullptr;
+        auto* pFrom = Cast<TESObjectREFR>(changeIt->pBefore);
+        const auto& cMine = PlayerCharacter::Get()->position;
+        const float cX = pThing->position.x - cMine.x, cY = pThing->position.y - cMine.y, cZ = pThing->position.z - cMine.z;
+        constexpr float kNear = 1500.f;
+        if (cOwn.Inside ? pHolder != pFrom : pHolder != nullptr)
+            cpWhyNot = "what belongs to it was taken already";
+        else if (!cOwn.Inside && pThing->GetNiNode() && Cast<Actor>(pThing))
+            cpWhyNot = "someone who belongs to it is around already";
+        else if (!cOwn.Inside && pThing->GetNiNode() && cX * cX + cY * cY + cZ * cZ < kNear * kNear)
+            cpWhyNot = "the player stands in front of it";
+        else
+            moves.push_back({pThing, pFrom, Cast<TESObjectREFR>(changeIt->pTarget), cOwn.Inside});
+    }
+
+    for (const auto& [pAlias, pBefore, pTarget] : changes)
+    {
+        if (cpWhyNot)
+        {
+            spdlog::info("Quest {:X}: role {} is someone or something else here, leaving it: {}", apQuest->formID, pAlias->aliasId, cpWhyNot);
+            continue;
+        }
+        spdlog::info("Quest {:X}: role {} goes from {:X} to {:X}", apQuest->formID, pAlias->aliasId, pBefore->formID, pTarget->formID);
+        if (IsPlaceRole(pAlias))
+        {
+            PAPYRUS_FUNCTION(void, LocationAlias, ForceLocationTo, TESForm*);
+            s_pForceLocationTo(pAlias, pTarget);
+        }
+        else
+        {
+            PAPYRUS_FUNCTION(void, ReferenceAlias, ForceRefTo, TESObjectREFR*);
+            s_pForceRefTo(pAlias, Cast<TESObjectREFR>(pTarget));
+        }
+    }
+    if (cpWhyNot)
+        return;
+    for (const ThingMove& move : moves)
+    {
+        spdlog::info("Quest {:X}: {:X} comes along {} {:X}", apQuest->formID, move.pThing->formID, move.Inside ? "into" : "to", move.pTo->formID);
+        using ObjectReference = TESObjectREFR;
+        // Both are done by the game a moment later, in its own time
+        if (move.Inside)
+        {
+            PAPYRUS_FUNCTION(void, ObjectReference, RemoveItem, TESForm*, int32_t, bool, TESObjectREFR*);
+            s_pRemoveItem(move.pFrom, move.pThing, 1, true, move.pTo);
+        }
+        else
+        {
+            PAPYRUS_FUNCTION(void, ObjectReference, MoveTo, TESObjectREFR*, float, float, float, bool);
+            s_pMoveTo(move.pThing, move.pTo, 0.f, 0.f, 0.f, true);
+        }
+    }
+}
 } // namespace
+
+namespace
+{
+// The lines in the player's journal, of all quests, the newest first. It shows the first one it finds of a quest.
+struct JournalLine
+{
+    void* pItem;
+    JournalLine* pNext;
+
+    [[nodiscard]] TESQuest* GetQuest() const noexcept { return *reinterpret_cast<TESQuest**>(static_cast<uint8_t*>(pItem) + 0x18); }
+
+    static JournalLine* GetFirst() noexcept
+    {
+        constexpr uint32_t kLines = 0x580; // 1.7.104, right before the objectives
+        static_assert(offsetof(PlayerCharacter, objectives) == kLines + sizeof(JournalLine));
+        return reinterpret_cast<JournalLine*>(reinterpret_cast<uint8_t*>(PlayerCharacter::Get()) + kLines);
+    }
+};
+
+std::optional<uint16_t> GetStageOfLine(TESQuest* apQuest, const void* apItem) noexcept
+{
+    for (TESQuest::Stage* pStage : apQuest->stages)
+    {
+        if (!pStage)
+            continue;
+        for (const void* pItem : pStage->items)
+        {
+            if (pItem == apItem)
+                return pStage->stageIndex;
+        }
+    }
+    return std::nullopt;
+}
+
+void ReadJournal(TESQuest* apQuest, Vector<uint16_t>& aStages) noexcept
+{
+    for (const JournalLine* pLine = JournalLine::GetFirst(); pLine; pLine = pLine->pNext)
+    {
+        if (!pLine->pItem || pLine->GetQuest() != apQuest)
+            continue;
+        const auto cStage = GetStageOfLine(apQuest, pLine->pItem);
+        if (cStage && std::find(aStages.begin(), aStages.end(), *cStage) == aStages.end())
+            aStages.push_back(*cStage);
+    }
+    std::reverse(aStages.begin(), aStages.end());
+}
+
+// Stages can reach a game in another order than they happened, and what's missing comes after everything else
+void SortJournal(TESQuest* apQuest, const Vector<uint16_t>& acOrder) noexcept
+{
+    std::vector<JournalLine*> lines;
+    std::vector<std::pair<ptrdiff_t, void*>> items;
+    for (JournalLine* pLine = JournalLine::GetFirst(); pLine; pLine = pLine->pNext)
+    {
+        if (!pLine->pItem || pLine->GetQuest() != apQuest)
+            continue;
+        const auto cStage = GetStageOfLine(apQuest, pLine->pItem);
+        const auto cIt = cStage ? std::find(acOrder.begin(), acOrder.end(), *cStage) : acOrder.end();
+        lines.push_back(pLine);
+        items.push_back({cIt == acOrder.end() ? -1 : cIt - acOrder.begin(), pLine->pItem});
+    }
+    if (lines.empty())
+        return;
+    std::stable_sort(items.begin(), items.end(), [](const auto& acLeft, const auto& acRight) { return acLeft.first > acRight.first; });
+    const bool cChanged = lines.front()->pItem != items.front().second;
+    for (size_t i = 0; i < lines.size(); ++i)
+        lines[i]->pItem = items[i].second;
+    if (cChanged)
+        spdlog::info("Quest {:X}: the last line in the journal is the one of stage {} now", apQuest->formID, GetStageOfLine(apQuest, lines.front()->pItem).value_or(0));
+}
+} // namespace
+
+static void CollectRoles(World& aWorld, TESQuest* apQuest, bool aWithPlayer, Vector<QuestState::Role>& aRoles) noexcept
+{
+    if (!apQuest || !HasSharedRoles(apQuest))
+        return;
+    for (void* pEntry : apQuest->aliases)
+    {
+        auto* pAlias = static_cast<BGSBaseAlias*>(pEntry);
+        const TESForm* pTarget = pAlias ? GetRole(apQuest, pAlias) : nullptr;
+        GameId target{};
+        if ((IsSharedRole(pTarget) || (aWithPlayer && pTarget && pTarget == PlayerCharacter::Get())) && aWorld.GetModSystem().GetServerModId(pTarget->formID, target))
+            aRoles.push_back({static_cast<uint16_t>(pAlias->aliasId), target});
+    }
+}
+
+// What the quest is about in the other games: for when it starts here, or it did a moment ago and picked for itself
+static void FollowRoles(World& aWorld, TESQuest* apQuest, const Vector<QuestState::Role>& acRoles) noexcept
+{
+    if (acRoles.empty() || !HasSharedRoles(apQuest))
+        return;
+    bool filled = false;
+    for (void* pEntry : apQuest->aliases)
+        filled |= pEntry && GetRole(apQuest, static_cast<BGSBaseAlias*>(pEntry));
+    if (filled && !apQuest->IsStopped())
+    {
+        if (!(apQuest->flags & (TESQuest::Completed | TESQuest::Failed)))
+            CorrectRoles(aWorld, apQuest, acRoles);
+        return;
+    }
+    std::vector<QuestPicks::Pick> picks;
+    for (const QuestState::Role& role : acRoles)
+    {
+        if (const uint32_t cFormId = aWorld.GetModSystem().GetGameId(role.Target))
+            picks.push_back({role.Index, cFormId});
+    }
+    QuestPicks::Expect(apQuest->formID, std::move(picks));
+}
 
 void QuestService::WatchScenes() noexcept
 {
@@ -805,17 +1070,9 @@ void QuestService::SendReports() noexcept
         if (pObjective && pObjective->state)
             state.Objectives.push_back({pObjective->stageId, pObjective->state});
     }
-    if (state.Running && HasSharedRoles(pQuest))
-    {
-        for (void* pEntry : pQuest->aliases)
-        {
-            auto* pAlias = static_cast<BGSBaseAlias*>(pEntry);
-            const TESForm* pTarget = pAlias ? GetRole(pQuest, pAlias) : nullptr;
-            GameId target{};
-            if (IsSharedRole(pTarget) && m_world.GetModSystem().GetServerModId(pTarget->formID, target))
-                state.Roles.push_back({static_cast<uint16_t>(pAlias->aliasId), target});
-        }
-    }
+    if (state.Running)
+        CollectRoles(m_world, pQuest, false, state.Roles);
+    ReadJournal(pQuest, state.Journal);
     m_world.GetTransport().Send(request);
 }
 
@@ -826,6 +1083,16 @@ void QuestService::OnQuestState(const NotifyQuestState& acMessage) noexcept
     TESQuest* pQuest = Cast<TESQuest>(TESForm::GetById(cFormId));
     if (!pQuest || IsNonSyncableQuest(pQuest))
         return;
+    if (acMessage.JournalOnly)
+    {
+        QueueMainLoopTask([cFormId, cOrder = cState.Stages]() {
+            if (TESQuest* pSorted = Cast<TESQuest>(TESForm::GetById(cFormId)))
+                SortJournal(pSorted, cOrder);
+        });
+        return;
+    }
+    if (std::any_of(cState.Stages.begin(), cState.Stages.end(), [pQuest](const uint16_t aStage) { return aStage && !pQuest->IsStageReached(aStage); }))
+        OwnNature::OnRemoteStage(cFormId);
     if (pQuest->IsStopped())
     {
         if (cState.Running)
@@ -833,6 +1100,8 @@ void QuestService::OnQuestState(const NotifyQuestState& acMessage) noexcept
             spdlog::info("Quest {:X} runs for the others, starting it", cFormId);
             ScopedQuestOverride _;
             SceneLocks::OnRemoteStage(m_world);
+            m_startedForOthers[cFormId] = std::chrono::steady_clock::now();
+            FollowRoles(m_world, pQuest, cState.Roles);
             bool started = false;
             pQuest->EnsureQuestStarted(started, true);
             ReportSoon(cFormId);
@@ -870,46 +1139,7 @@ void QuestService::OnQuestState(const NotifyQuestState& acMessage) noexcept
     if (pQuest->flags & (TESQuest::Completed | TESQuest::Failed))
         return;
 
-    // The same people and places as in the other games. Only what's filled here too: an empty one can be on purpose. All of
-    // them or none, and not once the quest has put things of its own in the world: they'd stay where they are.
-    bool canChangeRoles = HasSharedRoles(pQuest);
-    Vector<std::pair<BGSBaseAlias*, TESForm*>> changes;
-    for (void* pEntry : pQuest->aliases)
-    {
-        auto* pAlias = static_cast<BGSBaseAlias*>(pEntry);
-        const TESForm* pCurrent = pAlias && canChangeRoles ? GetRole(pQuest, pAlias) : nullptr;
-        if (pCurrent && pCurrent->formID >= 0xFF000000)
-            canChangeRoles = false;
-        const auto roleIt = std::find_if(cState.Roles.begin(), cState.Roles.end(), [pAlias](const QuestState::Role& acRole) { return pAlias && acRole.Index == pAlias->aliasId; });
-        if (!IsSharedRole(pCurrent) || roleIt == cState.Roles.end())
-            continue;
-        const uint32_t cTargetId = m_world.GetModSystem().GetGameId(roleIt->Target);
-        if (cTargetId == pCurrent->formID)
-            continue;
-        TESForm* pTarget = TESForm::GetById(cTargetId);
-        if (!pTarget)
-            canChangeRoles = false; // it isn't loaded here
-        changes.push_back({pAlias, pTarget});
-    }
-    for (auto& [pAlias, pTarget] : changes)
-    {
-        if (!canChangeRoles)
-        {
-            spdlog::info("Quest {:X}: role {} is someone or something else here, leaving it", cFormId, pAlias->aliasId);
-            continue;
-        }
-        spdlog::info("Quest {:X}: role {} goes from {:X} to {:X}", cFormId, pAlias->aliasId, GetRole(pQuest, pAlias)->formID, pTarget->formID);
-        if (IsPlaceRole(pAlias))
-        {
-            PAPYRUS_FUNCTION(void, LocationAlias, ForceLocationTo, TESForm*);
-            s_pForceLocationTo(pAlias, pTarget);
-        }
-        else if (auto* pReference = Cast<TESObjectREFR>(pTarget))
-        {
-            PAPYRUS_FUNCTION(void, ReferenceAlias, ForceRefTo, TESObjectREFR*);
-            s_pForceRefTo(pAlias, pReference);
-        }
-    }
+    CorrectRoles(m_world, pQuest, cState.Roles);
 
     if (!missing.empty())
     {
@@ -995,6 +1225,16 @@ static constexpr std::array kNonSyncableQuestIds = std::to_array<uint32_t>({
     0x3004291, // BYOHRelationshipAdoptable: adoption
     0x201909F, // DLC1VampireTutorial
     0x200697C, // DLC1Surgery
+    // Being a vampire or a werewolf, see OwnNature
+    0xEAFD5,   // PlayerVampireQuest: hunger, and getting cured
+    0xF6090,   // PlayerWerewolfCureQuest
+    0xAEBFE,   // C03Rampage: the first time as a werewolf, for whoever drinks the blood
+    0x200588C, // DLC1VampireTurn
+    0x2014CB9, // DLC1VampireFeedBystander
+    0x2008E3B, // DLC1VampireSleep
+    0x20071D2, // DLC1VampireLordTracking
+    0x5C625,   // VC01, Rising at Dawn: a cure for whoever asks for it
+    0xAD7AD,   // WICommentDiseased
 });
 
 bool QuestService::IsNonSyncableQuest(TESQuest* apQuest)

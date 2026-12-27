@@ -93,6 +93,7 @@ private:
     Map<uint32_t, HeldStages> m_heldStages{};
     Map<uint32_t, std::chrono::steady_clock::time_point> m_reportAt{};
     bool m_reportAll{};
+    Map<uint32_t, std::chrono::steady_clock::time_point> m_startedForOthers{}; // because they already run it
 
     struct WatchedScene
     {
