@@ -28,6 +28,8 @@ It finds Skyrim by itself. When it's done, click **Finish**.
 
 Remember them: next time you're the same person again. Skyrim starts and puts you in the world, that takes a minute or two. The very first time it downloads some more, about 350 MB, and closes and opens once by itself.
 
+Then you make your character. When you like it, press **R**, click **Ok**, type a name and press Enter. Now you're in the world with everybody.
+
 **From now on:** double click **Skyrim Together** on your desktop. That's all. Updates come by themselves.
 
 ## Something doesn't work
