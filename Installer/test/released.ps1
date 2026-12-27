@@ -46,6 +46,6 @@ $p = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NO
 Check 'installs without an error' ($p.ExitCode -eq 0)
 foreach ($f in 'SkyrimTogether.exe', 'STServer.dll', 'EarlyLoad.dll', 'TPProcess.exe', 'Play Skyrim Together.exe', 'install\server.txt', 'install\password.txt') { Check "$f is there" (Test-Path "$game\Data\SkyrimTogetherReborn\$f") }
 Check 'the Address Library is there' (Test-Path "$game\Data\SKSE\Plugins\versionlib-1-7-104-0.bin")
-Check 'the icon is on the desktop' (Test-Path "$([Environment]::GetFolderPath('Desktop'))\Skyrim Together.lnk")
+Check 'the icon is on the desktop' (@(@('Desktop', 'CommonDesktopDirectory') | Where-Object { Test-Path "$([Environment]::GetFolderPath($_))\Skyrim Together.lnk" }).Count -eq 1)
 Scan "$game\Data"
 "problems: $s_bad"; exit $s_bad
