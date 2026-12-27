@@ -55,6 +55,10 @@ try { Update-MpSignature -ErrorAction Stop; '  signatures updated' } catch { "  
 $mp = Get-ChildItem 'C:\ProgramData\Microsoft\Windows Defender\Platform\*\MpCmdRun.exe', 'C:\Program Files\Windows Defender\MpCmdRun.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
 foreach ($f in "$root\out\SkyrimTogether-Installer.exe", "$root\out\stage\SkyrimTogetherReborn") { $o = & $mp.FullName -Scan -ScanType 3 -File $f -DisableRemediation 2>&1 | Out-String; "  $f"; "  $($o.Trim() -replace "`r?`n", ' | ')"; Check 'Defender finds nothing' ($LASTEXITCODE -eq 0) }
 
+'--- installer, with Skyrim where Steam puts it'
+$usual = "$steam\steamapps\common\Skyrim Special Edition"; New-Item -ItemType Directory -Force "$usual\Data" | Out-Null; Copy-Item tmp\SkyrimSE.exe $usual
+$setup = Start-Process "$root\out\SkyrimTogether-Installer.exe" -PassThru; Check 'finds it' (WaitText 'Skyrim is here:[\s\S]*Steam.steamapps'); Shot '0-usual'; Keys '{ESC}'
+Check 'can be cancelled' ($setup.WaitForExit(8000)); Remove-Item -Recurse -Force $usual
 '--- installer, clicked through'
 $setup = Start-Process "$root\out\SkyrimTogether-Installer.exe" -ArgumentList "/LOG=$root\shots\setup.txt" -PassThru
 Check 'finds Skyrim in the second library, name with a dot letter' (WaitText 'Skyrim is here:[\s\S]*Spiele Zo'); Shot '1-installer'
@@ -72,7 +76,7 @@ Keys '{ENTER}'; Check 'waits for it' (WaitText 'Waiting for Skyrim' 10); Shot '6
 New-Item -ItemType Directory -Force $docs | Out-Null; 'x' | Set-Content "$docs\SkyrimPrefs.ini"
 Check 'asks who you are' (WaitText 'Who are you' 25); Shot '7-who'
 Keys 'Bob Smith{ENTER}'; Check 'no spaces in a name' (WaitText 'has to be one word' 5); Shot '8-wrong'
-Keys '+{HOME}Bob{TAB}pass1{ENTER}'; Check 'starts the game' (WaitText 'Skyrim is starting' 10); Shot '9-starting'
+Keys '+{HOME}Bob{TAB}pass1'; Shot '8b-filled-in'; Keys '{ENTER}'; Check 'starts the game' (WaitText 'Skyrim is starting' 10); Shot '9-starting'
 Start-Sleep 3; $e = "$(Get-Content "$mod\env.txt" -Raw -ErrorAction SilentlyContinue)"; "$e"
 Check 'the game knows what to do' ($e -match 'STR_AUTOLOAD=STR_Start' -and $e -match 'STR_AUTOCONNECT=test.example.org:10578' -and $e -match 'STR_PASSWORD=sesame' -and $e -match 'STR_AUTOLOGIN=Bob pass1')
 Check 'the starter save is there' (Test-Path "$docs\Saves\STR_Start.ess")

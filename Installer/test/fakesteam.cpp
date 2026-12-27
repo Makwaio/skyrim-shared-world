@@ -1,3 +1,16 @@
-// stands in for steam.exe: "signs in" after 3 seconds
+// Stands in for steam.exe in the installer test: "signed in" after 3 seconds
 #include <windows.h>
-int WINAPI WinMain(HINSTANCE,HINSTANCE,LPSTR,int){ DWORD p=GetCurrentProcessId(),u=0; const char*k="Software\\Valve\\Steam\\ActiveProcess"; RegSetKeyValueA(HKEY_CURRENT_USER,k,"pid",REG_DWORD,&p,4); RegSetKeyValueA(HKEY_CURRENT_USER,k,"ActiveUser",REG_DWORD,&u,4); Sleep(3000); u=1234; RegSetKeyValueA(HKEY_CURRENT_USER,k,"ActiveUser",REG_DWORD,&u,4); Sleep(600000); return 0; }
+
+int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int)
+{
+    constexpr char kKey[] = "Software\\Valve\\Steam\\ActiveProcess";
+    const DWORD cPid = GetCurrentProcessId();
+    DWORD user = 0;
+    RegSetKeyValueA(HKEY_CURRENT_USER, kKey, "pid", REG_DWORD, &cPid, sizeof(cPid));
+    RegSetKeyValueA(HKEY_CURRENT_USER, kKey, "ActiveUser", REG_DWORD, &user, sizeof(user));
+    Sleep(3000);
+    user = 1234;
+    RegSetKeyValueA(HKEY_CURRENT_USER, kKey, "ActiveUser", REG_DWORD, &user, sizeof(user));
+    Sleep(600000);
+    return 0;
+}
