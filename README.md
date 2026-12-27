@@ -14,13 +14,17 @@ If your browser says the file isn't downloaded often: click **Keep**. (In Edge: 
 
 A blue window says "Windows protected your PC"? Click **More info**, then **Run anyway**. It says that because Windows doesn't know who made this.
 
-![The installer: click Install](Installer/pictures/install.png)
+<img src="Installer/pictures/warning.png" width="720" alt="The blue window: first click More info, then Run anyway">
+
+Then this opens. Click **Install**:
+
+<img src="Installer/pictures/install.png" width="480" alt="The installer with the Install button marked">
 
 It finds Skyrim by itself. When it's done, click **Finish**.
 
 ### 3. Make up a name and a password
 
-![Type a name and a password, then click Play](Installer/pictures/name.png)
+<img src="Installer/pictures/name.png" width="400" alt="Type a name and a password, then click Play">
 
 Remember them: next time you're the same person again. Skyrim starts and puts you in the world, that takes a minute or two. The very first time it downloads some more, about 350 MB, and closes and opens once by itself.
 
