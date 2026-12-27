@@ -1,0 +1,80 @@
+#include <windows.h>
+#include <commctrl.h>
+#include "resource.h"
+
+IDI_PLAY ICON "play.ico"
+CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "play.manifest"
+
+IDD_LOGIN DIALOGEX 0, 0, 260, 164
+STYLE DS_SETFONT | DS_CENTER | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+EXSTYLE WS_EX_APPWINDOW
+CAPTION "Skyrim Together"
+FONT 9, "Segoe UI", 400, 0, 1
+BEGIN
+    LTEXT "Who are you?", IDC_HEADING, 14, 10, 232, 16
+    LTEXT "", IDC_TEXT, 14, 29, 232, 28
+    LTEXT "Your &name", -1, 14, 64, 60, 9
+    EDITTEXT IDC_NAME, 78, 61, 168, 14, ES_AUTOHSCROLL
+    LTEXT "Your &password", -1, 14, 83, 60, 9
+    EDITTEXT IDC_SECRET, 78, 80, 168, 14, ES_AUTOHSCROLL | ES_PASSWORD
+    AUTOCHECKBOX "&Show the password", IDC_SHOW, 78, 98, 120, 10, WS_TABSTOP
+    LTEXT "", IDC_ERROR, 14, 114, 232, 20
+    DEFPUSHBUTTON "Play", IDOK, 134, 142, 54, 15
+    PUSHBUTTON "Cancel", IDCANCEL, 192, 142, 54, 15
+END
+
+IDD_SERVER DIALOGEX 0, 0, 260, 150
+STYLE DS_SETFONT | DS_CENTER | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+EXSTYLE WS_EX_APPWINDOW
+CAPTION "Skyrim Together"
+FONT 9, "Segoe UI", 400, 0, 1
+BEGIN
+    LTEXT "Which server?", IDC_HEADING, 14, 10, 232, 16
+    LTEXT "Paste the join code or the address you got from the person who runs the server.", IDC_TEXT, 14, 29, 232, 20
+    LTEXT "&Code or address", -1, 14, 56, 60, 9
+    EDITTEXT IDC_ADDRESS, 78, 53, 168, 14, ES_AUTOHSCROLL
+    LTEXT "Server &password", -1, 14, 75, 60, 9
+    EDITTEXT IDC_SECRET, 78, 72, 168, 14, ES_AUTOHSCROLL
+    LTEXT "Leave this empty with a join code, or if there is none.", -1, 78, 89, 168, 9
+    LTEXT "", IDC_ERROR, 14, 104, 232, 18
+    DEFPUSHBUTTON "Next", IDOK, 134, 128, 54, 15
+    PUSHBUTTON "Cancel", IDCANCEL, 192, 128, 54, 15
+END
+
+IDD_WAIT DIALOGEX 0, 0, 260, 104
+STYLE DS_SETFONT | DS_CENTER | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+EXSTYLE WS_EX_APPWINDOW
+CAPTION "Skyrim Together"
+FONT 9, "Segoe UI", 400, 0, 1
+BEGIN
+    LTEXT "", IDC_HEADING, 14, 10, 232, 16
+    LTEXT "", IDC_TEXT, 14, 29, 232, 38
+    CONTROL "", IDC_BAR, PROGRESS_CLASS, WS_CHILD | WS_VISIBLE | PBS_MARQUEE, 14, 70, 232, 7
+    PUSHBUTTON "Cancel", IDCANCEL, 192, 84, 54, 15
+END
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "Skyrim Together: Shared World (unofficial)"
+            VALUE "FileDescription", "Starts Skyrim Together: Shared World"
+            VALUE "FileVersion", "1.0.0.0"
+            VALUE "InternalName", "Play"
+            VALUE "LegalCopyright", "GNU GPL 3"
+            VALUE "OriginalFilename", "Play Skyrim Together.exe"
+            VALUE "ProductName", "Skyrim Together: Shared World"
+            VALUE "ProductVersion", "1.0.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
