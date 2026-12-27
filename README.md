@@ -1,5 +1,51 @@
 # Skyrim Together: Shared World
 
+Play Skyrim with your friends in **one world**. Whatever one of you does stays that way for everybody: quests, dead enemies, opened doors, looted chests.
+
+## Play in 3 steps
+
+You need Skyrim **Special Edition** from Steam, and Windows 10 or 11.
+
+### 1. [**Click here to download**](https://github.com/Makwaio/skyrim-shared-world/releases/latest/download/SkyrimTogether-Installer.exe)
+
+If your browser says the file isn't downloaded often: click **Keep**. (In Edge: the three dots next to it, **Keep**, **Show more**, **Keep anyway**.)
+
+### 2. Open it and click Install
+
+A blue window says "Windows protected your PC"? Click **More info**, then **Run anyway**. It says that because Windows doesn't know who made this.
+
+![The installer: click Install](Installer/pictures/install.png)
+
+It finds Skyrim by itself. When it's done, click **Finish**.
+
+### 3. Make up a name and a password
+
+![Type a name and a password, then click Play](Installer/pictures/name.png)
+
+Remember them: next time you're the same person again. Skyrim starts and puts you in the world, that takes a minute or two. The very first time it downloads some more, about 350 MB, and closes and opens once by itself.
+
+**From now on:** double click **Skyrim Together** on your desktop. That's all. Updates come by themselves.
+
+## Something doesn't work
+
+| What you see | What to do |
+|---|---|
+| The antivirus blocks it, or a part is missing | Open your antivirus, look for **Quarantine** or **History**, choose **Restore** or **Allow**, and open the installer again. These programs aren't signed (that costs money every year), so some antivirus programs don't trust them. Everything they're made from is on this page. |
+| "Smart App Control blocked an app" | This Windows only opens programs from companies it knows. Windows Security, App & browser control, Smart App Control settings, **Off**. Only do this if you trust this page. |
+| "Skyrim needs an update first" | Steam, Library, right click Skyrim, Properties, Updates. Then open the installer again. |
+| "We couldn't find Skyrim" | Install Skyrim Special Edition in Steam first. The old Skyrim from 2011 doesn't work. |
+| It asks for your name again | Type the same name and password as before. Capital letters in the password count. |
+| "You are NOT in the shared world" | The name or password was wrong. Close Skyrim and double click the icon again. |
+| Stuck for more than 5 minutes | Restart your PC and double click the icon again. |
+
+Still stuck? Send a picture of your screen to the person who invited you.
+
+**Taking it off:** Windows Settings, Apps, "Skyrim Together: Shared World", Uninstall. Skyrim and your own saves stay.
+
+---
+
+# For people who want to know more
+
 An unofficial fork of [Skyrim Together Reborn](https://github.com/tiltedphoques/TiltedEvolution) in which the **server keeps one world for everybody**, the way TES3MP does for Morrowind. You log in with a name and a password, your character comes from the server, and nobody passes save files around.
 
 This is not made or supported by the Together Team. Please report problems with this version here, not to them.
@@ -22,11 +68,9 @@ This is not made or supported by the Together Team. Please report problems with 
 
 Built for a small group and mostly tested with two players on Skyrim SE 1.7.104 (Steam). Expect bugs, and back up your saves. Everyone on a server needs the same version of this mod. It does not work together with servers or clients of the normal Skyrim Together.
 
-## Install
+## Play on another server
 
-1. Close Skyrim and download the zip from the Releases page.
-2. Unpack it and double click `INSTALL - double click me.bat`. Everything is in the zip: Skyrim Together 1.8.4, this version on top of it, and the Address Library. You only need Skyrim Special Edition 1.7.104 from Steam.
-3. Double click **Skyrim Together** on your desktop. The first time it asks for a name and password: make them up and remember them. It connects to our server by itself, there is no join code. To play on another server, delete `server.txt` in `Data\SkyrimTogetherReborn\install` and start again: then it asks for a join code or an address.
+Delete `server.txt` in `Data\SkyrimTogetherReborn\install` and start again: then it asks for a join code or an address.
 
 ## Host a server
 
@@ -45,6 +89,8 @@ xmake build -y
 ```
 
 The Together Team's [build guide](https://wiki.tiltedphoques.com/tilted-online/technical-documentation/build-guide) has the details. `Libraries/TiltedConnect` has a small change in this fork, so it is included here as normal files instead of a submodule.
+
+The installer is made with `Installer/make.py`, which explains itself. It needs [Inno Setup 6](https://jrsoftware.org/isinfo.php).
 
 ## Credits
 

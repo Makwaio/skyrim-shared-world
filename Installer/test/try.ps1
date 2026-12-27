@@ -18,6 +18,7 @@ public static class Win {
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr w, StringBuilder s, int n); [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr w);
   [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr w, out R r); [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y); [DllImport("user32.dll")] static extern void mouse_event(uint f, uint x, uint y, uint d, IntPtr e);
   struct R { public int L, T, Rr, B; }
+  public static void ClickAt(int x, int y) { SetCursorPos(x, y); System.Threading.Thread.Sleep(200); mouse_event(2, 0, 0, 0, IntPtr.Zero); mouse_event(4, 0, 0, 0, IntPtr.Zero); }
   // The way somebody does it: click on the title
   public static void Click(IntPtr w) { R r; GetWindowRect(w, out r); SetCursorPos((r.L + r.Rr) / 2, r.T + 12); mouse_event(2, 0, 0, 0, IntPtr.Zero); mouse_event(4, 0, 0, 0, IntPtr.Zero); }
   delegate bool P(IntPtr w, IntPtr l);
@@ -76,7 +77,11 @@ Start-Sleep 3; $e = "$(Get-Content "$mod\env.txt" -Raw -ErrorAction SilentlyCont
 Check 'the game knows what to do' ($e -match 'STR_AUTOLOAD=STR_Start' -and $e -match 'STR_AUTOCONNECT=test.example.org:10578' -and $e -match 'STR_PASSWORD=sesame' -and $e -match 'STR_AUTOLOGIN=Bob pass1')
 Check 'the starter save is there' (Test-Path "$docs\Saves\STR_Start.ess")
 Check 'the game knows where Skyrim is' ((Get-ItemProperty 'HKCU:\Software\TiltedPhoques\TiltedEvolution\Skyrim Special Edition').TitlePath -eq $game)
-Start-Sleep 9
+Start-Sleep 3; $w = [IntPtr]::Zero; Shot '9b-game-window'
+Check 'our window is gone once the game has one' (-not [Win]::All('Skyrim Together', [ref]$w)); "  $([Win]::All('Skyrim', [ref]$w) -replace "`r?`n", ' | ')"
+Get-Process | Where-Object Name -match 'Skyrim' | ForEach-Object { "  $($_.Id) $($_.Name) $($_.MainWindowHandle) $($_.MainWindowTitle)" }
+Start-Sleep 6; Check 'and it closes itself' (-not (Get-Process | Where-Object Name -match 'Play Skyrim')); Shot '9c-after'
+Get-Process | Where-Object Name -match 'Play Skyrim' | Stop-Process -Force
 
 '--- again over it, with the server running'
 $srv = Start-Process "$game\SkyrimSE.exe" -PassThru; Start-Sleep 1
@@ -99,6 +104,6 @@ try {
     Set-Content -LiteralPath "$desk\SkyrimTogether-Installer.exe" -Stream Zone.Identifier -Value "[ZoneTransfer]`r`nZoneId=3`r`nHostUrl=https://github.com/Makwaio/skyrim-shared-world/releases/download/x/SkyrimTogether-Installer.exe"
     Start-Process explorer.exe "`"$desk\SkyrimTogether-Installer.exe`""; Start-Sleep 12; Shot 'a-warning'
     Get-Process | Where-Object { $_.MainWindowTitle -or $_.Name -match 'smartscreen' } | ForEach-Object { "  $($_.Name): $($_.MainWindowTitle)" }
-    Keys '{TAB}{ENTER}'; Start-Sleep 2; Shot 'b-more-info'
+    [Win]::ClickAt(298, 228); Start-Sleep 2; Shot 'b-more-info'
 } catch { "  $_" }
 "problems: $script:bad"; exit $script:bad
