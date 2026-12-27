@@ -3,6 +3,7 @@ name: Installer test
 on:
   push:
     branches: [installer]
+  workflow_dispatch:
 permissions:
   contents: write
 jobs:
@@ -28,7 +29,7 @@ jobs:
         shell: pwsh
         run: Installer\test\try.ps1
       - name: Pictures on their own branch
-        if: always()
+        if: always() && github.ref == 'refs/heads/installer'
         shell: pwsh
         run: |
           New-Item -ItemType Directory pics | Out-Null; Copy-Item shots\* pics; Set-Location pics
