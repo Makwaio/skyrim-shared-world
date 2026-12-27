@@ -211,6 +211,9 @@ void Prepare(HWND aWindow)
     if (!s_headingFont)
         s_headingFont = CreateFontIndirectW(&font);
     SendDlgItemMessageW(aWindow, IDC_HEADING, WM_SETFONT, reinterpret_cast<WPARAM>(s_headingFont), TRUE);
+    // Also when Windows doesn't let this take over the keyboard, it has to be on top where people see it
+    SetWindowPos(aWindow, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    SetWindowPos(aWindow, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
     SetForegroundWindow(aWindow);
 }
 

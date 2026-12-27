@@ -4,7 +4,7 @@ on:
   push:
     branches: [installer]
 permissions:
-  contents: read
+  contents: write
 jobs:
   test:
     runs-on: windows-2022
@@ -27,8 +27,10 @@ jobs:
       - name: Try it
         shell: pwsh
         run: Installer\test\try.ps1
-      - uses: actions/upload-artifact@v4
+      - name: Pictures on their own branch
         if: always()
-        with:
-          name: pictures
-          path: shots
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory pics | Out-Null; Copy-Item shots\* pics; Set-Location pics
+          git init -q -b installer-pictures; git add -A; git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -q -m 'Pictures of the last installer test'
+          git push -q -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" installer-pictures

@@ -16,7 +16,10 @@ using System; using System.Text; using System.Runtime.InteropServices;
 public static class Win {
   [DllImport("user32.dll")] static extern bool EnumWindows(P p, IntPtr l); [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr w, P p, IntPtr l);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr w, StringBuilder s, int n); [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr w);
-  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr w);
+  [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr w, out R r); [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y); [DllImport("user32.dll")] static extern void mouse_event(uint f, uint x, uint y, uint d, IntPtr e);
+  struct R { public int L, T, Rr, B; }
+  // The way somebody does it: click on the title
+  public static void Click(IntPtr w) { R r; GetWindowRect(w, out r); SetCursorPos((r.L + r.Rr) / 2, r.T + 12); mouse_event(2, 0, 0, 0, IntPtr.Zero); mouse_event(4, 0, 0, 0, IntPtr.Zero); }
   delegate bool P(IntPtr w, IntPtr l);
   static string T(IntPtr w) { var s = new StringBuilder(2000); GetWindowText(w, s, 2000); return s.ToString(); }
   public static string All(string title, out IntPtr found) { IntPtr f = IntPtr.Zero; var o = new StringBuilder();
@@ -24,7 +27,7 @@ public static class Win {
 }
 '@
 function WaitText($text, $seconds = 30) {
-    for ($i = 0; $i -lt $seconds * 2; $i++) { $w = [IntPtr]::Zero; $t = [Win]::All('Skyrim Together', [ref]$w); if ($t -match $text) { [void][Win]::SetForegroundWindow($w); Start-Sleep -Milliseconds 400; return $true }; Start-Sleep -Milliseconds 500 }
+    for ($i = 0; $i -lt $seconds * 2; $i++) { $w = [IntPtr]::Zero; $t = [Win]::All('Skyrim Together', [ref]$w); if ($t -match $text) { [Win]::Click($w); Start-Sleep -Milliseconds 400; return $true }; Start-Sleep -Milliseconds 500 }
     "  last text seen: $t" | Out-Host; return $false
 }
 function Keys($k) { [System.Windows.Forms.SendKeys]::SendWait($k); Start-Sleep -Milliseconds 300 }
@@ -61,13 +64,13 @@ Copy-Item -Force tmp\fakegame.exe "$mod\SkyrimTogether.exe"
 '--- start program, from the last page'
 Keys '{ENTER}'
 Check 'starts Steam' (WaitText 'Starting Steam' 15); Shot '4-steam'
-Check 'wants Skyrim opened once' (WaitText 'opened once' 25); Shot '5-once'
+Check 'wants Skyrim opened once' (WaitText '(?m)^OK\r?$' 25); Shot '5-once'
 Keys '{ENTER}'; Check 'waits for it' (WaitText 'Waiting for Skyrim' 10); Shot '6-waiting'
 New-Item -ItemType Directory -Force $docs | Out-Null; 'x' | Set-Content "$docs\SkyrimPrefs.ini"
 Check 'asks who you are' (WaitText 'Who are you' 25); Shot '7-who'
 Keys 'Bob Smith{ENTER}'; Check 'no spaces in a name' (WaitText 'has to be one word' 5); Shot '8-wrong'
 Keys '+{HOME}Bob{TAB}pass1{ENTER}'; Check 'starts the game' (WaitText 'Skyrim is starting' 10); Shot '9-starting'
-Start-Sleep 3; $e = Get-Content "$mod\env.txt" -Raw; "$e"
+Start-Sleep 3; $e = "$(Get-Content "$mod\env.txt" -Raw -ErrorAction SilentlyContinue)"; "$e"
 Check 'the game knows what to do' ($e -match 'STR_AUTOLOAD=STR_Start' -and $e -match 'STR_AUTOCONNECT=test.example.org:10578' -and $e -match 'STR_PASSWORD=sesame' -and $e -match 'STR_AUTOLOGIN=Bob pass1')
 Check 'the starter save is there' (Test-Path "$docs\Saves\STR_Start.ess")
 Check 'the game knows where Skyrim is' ((Get-ItemProperty 'HKCU:\Software\TiltedPhoques\TiltedEvolution\Skyrim Special Edition').TitlePath -eq $game)
