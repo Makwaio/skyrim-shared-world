@@ -26,7 +26,7 @@ It finds Skyrim by itself. When it's done, click **Finish**.
 
 <img src="Installer/pictures/name.png" width="400" alt="Type a name and a password, then click Play">
 
-Remember them: next time you're the same person again. Skyrim starts and puts you in the world, that takes a minute or two. The very first time it downloads some more, about 350 MB, and closes and opens once by itself.
+Remember them: next time you're the same person again. Skyrim starts and puts you in the world, that takes a minute or two. The very first time it downloads some more, about 400 MB, and closes and opens once by itself.
 
 Then you make your character. When you like it, press **R**, click **Ok**, type a name and press Enter. Now you're in the world with everybody.
 
@@ -68,7 +68,12 @@ This is not made or supported by the Together Team. Please report problems with 
 - **Updates through the server.** A server can send players a newer version of the mod when they join. Only updates signed with the private key that belongs to the public key in `Code/client/Services/Generic/UpdateService.cpp` are accepted. If you make your own builds and want this, put your own public key there.
 - **Mods through the server.** A server can also send its players the files of extra mods, signed the same way.
 - **NPCs that talk**, optional. Type to an NPC, or hold V and say it, and it answers in character, remembers you and can follow, fight or refuse, the same on every screen. Needs the helper in `npc` running next to the server, with [Player2](https://player2.game) or a small AI on the graphics card behind it, and whisper.cpp for speech, and `uHelperPort=8350` under `[TalkingNpcs]` in `STServer.ini`. The helper in this repository is older than the newest server, so newer NPC features may stay quiet with it.
-- **City battles**, optional and set on the server: hundreds of soldiers fight for a city, the same battle in every game.
+- **Open cities.** Walk into the big cities without a loading screen. Our server sends the mods for this, they aren't in this repository.
+- **City battles**, set on the server: the Jarl of Whiterun sends you into them, with hundreds of soldiers, the same battle in every game.
+- **Players can kill each other**, if the server allows it.
+- **Dodge.** Press the sprint key while you move sideways or backwards with a weapon in your hand.
+- **People with a life of their own.** They take shelter from rain, remember what they saw, write letters and guard their chests.
+- **The Dragonborn** walks the world as somebody of his own, with his own gear, books and home. This also comes from our server.
 - Many crash and sync fixes.
 
 ## Status
