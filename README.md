@@ -67,7 +67,8 @@ This is not made or supported by the Together Team. Please report problems with 
 - **Giving items and gold.** Activate another player to trade, or type `!gold 100`.
 - **Updates through the server.** A server can send players a newer version of the mod when they join. Only updates signed with the private key that belongs to the public key in `Code/client/Services/Generic/UpdateService.cpp` are accepted. If you make your own builds and want this, put your own public key there.
 - **Mods through the server.** A server can also send its players the files of extra mods, signed the same way.
-- **NPCs that talk**, optional. Type to an NPC, or hold V and say it, and it answers in character, remembers you and can follow, fight or refuse, the same on every screen. Needs the helper in `npc` running next to the server, with [Player2](https://player2.game) or a small AI on the graphics card behind it, and whisper.cpp for speech, and `uHelperPort=8350` under `[TalkingNpcs]` in `STServer.ini`.
+- **NPCs that talk**, optional. Type to an NPC, or hold V and say it, and it answers in character, remembers you and can follow, fight or refuse, the same on every screen. Needs the helper in `npc` running next to the server, with [Player2](https://player2.game) or a small AI on the graphics card behind it, and whisper.cpp for speech, and `uHelperPort=8350` under `[TalkingNpcs]` in `STServer.ini`. The helper in this repository is older than the newest server, so newer NPC features may stay quiet with it.
+- **City battles**, optional and set on the server: hundreds of soldiers fight for a city, the same battle in every game.
 - Many crash and sync fixes.
 
 ## Status
