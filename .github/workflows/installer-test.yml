@@ -35,3 +35,11 @@ jobs:
           New-Item -ItemType Directory pics | Out-Null; Copy-Item shots\* pics; Set-Location pics
           git init -q -b installer-pictures; git add -A; git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -q -m 'Pictures of the last installer test'
           git push -q -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" installer-pictures
+  released:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Look at the released installer the way a player gets it
+        shell: pwsh
+        run: Installer\test\released.ps1
