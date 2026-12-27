@@ -44,6 +44,8 @@ Copy-Item tmp\steam.exe $steam; Copy-Item tmp\SkyrimSE.exe $game
 [IO.File]::WriteAllText("$steam\steamapps\libraryfolders.vdf", "`"libraryfolders`"`n{`n`t`"0`"`n`t{`n`t`t`"path`"`t`t`"C:\\Program Files (x86)\\Steam`"`n`t}`n`t`"1`"`n`t{`n`t`t`"path`"`t`t`"$($lib.Replace('\','\\'))`"`n`t}`n}`n", (New-Object Text.UTF8Encoding $false))
 New-Item -Force 'HKCU:\Software\Valve\Steam' | Out-Null
 Set-ItemProperty 'HKCU:\Software\Valve\Steam' SteamPath 'c:/program files (x86)/steam'; Set-ItemProperty 'HKCU:\Software\Valve\Steam' SteamExe 'c:/program files (x86)/steam/steam.exe'
+New-Item -Force 'HKCU:\Software\Classes\steam\shell\open\command' | Out-Null; Set-ItemProperty 'HKCU:\Software\Classes\steam' 'URL Protocol' ''; Set-ItemProperty 'HKCU:\Software\Classes\steam\shell\open\command' '(default)' 'cmd.exe /c exit'
+(New-Object -ComObject Shell.Application).MinimizeAll()
 $docs = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'My Games\Skyrim Special Edition'; $desk = [Environment]::GetFolderPath('Desktop'); $common = [Environment]::GetFolderPath('CommonDesktopDirectory')
 
 '--- Defender'
@@ -87,4 +89,16 @@ $p = Start-Process "$mod\install\unins000.exe" -ArgumentList '/VERYSILENT', '/SU
 $left = @(Get-ChildItem -Recurse -File $game | ForEach-Object { $_.FullName.Substring($game.Length + 1) }); "  left: $($left -join ', ')"
 Check 'only Skyrim, the Address Library and server settings stay' ($left.Count -le 4)
 Check 'icon is gone' (-not (Test-Path "$desk\Skyrim Together.lnk") -and -not (Test-Path "$common\Skyrim Together.lnk"))
+
+'--- what Windows shows about a file from the internet'
+try {
+    New-Item -Force 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System' | Out-Null
+    Set-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System' EnableSmartScreen 1 -Type DWord; Set-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System' ShellSmartScreenLevel 'Warn'
+    Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer' SmartScreenEnabled 'Warn'
+    Copy-Item "$root\out\SkyrimTogether-Installer.exe" "$desk\SkyrimTogether-Installer.exe"
+    Set-Content -LiteralPath "$desk\SkyrimTogether-Installer.exe" -Stream Zone.Identifier -Value "[ZoneTransfer]`r`nZoneId=3`r`nHostUrl=https://github.com/Makwaio/skyrim-shared-world/releases/download/x/SkyrimTogether-Installer.exe"
+    Start-Process explorer.exe "`"$desk\SkyrimTogether-Installer.exe`""; Start-Sleep 12; Shot 'a-warning'
+    Get-Process | Where-Object { $_.MainWindowTitle -or $_.Name -match 'smartscreen' } | ForEach-Object { "  $($_.Name): $($_.MainWindowTitle)" }
+    Keys '{TAB}{ENTER}'; Start-Sleep 2; Shot 'b-more-info'
+} catch { "  $_" }
 "problems: $script:bad"; exit $script:bad
