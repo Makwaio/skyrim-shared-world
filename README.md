@@ -32,6 +32,17 @@ Then you make your character. (Does the face look strange? Pick another race onc
 
 **From now on:** double click **Skyrim Together** on your desktop. That's all. Updates come by themselves.
 
+## The server
+
+The desktop icon takes you straight into our server, you don't have to type this anywhere. It's only here in case something asks you for it.
+
+```
+Server address:   @ADDRESS@
+Server password:  @PASSWORD@
+```
+
+This password belongs to the server. Your own name and password are the ones you made up in step 3, don't share those.
+
 ## Something doesn't work
 
 | What you see | What to do |
