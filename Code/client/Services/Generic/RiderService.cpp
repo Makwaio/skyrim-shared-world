@@ -17,8 +17,10 @@
 #include <Games/ActorExtension.h>
 #include <Games/Animation/ActorMediator.h>
 #include <Games/Animation/TESActionData.h>
+#include <Games/Memory.h>
 #include <Games/References.h>
 #include <Games/TES.h>
+#include <BSCore/BSTSmartPointer.h>
 #include <PlayerCharacter.h>
 #include <World.h>
 
@@ -90,6 +92,35 @@ bool IsOnMount(const Actor* apActor) noexcept
     return s_isOnMount.Get()(apActor);
 }
 
+struct InSaddle : BSIntrusiveRefCounted // MountInteraction. Only the game makes them, and deletes them
+{
+    virtual ~InSaddle();
+    uint8_t Rest[0x28];
+};
+static_assert(sizeof(InSaddle) == 0x38);
+
+// The game's way for somebody who's on a horse already when the place loads (Actor::PutActorOnMountQuick, 37904), only with this horse
+// and not the nearest one
+bool PutInSaddle(Actor* apRider, Actor* apHorse) noexcept
+{
+    using TCanMount = bool(Actor*, Actor*);
+    using TMakeInteraction = InSaddle*(void*, Actor*, Actor*);
+    using TBegin = void(BSTSmartPointer<InSaddle>*);
+    POINTER_SKYRIMSE(TCanMount, s_canMount, 38706);
+    POINTER_SKYRIMSE(TMakeInteraction, s_makeInteraction, 40345);
+    POINTER_SKYRIMSE(TBegin, s_begin, 41532);
+
+    if (!s_canMount.Get()(apRider, apHorse))
+        return false;
+    void* const pMemory = Memory::Allocate(sizeof(InSaddle));
+    if (!pMemory)
+        return false;
+    BSTSmartPointer<InSaddle> spInteraction(s_makeInteraction.Get()(pMemory, apRider, apHorse));
+    s_begin.Get()(&spInteraction);
+    BSFixedString sits("HorseEnterInstant");
+    apRider->SendAnimationEvent(&sits);
+    return true;
+}
 bool IsHostileTo(Actor* apActor, Actor* apOther) noexcept
 {
     PAPYRUS_FUNCTION(bool, Actor, IsHostileToActor, Actor*);
@@ -193,6 +224,15 @@ bool RiderService::StaysUp(const Actor* apActor) noexcept
     return IsOnMount(apActor) && !const_cast<Actor*>(apActor)->IsDead();
 }
 
+bool RiderService::IsGettingOn(const Actor* apActor) noexcept
+{
+    {
+        std::scoped_lock _(s_lock);
+        if (!s_up.count(apActor->formID))
+            return false;
+    }
+    return !IsOnMount(apActor);
+}
 bool RiderService::IsRidingPast(uint32_t aFormId) noexcept
 {
     if (s_way == Way::kFight)
@@ -330,7 +370,7 @@ void RiderService::OnUpdate(const UpdateEvent&) noexcept
         else if (pRider->GetNiNode() && pHorse->GetNiNode())
             cpWhy = Ride(rider, pRider, pHorse, FindOwn(m_world, formId) != nullptr, cNow);
         else
-            rider.MovedAt = cNow;
+            rider.Since = rider.MovedAt = cNow; // the time to get on begins when both are there
         if (cpWhy)
             done.emplace_back(formId, cpWhy);
     }
@@ -344,9 +384,26 @@ const char* RiderService::Ride(Rider& aRider, Actor* apRider, Actor* apHorse, bo
     const bool cWasUp = std::exchange(aRider.IsUp, IsOnMount(apRider));
     if (!aRider.IsUp)
     {
-        // The copy of a rider from another game is only a picture, that one goes on trying
-        if (aIsOwn && aNow - aRider.Since > kGetsOnIn)
-            return "couldn't get on";
+        if (!aIsOwn) // sits already in the game it comes from
+        {
+            if (aNow >= aRider.NextTry)
+            {
+                aRider.NextTry = aNow + kTryAgain;
+                ++aRider.Tries;
+                spdlog::info("Riders: {:X} is put on {:X}, {}. try: {}", apRider->formID, aRider.HorseId, aRider.Tries, PutInSaddle(apRider, apHorse));
+            }
+            return nullptr;
+        }
+        if (aNow - aRider.Since > kGetsOnIn)
+            return aRider.NextTold == Clock::time_point{} ? "couldn't get on" : "was thrown off";
+        // A fight takes them away from the horse, and asking somebody again who's halfway up makes the game get them down
+        if (apRider->IsInCombat())
+        {
+            apRider->StopCombat();
+            aRider.NextTry = std::min(aRider.NextTry, aNow + 1s);
+        }
+        if (apRider->actorState.IsInFurniture())
+            return nullptr;
         if (aNow >= aRider.NextTry && Flat(apRider->position, apHorse->position) < kBeside)
         {
             aRider.NextTry = aNow + (aRider.Tries > 4 ? 30s : kTryAgain);

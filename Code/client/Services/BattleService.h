@@ -92,6 +92,7 @@ struct BattleService
     void SendTo(Actor* apActor, Fighter& aFighter, size_t aGoal, Clock::time_point aNow) noexcept;
     void UpdatePeople(Clock::time_point aNow) noexcept;
     void SendHome(Clock::time_point aNow) noexcept;
+    void FreePeople() noexcept;
     void ClearField(Clock::time_point aNow) noexcept;
     void UpdateSigns() noexcept;
     void TellFrames(Clock::time_point aNow) noexcept;
@@ -114,6 +115,7 @@ struct BattleService
     std::map<uint32_t, Fighter> m_fighters; // those this game runs
     std::map<uint32_t, Clock::time_point> m_outOfReach; // whom nobody could get to, until they try again
     std::vector<Dweller> m_people;
+    bool m_areFree{}; // nobody has an order from a battle that is long over
 
     std::mutex m_drawLock;
     struct Board

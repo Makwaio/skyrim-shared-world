@@ -162,5 +162,6 @@ enum ServerOpcode : unsigned char
     kNotifyBlessing,
     kNotifyBattle,
     kNotifyDodge,
+    kNotifyHome,
     kServerOpcodeMax
 };

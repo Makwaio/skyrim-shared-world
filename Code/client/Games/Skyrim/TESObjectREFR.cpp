@@ -6,6 +6,7 @@
 #include <Services/WorldActorsService.h>
 #include <Services/WorldMarksService.h>
 #include <Services/WorldDropsService.h>
+#include <Services/NpcTalkService.h>
 #include <World.h>
 #include <Services/PapyrusService.h>
 #include <Events/ActivateEvent.h>
@@ -152,6 +153,21 @@ void TESObjectREFR::Save_Reversed(const uint32_t aChangeFlags, Buffer::Writer& a
 }
 
 #endif
+
+ExtraTextDisplayData* ExtraTextDisplayData::Create(const char* acpName) noexcept
+{
+    // Made by hand like CommonLib does (ExtraTextDisplayData::SetName); the crashes it used to cause came from a fixed
+    // address of another game version for its virtual table
+    POINTER_SKYRIMSE(void*, s_vtable, 186855);
+    auto* pText = static_cast<ExtraTextDisplayData*>(Memory::Allocate(sizeof(ExtraTextDisplayData)));
+    std::memset(static_cast<void*>(pText), 0, sizeof(ExtraTextDisplayData));
+    *reinterpret_cast<void**>(pText) = s_vtable.Get();
+    new (&pText->DisplayName) BSFixedString(acpName);
+    pText->usCustomNameLength = static_cast<uint16_t>(std::strlen(acpName));
+    pText->iOwnerInstance = -2;
+    pText->fTemperFactor = 1.f;
+    return pText;
+}
 
 TESObjectREFR* TESObjectREFR::GetByHandle(uint32_t aHandle) noexcept
 {
@@ -682,17 +698,7 @@ ExtraDataList* TESObjectREFR::GetExtraDataFromItem(const Inventory::Entry& arEnt
 
     if (!arEntry.CustomName.empty())
     {
-        // Made by hand like CommonLib does (ExtraTextDisplayData::SetName); the crashes it used to cause came from a fixed
-        // address of another game version for its virtual table
-        POINTER_SKYRIMSE(void*, s_vtable, 186855);
-        auto* pText = static_cast<ExtraTextDisplayData*>(Memory::Allocate(sizeof(ExtraTextDisplayData)));
-        std::memset(static_cast<void*>(pText), 0, sizeof(ExtraTextDisplayData));
-        *reinterpret_cast<void**>(pText) = s_vtable.Get();
-        new (&pText->DisplayName) BSFixedString(arEntry.CustomName.c_str());
-        pText->usCustomNameLength = static_cast<uint16_t>(arEntry.CustomName.size());
-        pText->iOwnerInstance = -2;
-        pText->fTemperFactor = 1.f;
-        pExtraDataList->Add(ExtraDataType::TextDisplayData, pText);
+        pExtraDataList->Add(ExtraDataType::TextDisplayData, ExtraTextDisplayData::Create(arEntry.CustomName.c_str()));
     }
 
     if (pExtraDataList->data == nullptr)
@@ -1239,6 +1245,8 @@ TP_MAKE_THISCALL(HookRemoveInventoryItem, TESObjectREFR, BSPointerHandle<TESObje
 
         if (apMoveToRef && aCount > 0 && apThis == PlayerCharacter::Get() && apMoveToRef->formType == Actor::Type && static_cast<Actor*>(apMoveToRef)->GetExtension()->IsRemotePlayer())
             World::Get().GetRunner().Queue([formId = apMoveToRef->formID, item]() { World::Get().ctx().at<WorldActorsService>().OnItemGiven(formId, item); });
+        else if (apMoveToRef && aCount > 0 && apThis == PlayerCharacter::Get() && apMoveToRef->formType == Actor::Type) // an NPC
+            World::Get().GetRunner().Queue([formId = apMoveToRef->formID, itemId = apItem->formID, dropped]() { World::Get().ctx().at<NpcTalkService>().OnHanded(formId, itemId, dropped); });
 
         QueueReferenceInventoryChange(InventoryChangeEvent(apThis->formID, std::move(item)), apMoveToRef);
     }

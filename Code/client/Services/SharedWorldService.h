@@ -4,6 +4,7 @@
 #include <Games/Events.h>
 
 #include <array>
+#include <atomic>
 #include <deque>
 #include <optional>
 
@@ -22,6 +23,7 @@ struct NotifyWorldChunk;
 struct NotifyWorldSaveRequest;
 struct NotifyCharacterData;
 struct NotifyQuestRewards;
+struct EquipmentChangeEvent;
 
 /**
  * Shared world, client side: downloads the server's world save and loads it after logging in,
@@ -54,6 +56,7 @@ struct SharedWorldService final : BSTEventSink<TESLoadGameEvent>, BSTEventSink<T
     void OnWorldSaveRequest(const NotifyWorldSaveRequest& acMessage) noexcept;
     void OnCharacterData(const NotifyCharacterData& acMessage) noexcept;
     void OnQuestRewards(const NotifyQuestRewards& acMessage) noexcept;
+    void OnEquipmentChange(const EquipmentChangeEvent& acEvent) noexcept;
 
     BSTEventResult OnEvent(const TESLoadGameEvent*, const EventDispatcher<TESLoadGameEvent>*) override;
     BSTEventResult OnEvent(const TESContainerChangedEvent*, const EventDispatcher<TESContainerChangedEvent>*) override;
@@ -140,6 +143,10 @@ struct SharedWorldService final : BSTEventSink<TESLoadGameEvent>, BSTEventSink<T
     std::optional<SharedCharacter::Data> m_characterData;
     std::chrono::steady_clock::time_point m_characterNextStep{};
     std::chrono::steady_clock::time_point m_characterLastSent{};
+    std::atomic<bool> m_characterChanged{false}; // something went into or out of the bag, or was put on or taken off
+    std::chrono::steady_clock::time_point m_characterChangedAt{};
+    bool m_characterUnsent{false};
+    std::chrono::steady_clock::time_point m_characterQuietUntil{}; // still being put together, don't send it early
     std::chrono::steady_clock::time_point m_raceMenuAskedAt{};
     bool m_raceMenuSeen{false};
     bool m_looksChanged{false};      // the world's character looked different: reload once applied
@@ -199,6 +206,7 @@ struct SharedWorldService final : BSTEventSink<TESLoadGameEvent>, BSTEventSink<T
     entt::scoped_connection m_saveRequestConnection;
     entt::scoped_connection m_characterConnection;
     entt::scoped_connection m_rewardsConnection;
+    entt::scoped_connection m_equipmentConnection;
 };
 
 // Loads the save the desktop icon asks for, once the main menu is there. Every frame, on the main thread.

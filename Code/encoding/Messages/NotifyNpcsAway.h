@@ -43,6 +43,10 @@ struct NotifyNpcsAway final : ServerMessage
         kShelter = 33554432, // out of the rain
         kVisits = 67108864, // friends drop by each other
         kGrief = 134217728,  // the dead are missed
+        kHandOver = 536870912, // they pick up what players tell them to, and take and give things
+        kRefuses = 268435456, // who turns a player away for being rude doesn't sell them anything in the game's menu either
+        kFarTalk = 1073741824, // out in the open, where hardly anybody is, voices carry a lot further
+        kOwnWords = 2147483648u, // the game's own greetings don't talk over what somebody just said
         kTies = 4194304, // NPCs like or hate each other, gossip, and sometimes it comes to blows
         kTowns = 8388608, // neighbours stand together against dragons and bandits
         kSleepers = 262144, // nobody talks in bed, players can wake them

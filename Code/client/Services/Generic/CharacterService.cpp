@@ -1008,6 +1008,7 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
         }
 
         pActor = Actor::Create(pNpc);
+        LeveledNpcSystem::KeepName(pActor, Cast<TESNPC>(TESForm::GetById(m_world.GetModSystem().GetGameId(acMessage.BaseId))), acMessage.LeveledNpcPickId != GameId{} ? pNpc : nullptr);
     }
     else
     {
@@ -2157,7 +2158,11 @@ void CharacterService::RequestServerAssignment(const entt::entity aEntity) const
         spdlog::info("No leveled pick recoverable for temp base {:X} (actor {:X}), identity sync unavailable", pNpc->formID, pActor->formID);
     }
 
-    if (pNpc->IsTemporary())
+    // Who they are, not whose face they have. The others make them from the pick, and take the name from here.
+    TESNPC* const pOriginal = isTemporary && message.LeveledNpcPickId != GameId{} ? LeveledNpcSystem::GetOriginalBase(pActor) : nullptr;
+    if (pOriginal && !pOriginal->IsTemporary())
+        pNpc = pOriginal;
+    else if (pNpc->IsTemporary())
         pNpc = pNpc->GetTemplateBase();
 
     if (isTemporary)
@@ -2350,6 +2355,7 @@ Actor* CharacterService::CreateCharacterForEntity(entt::entity aEntity) const no
         }
 
         pActor = Actor::Create(pNpc);
+        LeveledNpcSystem::KeepName(pActor, Cast<TESNPC>(TESForm::GetById(m_world.GetModSystem().GetGameId(acMessage.BaseId))), acMessage.LeveledNpcPickId != GameId{} ? pNpc : nullptr);
     }
 
     auto& remoteComponent = m_world.get<RemoteComponent>(aEntity);

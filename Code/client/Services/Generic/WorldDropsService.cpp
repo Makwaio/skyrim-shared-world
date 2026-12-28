@@ -360,6 +360,27 @@ void WorldDropsService::OnUpdate(const UpdateEvent&) noexcept
     }
 }
 
+uint32_t WorldDropsService::NumberOf(uint32_t aRefId) const noexcept
+{
+    const auto it = std::find_if(m_things.begin(), m_things.end(), [&](const auto& acThing) { return acThing.second.RefId == aRefId; });
+    return aRefId && it != m_things.end() ? it->first : 0;
+}
+
+uint32_t WorldDropsService::RefOf(uint32_t aNumber) const noexcept
+{
+    const auto it = m_things.find(aNumber);
+    return it != m_things.end() ? it->second.RefId : 0;
+}
+
+void WorldDropsService::OnTakenByNpc(uint32_t aRefId) noexcept
+{
+    for (auto& [id, thing] : m_things)
+    {
+        if (thing.RefId == aRefId)
+            thing.Seen = std::chrono::steady_clock::now() - 1min;
+    }
+}
+
 void WorldDropsService::Describe(std::string& aOut) const noexcept
 {
     for (const auto& [id, thing] : m_things)

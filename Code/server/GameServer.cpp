@@ -163,7 +163,7 @@ ServerSettings GetSettings(const Player* apPlayer)
     settings.DeathSystemEnabled = bEnableDeathSystem;
     settings.SyncPlayerCalendar = bSyncPlayerCalendar;
     settings.AutoPartyJoin = bAutoPartyJoin;
-    settings.ConsoleCommandsAllowed = bAllowConsoleCommands;
+    settings.ConsoleCommandsAllowed = bAllowConsoleCommands && !GameServer::Get()->GetWorld().GetWorldStoreService().IsNoConsole(apPlayer);
     settings.GoldDropMultiplier = uGoldDropMultiplier.value_as<uint32_t>();
     settings.DodgeEnabled = bDodge;
     settings.QuickCastEnabled = GameServer::Get()->GetWorld().GetWorldStoreService().IsQuickCaster(apPlayer);
@@ -638,7 +638,22 @@ bool GameServer::OfferUpdate(const ConnectionId_t aConnectionId, const String& a
         return false;
     }
     spdlog::info("Sending version {} to {:x} ({} KB)", BUILD_COMMIT, aConnectionId, pPackage->size() / 1024);
-    m_updates[aConnectionId] = {std::move(pPackage), 0, std::chrono::steady_clock::now()};
+    // fix26_resume: the last pieces come twice, the game leaves out what it has
+    char address[48]{};
+    GetConnectionInfo(aConnectionId).m_addrRemote.ToString(address, 48, false);
+    uint32_t first = 0;
+    if (const auto it = m_updateBreaks.find(address); it != m_updateBreaks.end())
+    {
+        if (std::chrono::steady_clock::now() - it->second.At < std::chrono::seconds(5) && it->second.Arrived > 3)
+            first = it->second.Arrived - 2;
+        m_updateBreaks.erase(it);
+    }
+    if (first)
+        spdlog::info("Download to {:x} goes on at piece {}", aConnectionId, first);
+    UpdateDownload download{std::move(pPackage), first, std::chrono::steady_clock::now()};
+    download.Address = address;
+    download.First = download.Arrived = first;
+    m_updates[aConnectionId] = std::move(download);
     return true;
 }
 
@@ -675,6 +690,9 @@ void GameServer::SendUpdates() noexcept
             continue;
         }
         const auto cStatus = GetConnectionStatus(id);
+        const uint64_t cUnderWay = static_cast<uint64_t>(std::max(0, cStatus.m_cbPendingReliable)) + static_cast<uint64_t>(std::max(0, cStatus.m_cbSentUnackedReliable));
+        if (download.Sent > cUnderWay)
+            download.Arrived = std::max(download.Arrived, download.First + static_cast<uint32_t>((download.Sent - cUnderWay) / UpdatePackage::kChunkSize));
         if (download.NextIndex < cCount)
             SetPace(id, download.Pace, download.Sent, cStatus, m_updates.size() + m_modPacks.size());
         for (int i = 0; i < 8 && download.NextIndex < cCount; ++i)
@@ -811,7 +829,12 @@ void GameServer::OnConnection(const ConnectionId_t aHandle)
 void GameServer::OnDisconnection(const ConnectionId_t aConnectionId, EDisconnectReason aReason)
 {
     m_adminSessions.erase(aConnectionId);
-    m_updates.erase(aConnectionId);
+    if (const auto it = m_updates.find(aConnectionId); it != m_updates.end())
+    {
+        if (!it->second.Address.empty())
+            m_updateBreaks[it->second.Address] = {it->second.Arrived, std::chrono::steady_clock::now()};
+        m_updates.erase(it);
+    }
     m_modPacks.erase(aConnectionId);
     m_modPackStates.erase(aConnectionId);
 

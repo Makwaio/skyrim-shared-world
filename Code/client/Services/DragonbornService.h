@@ -9,6 +9,7 @@
 
 struct World;
 struct NotifyLetter;
+struct NotifyHome;
 struct NotifyBlessing;
 struct TransportService;
 struct UpdateEvent;
@@ -41,6 +42,7 @@ struct DragonbornService
   protected:
     void OnDragonborn(const NotifyDragonborn& acMessage) noexcept;
     void OnLetter(const NotifyLetter& acMessage) noexcept;
+    void OnHome(const NotifyHome& acMessage) noexcept;
     void OnBlessing(const NotifyBlessing& acMessage) noexcept;
     void OnUpdate(const UpdateEvent& acEvent) noexcept;
     void OnDisconnected(const DisconnectedEvent&) noexcept;
@@ -54,15 +56,21 @@ struct DragonbornService
     void MakeStrong(Actor* apActor, const NotifyDragonborn& acMessage) noexcept;
     void TakeOff(Actor* apActor, const glm::vec3& acGoal, float aHeight, bool aIsFleeing) noexcept;
     void Fly(Actor* apActor, float aDelta) noexcept;
+    void Circle(Actor* apActor, const Actor* apBelow, float aDelta) noexcept;
+    void Shoot(Actor* apActor, const Actor* apBelow) noexcept;
     void Rush(Actor* apActor, float aDelta, bool aIsMine) noexcept;
     void Land(Actor* apActor) noexcept;
     void ShowWings(Actor* apActor, float aDelta) noexcept;
     void ShowHalo(Actor* apActor) noexcept;
     void ShowGlory(Actor* apActor) noexcept;
+    void HangShield(Actor* apActor) noexcept;
+    void SpareTheFallen(Actor* apActor) noexcept;
     void UseHands(Actor* apActor, bool aIsMine) noexcept;
+    void FreeHim(Actor* apActor, bool aIsMine) noexcept;
     void LeaveWork(Actor* apActor, bool aIsMine) noexcept;
     void ShowAs(Actor* apActor, int aLook) noexcept;
     void TellSoul() noexcept;
+    void Furnish() noexcept;
 
     using Clock = std::chrono::steady_clock;
     struct Flight
@@ -110,6 +118,9 @@ struct DragonbornService
     float m_health{}; // all of it, as the server wants it
     bool m_isNew{}; // he was just brought in, his wounds come after his strength
     Flight m_flight{};
+    uint32_t m_below{};                 // whom he circles above
+    float m_round{};                    // where on the circle he is
+    Clock::time_point m_comesDown{};    // since when he is on his way down from there
     Whirlwind m_rush{};
     glm::vec3 m_stoodAt{};
     std::chrono::steady_clock::time_point m_stoodSince{};
@@ -121,11 +132,23 @@ struct DragonbornService
         int Stage{}; // see ShowGlory
     } m_glory{}; // white, with red eyes
     const void* m_pHaloOn{}; // the model that has the halo, a new one has none
+    const void* m_pHung{};   // the model of the shield on his back
+    struct Mercy
+    {
+        Clock::time_point Until{};
+        float Aggression{};
+        bool IsCalmed{};
+    };
+    std::map<uint32_t, Mercy> m_mercy; // who gave up in a fight with him
     uint32_t m_thing{}, m_givenUp{}; // what he should work at, and what he couldn't get to
     uint8_t m_task{};
     Hands m_hands{};
     bool m_isHeld{}; // may not take a step
+    uint32_t m_life{}; // his life state as the game counts it, see FreeHim
+    Clock::time_point m_lifeSince{};
     Clock::time_point m_nextWork{};
+    std::map<uint32_t, bool> m_home; // pieces of his house and garden: whether they are there
+    Clock::time_point m_nextHome{};
     int m_nature{-1}; // as the server knows it
     Clock::time_point m_nextSoul{};
     bool m_isHere{};
@@ -138,6 +161,7 @@ struct DragonbornService
 
     entt::scoped_connection m_dragonbornConnection;
     entt::scoped_connection m_letterConnection;
+    entt::scoped_connection m_homeConnection;
     entt::scoped_connection m_blessingConnection;
     entt::scoped_connection m_updateConnection;
     entt::scoped_connection m_disconnectedConnection;

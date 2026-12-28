@@ -73,7 +73,7 @@ struct WorldMarksService
     };
 
     void Look(uint32_t aFormId) noexcept;
-    void ReportMoved(uint32_t aButton, bool aSprangBack) noexcept;
+    void ReportMoved(uint32_t aButton, bool aSprangBack, bool aDoorsOnly) noexcept;
     void UpdatePillars() noexcept;
     void UpdateValues() noexcept;
     void UpdateScripts() noexcept;
@@ -90,7 +90,12 @@ struct WorldMarksService
 
     std::map<uint32_t, Mark> m_marks;     // form id in this game
     std::map<uint32_t, TimePoint> m_look; // just used by the player: see what became of it
-    std::map<uint32_t, bool> m_levers;    // of those, levers and the like: were they pulled before
+    struct Used
+    {
+        bool Open;
+        bool Lever;
+    };
+    std::map<uint32_t, Used> m_levers;    // of those, everything Skyrim calls open or closed: which it was before, and is it a lever
     // Doors that people of this game went through. They close them behind them, so it only counts once the door is at rest
     struct NpcDoor
     {

@@ -85,7 +85,7 @@ struct AccountState
     uint32_t TradesGot{};
 };
 
-static const char* const kPlugins[] = {"Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm", "ccBGSSSE001-Fish.esm"};
+static const char* const kPlugins[] = {"Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm", "ccBGSSSE001-Fish.esm", "TogetherDragonborn.esp", "TogetherDragonbornHome.esp"};
 
 struct Bot final : Client
 {

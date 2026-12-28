@@ -5,6 +5,7 @@
 
 #include <TESObjectREFR.h>
 #include <Games/ActorExtension.h>
+#include <Services/NpcTalkService.h>
 
 #include <Forms/TESTopicInfo.h>
 #include <Forms/TESQuest.h>
@@ -38,6 +39,12 @@ void TP_MAKE_THISCALL(HookShowSubtitle, SubtitleManager, TESObjectREFR* apSpeake
     Actor* pActor = Cast<Actor>(apSpeaker);
     const bool isNpc = pActor && !pActor->GetExtension()->IsPlayer();
     const bool isPlayerDialogue = isNpc && MenuTopicManager::IsPlayerDialogueSpeaker(pActor);
+    if (isNpc && !isPlayerDialogue && NpcTalkService::IsHushed(pActor))
+    {
+        const BGSScene* pOwn = pActor->GetCurrentScene();
+        if (!pOwn || !pOwn->isPlaying)
+            return;
+    }
     const bool shouldSyncSubtitle = apSubtitleText && isNpc && (pActor->GetExtension()->IsLocal() || isPlayerDialogue);
     if (shouldSyncSubtitle)
     {

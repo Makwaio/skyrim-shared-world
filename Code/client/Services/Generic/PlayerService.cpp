@@ -315,6 +315,13 @@ static void BringBodiesBack() noexcept
 // Doesn't seem to respawn quite yet
 void PlayerService::RunPostDeathUpdates() noexcept
 {
+    // NoConsole: whoever may not type commands here doesn't keep a god mode from before either. The one after a death stays.
+    if (!m_godmodeStart && m_transport.IsConnected() && !m_world.GetServerSettings().ConsoleCommandsAllowed && PlayerCharacter::IsGodMode())
+    {
+        PlayerCharacter::SetGodMode(false);
+        spdlog::info("God mode turned off, this server doesn't allow it for this player");
+    }
+
     if (!m_isDeathSystemEnabled)
         return;
 

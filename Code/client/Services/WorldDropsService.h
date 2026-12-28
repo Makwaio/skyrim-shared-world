@@ -32,6 +32,11 @@ struct WorldDropsService
 
     // For a list of what this game knows
     void Describe(std::string& aOut) const noexcept;
+    // The number of a thing on the ground is the same in every game. 0 when it isn't one of them, or not here
+    [[nodiscard]] uint32_t NumberOf(uint32_t aRefId) const noexcept;
+    [[nodiscard]] uint32_t RefOf(uint32_t aNumber) const noexcept;
+    // Somebody this game runs has just taken it. Without that, a thing seen for only a moment would be put down once more.
+    void OnTakenByNpc(uint32_t aRefId) noexcept;
 
   protected:
     void OnUpdate(const UpdateEvent&) noexcept;

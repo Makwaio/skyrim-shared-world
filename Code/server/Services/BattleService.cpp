@@ -117,6 +117,25 @@ bool BattleService::IsDone(entt::entity aEntity) const noexcept
     return pCharacter && pCharacter->SpawnTag.ModId == NotifySpawnEnemies::kBattleTag && (pCharacter->IsDead() || (!m_battle.IsOn() && !(m_holder && pCharacter->SpawnTag.BaseId && Now() - m_ended >= kRaidersLeave)));
 }
 
+bool BattleService::IsVictim(entt::entity aEntity, bool aHasName) const noexcept
+{
+    const BattleGround* pGround = m_battle.GetGround();
+    const auto* pForm = m_world.try_get<FormIdComponent>(aEntity);
+    // Raiders who are still around when it's decided go on for a while
+    if (!pGround || !pForm || (!m_battle.IsOn() && Now() - m_ended >= kRaidersLeave))
+        return false;
+    const auto cIsThem = [&](uint32_t aId) { return pForm->Id == IdOf(kSkyrim, aId); };
+    if (std::any_of(pGround->People.begin(), pGround->People.end(), [&](const BattleGround::Person& acPerson) { return cIsThem(acPerson.Id); }) || std::any_of(pGround->Guards.begin(), pGround->Guards.end(), cIsThem))
+        return true;
+    const auto* pCell = m_world.try_get<CellIdComponent>(aEntity);
+    const auto* pMovement = m_world.try_get<MovementComponent>(aEntity);
+    if (!aHasName || !pCell || !pMovement)
+        return false;
+    if (!pCell->WorldSpaceId)
+        return pCell->Cell && pCell->Cell == IdOf(kSkyrim, pGround->Inside.CellId);
+    return (pCell->WorldSpaceId == IdOf(kSkyrim, kTamriel) || pCell->WorldSpaceId == IdOf(kSkyrim, pGround->WorldId)) && Battle::IsNear(*pGround, ToSpot(pMovement->Position));
+}
+
 GameId BattleService::WorldOf(uint8_t aCity, const GameId& acCityWorld) const noexcept
 {
     const GameId cTamriel = IdOf(kSkyrim, kTamriel);

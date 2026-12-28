@@ -2,6 +2,7 @@
 
 #include <Events/PacketEvent.h>
 #include <Messages/NotifyDragonborn.h>
+#include <Messages/NotifyHome.h>
 
 #include <deque>
 #include <map>
@@ -96,6 +97,7 @@ struct DragonbornService
     void SendLetter(const Player* apPlayer, const Letter& acLetter, bool aIsNew) const noexcept;
     void Shelve(const Book& acBook) noexcept;
     void SendBook(const Player* apPlayer, const Book& acBook) const noexcept;
+    void Furnish(const std::string& acEdition, const std::string& acShown, const std::string& acHidden) noexcept;
     void HandOver(uint32_t aLetter, const std::string& acTo, uint32_t aPlace) noexcept;
     void HandKey(const std::string& acTo) const noexcept;
     void OnLock(const PacketEvent<LockChangeRequest>& acMessage) noexcept;
@@ -119,6 +121,7 @@ struct DragonbornService
     Place m_at{};
     std::string m_mode;
     std::string m_with;
+    std::string m_meet; // plugin|id of whoever he wants to talk to now
     std::map<ConnectionId_t, uint64_t> m_told; // what each game believes he does, how he looks and what he works at
     std::optional<glm::vec3> m_mark;           // on the map of Skyrim
     std::map<ConnectionId_t, uint8_t> m_natures; // of the players, the bits of NotifyBlessing
@@ -134,6 +137,8 @@ struct DragonbornService
     std::vector<Letter> m_letters;
     std::map<uint32_t, Book> m_books; // by their place on the shelf, out of the helper: nothing of it is kept here
     std::set<ConnectionId_t> m_hasMail; // who was sent the texts
+    NotifyHome m_home{};                // what he has made for his house, out of the helper too
+    std::string m_homeEdition;          // the helper's own number for it
     bool m_hasLetters{};
     std::map<uint32_t, std::chrono::steady_clock::time_point> m_lockAt; // when the door of his library and his chest fall into their lock again
 

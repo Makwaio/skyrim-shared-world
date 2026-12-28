@@ -58,12 +58,20 @@ Console::Setting uTalkDistance{"TalkingNpcs:uTalkDistance", "How far away someon
 Console::Setting bTowns{"TalkingNpcs:bTowns", "Neighbours stand together against dragons and bandits, and help the players they like", true};
 Console::Setting bSleepers{"TalkingNpcs:bSleepers", "NPCs in bed do not talk, and get up first when a player talks to them", true};
 Console::Setting bOrders{"TalkingNpcs:bOrders", "Whoever follows a player does what they say: wait, sneak, search that chest, attack that one", true};
+Console::Setting bRefusals{"TalkingNpcs:bRefusals", "Drivers, innkeepers, merchants and trainers who turned a player away for being rude don't serve them in the menu either, until they make up for it", true};
+Console::Setting bFistfights{"TalkingNpcs:bFistfights", "NPCs have a fistfight with a player when both want it: no weapons, nobody dies", true};
+Console::Setting bBody{"TalkingNpcs:bBody", "NPCs keep their distance, slow down, stop, come closer or go away when a player asks for it", true};
+Console::Setting bRecord{"TalkingNpcs:bRecord", "The games tell the helper's record what NPCs really did after they decided something", true};
+Console::Setting bTired{"TalkingNpcs:bTired", "NPCs who come along get tired: some grumble, some turn back unless a player talks them into going on. Real followers never do", true};
+Console::Setting bFarTalk{"TalkingNpcs:bFarTalk", "Out in the open, with hardly anybody around, players can talk to someone up to 60 meters away whom they look at or call by name", true};
+Console::Setting bOwnWords{"TalkingNpcs:bOwnWords", "The game's own greetings and side remarks stay silent for whoever is in a talk, and three minutes after it", true};
 Console::Setting bDebts{"TalkingNpcs:bDebts", "Players can haggle with merchants and borrow gold from NPCs, who come to get it back", true};
 Console::Setting bReacts{"TalkingNpcs:bReacts", "NPCs say something about how a player looks and what they just did", true};
 Console::Setting bTies{"TalkingNpcs:bTies", "NPCs have friends and grudges, gossip about players, and now and then two of them have a fistfight", true};
 Console::Setting bFightTalk{"TalkingNpcs:bFightTalk", "A hit or a fight breaks off what an NPC is saying, and they say something about that instead", true};
 Console::Setting bShelter{"TalkingNpcs:bShelter", "People get out of the rain and talk about the weather", true};
 Console::Setting bVisits{"TalkingNpcs:bVisits", "NPCs drop by their friends and neighbours", true};
+Console::Setting bHandOver{"TalkingNpcs:bHandOver", "NPCs pick up or bring what lies on the ground when they are told to, and players can hand them things and trade", true};
 Console::Setting bGrief{"TalkingNpcs:bGrief", "People go to a neighbour who was killed, miss their friends and know who did it", true};
 Console::Setting bMinds{"TalkingNpcs:bMinds", "NPCs only know what they saw or were told, and pass it on to each other", true};
 Console::Setting bNews{"TalkingNpcs:bNews", "NPCs hear what players have been doing", true};
@@ -77,7 +85,7 @@ constexpr auto kRummages = std::chrono::seconds(8); // everything they take in o
 
 uint32_t PartsOn() noexcept
 {
-    return static_cast<uint32_t>((bShelter ? NotifyNpcsAway::kShelter : 0) | (bVisits ? NotifyNpcsAway::kVisits : 0) | (bGrief ? NotifyNpcsAway::kGrief : 0) | (bFightTalk ? NotifyNpcsAway::kFightTalk : 0) | (bOrders ? NotifyNpcsAway::kOrders : 0) | (bDebts ? NotifyNpcsAway::kDebts : 0) | (bReacts ? NotifyNpcsAway::kReacts : 0) | (bTies ? NotifyNpcsAway::kTies : 0) | (bTowns ? NotifyNpcsAway::kTowns : 0) | (bSleepers ? NotifyNpcsAway::kSleepers : 0) | (bStartTalks ? NotifyNpcsAway::kStartTalks : 0) | (bTalkTogether ? NotifyNpcsAway::kTalkTogether : 0) | (bSmokeTogether ? NotifyNpcsAway::kSmokeTogether : 0) |
+    return static_cast<uint32_t>((bRefusals ? NotifyNpcsAway::kRefuses : 0) | (bOwnWords ? NotifyNpcsAway::kOwnWords : 0) | (bFarTalk ? NotifyNpcsAway::kFarTalk : 0) | (bShelter ? NotifyNpcsAway::kShelter : 0) | (bVisits ? NotifyNpcsAway::kVisits : 0) | (bGrief ? NotifyNpcsAway::kGrief : 0) | (bHandOver ? NotifyNpcsAway::kHandOver : 0) | (bFightTalk ? NotifyNpcsAway::kFightTalk : 0) | (bOrders ? NotifyNpcsAway::kOrders : 0) | (bDebts ? NotifyNpcsAway::kDebts : 0) | (bReacts ? NotifyNpcsAway::kReacts : 0) | (bTies ? NotifyNpcsAway::kTies : 0) | (bTowns ? NotifyNpcsAway::kTowns : 0) | (bSleepers ? NotifyNpcsAway::kSleepers : 0) | (bStartTalks ? NotifyNpcsAway::kStartTalks : 0) | (bTalkTogether ? NotifyNpcsAway::kTalkTogether : 0) | (bSmokeTogether ? NotifyNpcsAway::kSmokeTogether : 0) |
                                  (bKillableChildren ? NotifyNpcsAway::kKillableChildren : 0) | (bLeadTheWay ? NotifyNpcsAway::kLeadTheWay : 0) | (bGuardsGoBack ? NotifyNpcsAway::kGuardsGoBack : 0) | (bBribes ? NotifyNpcsAway::kBribes : 0) | (bDailyLife ? NotifyNpcsAway::kDailyLife : 0) | (bJoints ? NotifyNpcsAway::kJoints : 0) |
                                  (bReports ? NotifyNpcsAway::kReports : 0) | (bPlans ? NotifyNpcsAway::kPlans : 0) | (bMortals ? NotifyNpcsAway::kMortals : 0) | (bHires ? NotifyNpcsAway::kHires : 0) |
                                  (bQuietPlaces ? NotifyNpcsAway::kQuietPlaces : 0) | (bTrips ? NotifyNpcsAway::kTrips : 0) | (bSmokeAgain ? NotifyNpcsAway::kSmokeAgain : 0) | (bVoices ? NotifyNpcsAway::kVoices : 0) |
@@ -224,8 +232,33 @@ bool IsAllowed(const std::string& acAction, bool aIsChild, bool aIsGuard, bool a
         return bDebts && gold && gold <= 2 * kMostLoot;
     if (std::sscanf(acAction.c_str(), "deal %u%c", &count, &rest) == 1)
         return bDebts && count && count <= 25;
+    if (acAction == "refuse" || acAction == "serve")
+        return bRefusals;
+    if (std::sscanf(acAction.c_str(), "refuses %x%c", &item, &rest) == 1)
+        return bRefusals && item < 0x05000000;
+    if (acAction == "fists")
+        return bFistfights;
+    if (acAction == "tired grumble" || acAction == "tired turn" || acAction == "tired leave")
+        return bTired;
+    if (acAction.rfind("body ", 0) == 0)
+    {
+        static const std::set<std::string> s_ways{"space", "far", "closer", "walk", "run", "normal", "wait", "away"};
+        return bBody && s_ways.count(acAction.substr(5));
+    }
     if (std::sscanf(acAction.c_str(), "owes %x %u%c", &item, &gold, &rest) == 2)
         return bDebts && item < 0x05000000 && gold <= 2 * kMostLoot;
+    if (acAction == "offer" || acAction == "took" || acAction == "giveback")
+        return bHandOver;
+    if (std::sscanf(acAction.c_str(), "wear %x%c", &item, &rest) == 1)
+        return bHandOver && item && item < 0x05000000;
+    if (std::sscanf(acAction.c_str(), "hand %x %u %u%c", &item, &count, &gold, &rest) == 3)
+        return bHandOver && item && count && count <= 20 && gold <= kMostLoot;
+    if (acAction.rfind("pickup ", 0) == 0 || acAction.rfind("fetch ", 0) == 0)
+    {
+        char kind = 0; // a shared drop, something that was always there, or only in the game of the player who asked
+        const bool cIsOne = std::sscanf(acAction.c_str() + acAction.find(' '), " %c%8x%c", &kind, &item, &rest) == 3 && rest == ' ' && item && (kind == 'd' || kind == 'r' || kind == 'n');
+        return bHandOver && cIsOne && acAction.size() <= 70 && std::all_of(acAction.begin(), acAction.end(), [](const char c) { return c >= ' ' && c < 127; });
+    }
     if (std::sscanf(acAction.c_str(), "where %x%c", &item, &rest) == 1)
         return bHires && item && item < 0x05000000;
     if (acAction.rfind("strike ", 0) == 0)
@@ -404,7 +437,19 @@ void NpcTalkService::OnTalk(const PacketEvent<RequestNpcTalk>& acMessage) noexce
         cut.Action = "cut";
         GameServer::Get()->SendToPlayersInRange(cut, cEntity);
     }
-    const bool cIsQuiet = cIsDebts || cIsDaily || cIsWatch || cIsStep || cIsDeed || cIsWhere;
+    // Said in the game's own dialogue: they know this player's name now
+    const bool cIsNamed = packet.IsEvent && packet.Text == "named:";
+    if (cIsNamed && packet.OtherId)
+        return;
+    // What became of something they decided, for the record
+    const bool cIsDid = packet.IsEvent && std::string(packet.Text.c_str()).rfind("did:", 0) == 0;
+    if (cIsDid && (!bRecord || packet.OtherId))
+        return;
+    // How long somebody has been on the road with this player
+    const bool cIsTired = packet.IsEvent && std::string(packet.Text.c_str()).rfind("tired:", 0) == 0;
+    if (cIsTired && (!bTired || packet.OtherId))
+        return;
+    const bool cIsQuiet = cIsTired || cIsDid || cIsNamed || cIsDebts || cIsDaily || cIsWatch || cIsStep || cIsDeed || cIsWhere;
 
     const auto cNow = std::chrono::steady_clock::now();
     const auto cIsBusy = [&](uint32_t aId) { return m_answers.count(aId) || std::any_of(m_chats.begin(), m_chats.end(), [&](const auto& acChat) { return acChat.first == aId || acChat.second.OtherId == aId; }); };
@@ -429,12 +474,12 @@ void NpcTalkService::OnTalk(const PacketEvent<RequestNpcTalk>& acMessage) noexce
             return;
         next = cNow + kLooksAgain;
     }
-    else if (cIsDebts)
+    else if (cIsDebts || cIsTired)
     {
         if (cIsBusy(packet.ServerId))
             return;
     }
-    else if (cIsWhere) // comes right after the question
+    else if (cIsWhere || cIsNamed || cIsDid) // comes right after the question, or needs no answer
     {
     }
     else if (cIsStep || cIsDeed)
@@ -492,7 +537,7 @@ void NpcTalkService::OnTalk(const PacketEvent<RequestNpcTalk>& acMessage) noexce
         {"player_sex", packet.IsPlayerFemale ? "female" : "male"},
         {"place", Cut(packet.Place, 128)},
         {"nearby", Cut(packet.Nearby, 256)},
-        {"traits", Cut(packet.Traits, 1024)},
+        {"traits", Cut(packet.Traits, 2048)},
         {"carries", cIsChild ? std::string() : Cut(packet.Carries, 128)},
         {"event", packet.IsEvent ? "1" : "0"},
         {"places", cIsChild ? std::string() : Cut(packet.Places, 512)},
@@ -513,11 +558,16 @@ void NpcTalkService::OnTalk(const PacketEvent<RequestNpcTalk>& acMessage) noexce
         {"hires", bHires ? "1" : "0"},
         {"towns", bTowns ? "1" : "0"},
         {"debts", bDebts ? "1" : "0"},
+        {"tires", bTired ? "1" : "0"},
+        {"body", bBody ? "1" : "0"},
+        {"fists", bFistfights ? "1" : "0"},
+        {"refuses", bRefusals ? "1" : "0"},
         {"orders", bOrders ? "1" : "0"},
         {"reacts", bReacts ? "1" : "0"},
         {"minds", bMinds ? "1" : "0"},
         {"visits", bVisits ? "1" : "0"},
         {"grief", bGrief ? "1" : "0"},
+        {"handover", bHandOver ? "1" : "0"},
     };
     if (cIsWhere)
         params.emplace("seen", SeenOf(static_cast<uint32_t>(std::strtoul(packet.Text.c_str() + 6, nullptr, 16))));
@@ -1255,7 +1305,7 @@ void NpcTalkService::OnUpdate(const UpdateEvent&) noexcept
         const bool cIsFromBefore = line.From.Round != RoundOf(line.From.ServerId);
         if (cIsFromBefore)
         {
-            static constexpr const char* s_gone[] = {"!follow", "!come", "!stay", "!lead ", "!smoke ", "!take ", "!work ", "!order "};
+            static constexpr const char* s_gone[] = {"!follow", "!come", "!stay", "!lead ", "!smoke ", "!take ", "!work ", "!body ", "!order ", "!pickup ", "!fetch ", "!offer"};
             if (line.IsEnd)
             {
                 if (auto it = m_waiting.find(line.From.Player); it != m_waiting.end() && --it->second == 0)

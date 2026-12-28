@@ -8,6 +8,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include <Structs/Inventory.h>
+
 struct World;
 struct TransportService;
 struct ImguiService;
@@ -52,6 +54,15 @@ struct NpcTalkService
     void PassJoint() noexcept;
     // This player picks something up
     void OnTaking(TESObjectREFR* apObject) noexcept;
+    // The game wants to have somebody say something of its own, outside of scenes and its dialogue menu
+    [[nodiscard]] static bool IsHushed(Actor* apActor) noexcept;
+    // This player puts something into the hands of an NPC, in whatever menu
+    void OnHanded(uint32_t aFormId, uint32_t aItemId, Inventory::Entry aItem) noexcept;
+    // For tests: without an item only the menu
+    void TestHand(uint32_t aFormId, uint32_t aItemId, int32_t aCount) noexcept;
+
+    // The player picks a line in the game's own dialogue. True: it isn't said, because they were turned away
+    [[nodiscard]] bool OnTopicPicked(uint32_t aSpeakerId, const char* acpText) noexcept;
 
   protected:
     void OnHit(const HitEvent& acEvent) noexcept;
@@ -230,6 +241,78 @@ struct NpcTalkService
         Clock::time_point NextTry{};
     };
     Creditor m_creditor;
+    // Who doesn't serve this player any more
+    [[nodiscard]] std::string ServesTraits(Actor* apActor) const noexcept;
+    [[nodiscard]] bool RefusalAct(Actor* apActor, bool aIsMe, const std::string& acAction) noexcept;
+    void RefusalUpdate() noexcept;
+    struct Refusal // one that has to be said out loud
+    {
+        uint32_t FormId{};
+        const char* cpWants{};
+        Clock::time_point Since{};
+    };
+    Refusal m_refusal;
+    std::set<uint32_t> m_refused; // by form id
+    uint32_t m_topicSpeaker{};    // the last one this player picked a line with
+    // Things that change hands: from the ground, and between this player and an NPC
+    [[nodiscard]] std::string ItemTraits(Actor* apActor, const std::string& acText, bool aIsEvent) noexcept;
+    [[nodiscard]] bool ItemAct(Actor* apActor, Actor* apPlayer, bool aIsMe, const std::string& acAction) noexcept;
+    void ItemUpdate() noexcept;
+    void ItemClear() noexcept;
+    void PlayHands(Actor* apActor, const char* acpName) const noexcept;
+    struct Things
+    {
+        uint32_t FormId{};
+        int32_t Count{};
+        Inventory::Entry What{}; // this very piece, with its enchantment and all
+    };
+    struct Pick
+    {
+        char Kind{}; // d a shared drop, r always there, n only in this game
+        uint32_t Number{};
+        std::string Name;
+        bool Brings{};
+        Things What{}; // since it was seen
+        bool IsTaken{};
+    };
+    struct Picking // every game keeps count, the one that has the NPC moves them
+    {
+        uint32_t PlayerId{};
+        bool IsForMe{};
+        std::deque<Pick> Todo;
+        std::vector<Things> Got; // for the player
+        std::string Names;
+        float X{}, Y{};           // of the NPC, when they last moved
+        float ThingX{}, ThingY{}; // where it was
+        bool UsesPath{}, HasPath{};
+        int Tries{};
+        Clock::time_point Since{}, Step{}, Moved{}, Bent{}, Gave{};
+    };
+    [[nodiscard]] bool UpdatePick(Actor* apActor, Actor* apPlayer, Picking& aPicking) noexcept; // true: over
+    void UpdatePicking() noexcept;
+    std::unordered_map<uint32_t, Picking> m_picking; // by form id
+    Clock::time_point m_nextPicking{};
+    struct Giving // the gift menu, for one NPC
+    {
+        uint32_t FormId{};
+        bool HasAsked{}, HasOpened{};
+        Clock::time_point OpensAt{}, Closed{};
+        std::vector<Things> Items;
+    };
+    void OpenHand(Actor* apActor, std::chrono::milliseconds aIn) noexcept;
+    void UpdateGiving() noexcept;
+    Giving m_giving;
+    struct Handed // what they hold and have to decide about
+    {
+        std::vector<Things> Items;
+        bool IsTold{}, IsBack{}; // back with the player, because no answer came
+        Clock::time_point Since{}, NextTry{};
+    };
+    void UpdateHanded() noexcept;
+    std::unordered_map<uint32_t, Handed> m_handed; // by form id
+    std::unordered_map<uint32_t, std::pair<uint32_t, Clock::time_point>> m_dressing; // puts this on when it has arrived, until then
+    std::unordered_map<uint32_t, Clock::time_point> m_deals; // until when it's about what they carry
+    bool m_isHandKeyDown{};
     std::map<uint32_t, uint32_t> m_owed; // who waits for how much, by form id. As the helper said a moment ago: kDebts
     std::map<uint32_t, Clock::time_point> m_demanded;
     Clock::time_point m_nextDebt{}, m_nextOwed{};
@@ -316,6 +399,66 @@ struct NpcTalkService
     };
     std::vector<Brawl> m_brawls;
     Clock::time_point m_nextBrawl{};
+
+    // An NPC and a player with their fists, because both want it
+    [[nodiscard]] bool CanFist(Actor* apActor) const noexcept;
+    [[nodiscard]] std::string FistTraits(Actor* apActor) const noexcept;
+    void FistsStart(Actor* apActor, Actor* apPlayer) noexcept;
+    void FistsUpdate() noexcept;
+    void FistsClear() noexcept;
+    struct Fists
+    {
+        uint32_t FormId{}, PlayerId{};
+        std::vector<uint32_t> Held, MyHeld; // weapons of the NPC and of this player
+        bool IsForMe{}, MadeSafe{}, HasBegun{}, IsOver{};
+        int32_t Bounty{}; // before it
+        const char* cpEnd{}; // what the NPC talks about afterwards
+        Clock::time_point Since{}, NextBlow{};
+    };
+    void FistsEnd(const Fists& acFists, bool aIsReal) noexcept;
+    std::vector<Fists> m_fists; // one for each player around
+    Clock::time_point m_nextFists{};
+
+    // A minute on the road with somebody who isn't one of Skyrim's own followers
+    void RoadUpdate() noexcept;
+    struct Road
+    {
+        uint32_t FormId{};
+        float X{}, Y{}, Ran{}, Walked{}, Rested{}; // seconds
+        int Minutes{};
+        Clock::time_point Next{}, Tells{};
+    };
+    Road m_road;
+
+    // What became of what they decided for this player, for the record
+    struct Did
+    {
+        std::string Action;
+        float X{}, Y{};
+        Clock::time_point Since{};
+        int Told{};
+    };
+    void DidUpdate() noexcept;
+    std::map<uint32_t, Did> m_did; // by form id, the last one counts
+    Clock::time_point m_nextDid{};
+
+    // How close and how fast, because a player said so. Every game keeps track, the one that owns the NPC moves them.
+    void BodyStart(Actor* apActor, Actor* apPlayer, const std::string& acWay) noexcept;
+    void BodyUpdate() noexcept;
+    void BodyEnd(uint32_t aFormId) noexcept;
+    struct BodyWay
+    {
+        uint32_t PlayerId{};
+        float Apart{}; // how far from the player, 0: they stand where they are
+        bool OnlyWalks{}, Hurries{}, Follows{}, GoesAway{}, Holds{};
+        Clock::time_point Until{}, HoldUntil{};
+        float X{}, Y{}, Z{};    // where they stand
+        float PlayerX{}, PlayerY{};
+        bool IsSteered{};
+    };
+    std::map<uint32_t, BodyWay> m_bodyWays; // by form id
+    Clock::time_point m_nextBody{};
+    std::set<uint32_t> m_toldName; // who heard this player's name in the game's own dialogue
 
     struct DeedReport
     {

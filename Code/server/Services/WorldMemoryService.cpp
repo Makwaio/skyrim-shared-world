@@ -1,3 +1,4 @@
+#include <Services/BattleService.h>
 #include <Services/DragonbornService.h>
 #include <Services/WorldMemoryService.h>
 #include <Services/WorldStoreService.h>
@@ -42,6 +43,7 @@ Console::Setting uOutdoorEnemies{"Gameplay:uOutdoorEnemies", "How many enemies t
 Console::Setting uExtraEnemiesPerPlayer{"Gameplay:uExtraEnemiesPerPlayer", "How many more enemies there are indoors for each player after the first, in percent (0 to 100): 50 is half as many again for two and twice as many for three", 50u};
 
 Console::Setting uReturnDays{"Gameplay:uReturnDays", "After how many in-game days people who were killed come back. 0 is the normal game, where those with a name of their own stay dead", 0u};
+Console::Setting uVictimDays{"Battles:uVictimDays", "After how many in-game days people come back who were killed in a battle for their city, never later than Gameplay:uReturnDays. 0: like everybody else", 7u};
 
 constexpr double kDaysOutdoors = 10.0; // when the game itself refills a place nobody went back to
 constexpr double kDaysIndoors = 30.0;  // the same for a place that was cleared
@@ -209,7 +211,9 @@ bool WorldMemoryService::IsBack(const Key& acKey, const KillRecord& acRecord) co
 {
     if (DragonbornService::IsHim(acKey.first, acKey.second)) // on the third day
         return m_age - acRecord.Age >= 2.9;
-    const auto cDays = uReturnDays.value_as<uint32_t>();
+    // A battle takes more people at once than a city can do without for that long
+    const auto cReturn = uReturnDays.value_as<uint32_t>(), cVictims = acRecord.Victim ? uVictimDays.value_as<uint32_t>() : 0u;
+    const uint32_t cDays = cVictims && (!cReturn || cVictims < cReturn) ? cVictims : cReturn;
     if (acRecord.Story)
         return false;
     if (cDays && !acRecord.Found && (IsIn(kPeople, acKey) || IsIn(kChildren, acKey)))
@@ -225,11 +229,11 @@ bool WorldMemoryService::IsKilled(const std::string& acPlugin, uint32_t aId) con
     return it != m_kills.end() && !IsBack(it->first, it->second);
 }
 
-bool WorldMemoryService::KillFar(const std::string& acPlugin, uint32_t aId, bool aIsLair) noexcept
+bool WorldMemoryService::KillFar(const std::string& acPlugin, uint32_t aId, bool aIsLair, bool aIsForQuest) noexcept
 {
     const Key cKey{acPlugin, aId};
     uint32_t modId = 0;
-    if ((aIsLair ? IsIn(kNeverBack, cKey) || IsIn(kChildren, cKey) : !IsIn(kPeople, cKey)) || IsKilled(acPlugin, aId) || !WorldFiles::ModNameToId(m_world, acPlugin, modId) || m_world.GetWorldStoreService().IsInQuest(GameId(modId, aId)))
+    if ((aIsLair ? IsIn(kNeverBack, cKey) || IsIn(kChildren, cKey) : !IsIn(kPeople, cKey)) || IsKilled(acPlugin, aId) || !WorldFiles::ModNameToId(m_world, acPlugin, modId) || (!aIsForQuest && m_world.GetWorldStoreService().IsInQuest(GameId(modId, aId))))
         return false;
     // In front of players it has to happen for real
     for (auto entity : m_world.view<CharacterComponent, FormIdComponent>())
@@ -315,8 +319,10 @@ void WorldMemoryService::OnDeath(const PacketEvent<RequestDeathStateChange>& acM
     if (it != m_kills.end() && !IsBack(*cKey, it->second))
         return;
     const auto* pCell = m_world.try_get<CellIdComponent>(cEntity);
-    m_kills[*cKey] = {m_age, pCell && pCell->IsInInteriorCell()};
-    m_kills[*cKey].Story = (IsIn(kPeople, *cKey) || IsIn(kChildren, *cKey)) && m_world.GetWorldStoreService().IsInQuest(pForm->Id);
+    const bool cHasName = IsIn(kPeople, *cKey) || IsIn(kChildren, *cKey);
+    KillRecord& record = m_kills[*cKey] = {m_age, pCell && pCell->IsInInteriorCell()};
+    record.Story = cHasName && m_world.GetWorldStoreService().IsInQuest(pForm->Id);
+    record.Victim = m_world.ctx().at<BattleService>().IsVictim(cEntity, cHasName);
     m_revived.erase(*cKey);
     m_killsDirty = true;
 }
@@ -1636,7 +1642,7 @@ void WorldMemoryService::Load() noexcept
             else if (cFields.size() >= 5 && cFields.size() <= 7 && cFields[0] == "npc")
             {
                 pRecord = &m_kills[{cFields[1], ToId(cFields[2])}];
-                *pRecord = {std::strtod(cFields[3].c_str(), nullptr), cFields[4] == "1", cFields.size() >= 6 && cFields[5] == "1", cFields.size() == 7 && cFields[6] == "1", cFields.size() == 7 && cFields[6] == "2"};
+                *pRecord = {std::strtod(cFields[3].c_str(), nullptr), cFields[4] == "1", cFields.size() >= 6 && cFields[5] == "1", cFields.size() == 7 && cFields[6] == "1", cFields.size() == 7 && cFields[6] == "2", cFields.size() == 7 && cFields[6] == "3"};
             }
             else if (cFields.size() == 3 && cFields[0] == "alive")
                 m_revived.insert({cFields[1], ToId(cFields[2])});
@@ -1769,7 +1775,7 @@ void WorldMemoryService::Load() noexcept
 
 void WorldMemoryService::SaveKills() noexcept
 {
-    std::string text = "# Who was killed: plugin, id, in-game day of this world, indoors, whether what's on the body follows, whether it lay there from the start (1) or died for a quest (2). Roaming groups: spot, period, how many are dead\n";
+    std::string text = "# Who was killed: plugin, id, in-game day of this world, indoors, whether what's on the body follows, whether it lay there from the start (1), died for a quest (2) or in a battle for their city (3). Roaming groups: spot, period, how many are dead\n";
     text += fmt::format("age\t{:.4f}\n", m_age);
     for (auto it = m_kills.begin(); it != m_kills.end();)
     {
@@ -1780,7 +1786,7 @@ void WorldMemoryService::SaveKills() noexcept
             it = m_kills.erase(it);
             continue;
         }
-        text += fmt::format("npc\t{}\t{:06X}\t{:.4f}\t{}\t{}\t{}\n", it->first.first, it->first.second, it->second.Age, it->second.Interior ? 1 : 0, it->second.HasBody ? 1 : 0, it->second.Found ? 1 : it->second.Story ? 2 : 0);
+        text += fmt::format("npc\t{}\t{:06X}\t{:.4f}\t{}\t{}\t{}\n", it->first.first, it->first.second, it->second.Age, it->second.Interior ? 1 : 0, it->second.HasBody ? 1 : 0, it->second.Found ? 1 : it->second.Story ? 2 : it->second.Victim ? 3 : 0);
         text += it->second.Lines.empty() ? WriteItems(it->second.Body) : it->second.Lines;
         ++it;
     }

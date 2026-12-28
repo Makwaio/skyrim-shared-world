@@ -377,17 +377,24 @@ void BattleService::End() noexcept
     const auto cCount = [&](uint8_t aFate) { return std::count(m_battle.People.begin(), m_battle.People.end(), aFate); };
     spdlog::info("Battle: it's over ({}), {} saved, {} dead", m_battle.State, cCount(kSaved), cCount(kDead));
     m_world.GetOverlayService().SendSystemMessage(m_battle.AreWeAttacking ? fmt::format("The battle is over: {}.", m_battle.State != kWon ? "the attack has failed" : m_battle.City == 0 ? "the city is free" : "the city has fallen") : fmt::format("The battle is over: {} people saved, {} dead.", cCount(kSaved), cCount(kDead)));
-    // Everybody goes back to their own life
+    FreePeople();
+    s_ledOut.clear();
+}
+
+// Everybody goes back to their own life. The world remembers who is in the quest, so this is also for those another game or
+// another day put in there
+void BattleService::FreePeople() noexcept
+{
     TESQuest* pQuest = Find<TESQuest>(kQuest);
-    for (size_t i = 0; pQuest && i < m_people.size() && i < pQuest->aliases.length; ++i)
+    const BattleGround& home = BattleGround::All()[0];
+    for (size_t i = 0; pQuest && i < home.People.size() && i < pQuest->aliases.length; ++i)
     {
-        if (!std::exchange(m_people[i].HasRole, false))
-            continue;
         Call("ReferenceAlias", "Clear", static_cast<const BGSBaseAlias*>(pQuest->aliases.data[i]));
-        if (Actor* pActor = Cast<Actor>(TESForm::GetById(BattleGround::All()[m_battle.City].People[i].Id)); pActor && pActor->GetNiNode() && !pActor->IsDead())
+        const bool hadRole = i < m_people.size() && std::exchange(m_people[i].HasRole, false);
+        if (Actor* pActor = Cast<Actor>(TESForm::GetById(home.People[i].Id)); hadRole && pActor && pActor->GetNiNode() && !pActor->IsDead())
             Call<Actor>("Actor", "EvaluatePackage", pActor);
     }
-    s_ledOut.clear();
+    m_areFree = true;
 }
 
 void BattleService::OnDisconnected(const DisconnectedEvent&) noexcept
@@ -395,6 +402,7 @@ void BattleService::OnDisconnected(const DisconnectedEvent&) noexcept
     if (m_isOn)
         End();
     m_isOn = false;
+    m_areFree = false;
     m_battle = {};
     m_hasHeard = false;
     m_endedAt.reset();
@@ -426,6 +434,8 @@ void BattleService::OnUpdate(const UpdateEvent&) noexcept
         return;
     m_nextStep = cNow + kStep;
     UpdateTown(cNow);
+    if (!m_isOn && !m_areFree && m_hasHeard && m_transport.IsOnline() && PlayerCharacter::Get() && PlayerCharacter::Get()->parentCell && !SharedCharacter::IsLoadingScreenUp())
+        FreePeople();
     if (!m_isOn && !m_endedAt)
         return;
     if (m_isOn && cNow - m_heardAt > 15s) // the server went away in the middle of it
@@ -743,6 +753,8 @@ void BattleService::UpdateFighters(Clock::time_point aNow) noexcept
         Fighter& fighter = m_fighters[pActor->formID];
         if (RiderService::StaysUp(pActor) && fighter.Stuck >= 2)
             m_world.ctx().at<RiderService>().GetOff(pActor->formID, "stuck on the way");
+        if (RiderService::IsGettingOn(pActor)) // sent off once they're up
+            continue;
         if (RiderService::IsRidingPast(pActor->formID)) // swings at whoever is beside the horse, that's all their fighting
         {
             March(pActor, fighter, role, aNow);
@@ -1001,6 +1013,8 @@ void BattleService::SendHome(Clock::time_point aNow) noexcept
     {
         const auto& person = ground.People[i];
         Actor* pActor = Cast<Actor>(TESForm::GetById(person.Id));
+        if (i >= m_battle.People.size() || m_battle.People[i] == kDead || m_battle.People[i] == kAway)
+            continue;
         if (m_people[i].IsHome || !pActor || pActor->IsDead() || pActor->IsDisabled())
             continue;
         if (!pActor->parentCell || pActor->parentCell->formID != ground.Inside.CellId || pActor->GetNiNode() || IsRunElsewhere(person.Id))

@@ -32,6 +32,17 @@ Then you make your character. (Does the face look strange? Pick another race onc
 
 **From now on:** double click **Skyrim Together** on your desktop. That's all. Updates come by themselves.
 
+## The server
+
+The desktop icon takes you straight into our server, you don't have to type this anywhere. It's only here in case something asks you for it.
+
+```
+Server address:   lotion-ring.tun.ply.gg:56647
+Server password:  mead-troll-4719
+```
+
+This password belongs to the server. Your own name and password are the ones you made up in step 3, don't share those.
+
 ## Something doesn't work
 
 | What you see | What to do |
@@ -72,8 +83,9 @@ This is not made or supported by the Together Team. Please report problems with 
 - **City battles**, set on the server: the Jarl of Whiterun sends you into them, with hundreds of soldiers, the same battle in every game.
 - **Players can kill each other**, if the server allows it.
 - **Dodge.** Press the sprint key while you move sideways or backwards with a weapon in your hand.
-- **People with a life of their own.** They take shelter from rain, remember what they saw, write letters and guard their chests.
-- **The Dragonborn** walks the world as somebody of his own, with his own gear, books and home. This also comes from our server.
+- **People with a life of their own.** They take shelter from rain, remember what they saw, write letters and guard their chests. They give you some space when you ask for it, and only know your name once somebody told them.
+- **Fair fistfights and hurt feelings.** People can take you on with their fists, and somebody who refuses to serve you stays closed until you make up for it.
+- **The Dragonborn** walks the world as somebody of his own, with his own gear, books, home, farm and quests. This also comes from our server.
 - Many crash and sync fixes.
 
 ## Status

@@ -30,6 +30,10 @@ struct BattleService
     // Of one of the fighters the game that had them let go: a body, or the battle is over. Nobody else needs them
     [[nodiscard]] bool IsDone(entt::entity aEntity) const noexcept;
 
+    // Of somebody who was just killed: the battle for their city took them, whoever did it. Its people and guards count
+    // wherever they ran to, others only in the city, and only when they have a name of their own
+    [[nodiscard]] bool IsVictim(entt::entity aEntity, bool aHasName) const noexcept;
+
     // The server window's /battle: "defend [imperials or argonians]", "attack", "free [stormcloaks, legion or whiterun]",
     // "hold [imperials, argonians or nobody]", "stop", or nothing to see how it stands
     void Command(const std::string& acLine) noexcept;

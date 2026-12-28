@@ -203,6 +203,51 @@ void ForEachScript(const std::function<void(uint32_t, const KnownScript&, Script
     }
 }
 
+// Levers, chains, valves, bars across a door, keyholes for claws. Skyrim itself is no help: whatever is used is "open" after it
+// and "closed" after the next time, a shrine, a weapon rack, a fishing spot. Doing that again in the name of the player there
+// took their weapon, showed them a message or made them fish.
+bool IsLever(const TESObjectREFR* apObject) noexcept
+{
+    static const std::array<BSFixedString, 12> s_levers{
+        BSFixedString("TrapLever"), BSFixedString("NorLever01SCRIPT"), BSFixedString("NorPullBar01SCRIPT"), BSFixedString("doorBar"),
+        BSFixedString("HallofStoriesKeyholeScript"), BSFixedString("DLC2SV01HalfClawKeyHoleScript"), BSFixedString("dunFolgunthurDragonKeyholeActivator"),
+        BSFixedString("defaultPillarPuzzleLever"), BSFixedString("defaultPillarPuzzleLeverNoFurn"), BSFixedString("dunVolskyggePuzzleButton"),
+        BSFixedString("dunSkuldafnPuzzleControlScript"), BSFixedString("soljundMasterScript")};
+    // Levers as well, but one makes things out of what lies there, and the other shuts whoever pulls it in for a scene
+    static const std::array<BSFixedString, 2> s_never{BSFixedString("DLC2ExpSpiderCraftingScript"), BSFixedString("dunDustmansCairnLever")};
+
+    auto* pVM = GameVM::Get() ? reinterpret_cast<uint8_t*>(GameVM::Get()->virtualMachine) : nullptr;
+    auto* pPolicy = BSScript::IObjectHandlePolicy::Get();
+    if (!pVM || !pPolicy || !apObject)
+        return false;
+    const uint64_t cHandle = pPolicy->GetHandleForObject(61, apObject);
+    bool lever = false;
+    BSSpinLockGuard guard(*reinterpret_cast<BSSpinLock*>(pVM + kScriptTableLock));
+    const auto* pTable = reinterpret_cast<const ScriptTable*>(pVM + kScriptTable);
+    for (uint32_t i = 0; pTable->pEntries && i < pTable->Capacity; ++i)
+    {
+        const ScriptEntry& entry = pTable->pEntries[i];
+        if (!entry.pNext || entry.Handle != cHandle || entry.Count > 64)
+            continue;
+        for (uint32_t j = 0; j < entry.Count; ++j)
+        {
+            const auto* pObject = reinterpret_cast<const ScriptObject*>((entry.Count > 1 ? entry.pMany[j] : entry.Single) & ~1ull);
+            if (!pObject || (pObject->Handle & 0xFFFFFFFF) != (entry.Handle & 0xFFFFFFFF))
+                continue;
+            int depth = 0;
+            for (const ScriptType* pType = pObject->pType; pType && depth < 12; pType = pType->pParent, ++depth)
+            {
+                const auto cIsThis = [pType](const BSFixedString& acName) { return pType->Name && pType->Name == acName.data; };
+                if (std::any_of(s_never.begin(), s_never.end(), cIsThis))
+                    return false;
+                lever |= std::any_of(s_levers.begin(), s_levers.end(), cIsThis);
+            }
+        }
+        break;
+    }
+    return lever;
+}
+
 // The lid of a coffin, as it looks: 0 on it, 1 moved away, -1 not a lid. What its script knows and what it looks like can
 // differ: the game may forget the pose when the place unloads, and a lid opened in another game never moved here.
 int GetLidPose(TESObjectREFR* apObject) noexcept
@@ -358,7 +403,7 @@ void WorldMarksService::OnActivate(const ActivateEvent& acEvent) noexcept
             const TESObjectCELL* pCell = acEvent.pObject->parentCell;
             const bool cInterior = pCell && !pCell->worldspace;
             if (acEvent.PreActivationOpenState != TESObjectREFR::kNone)
-                m_levers.emplace(cFormId, acEvent.PreActivationOpenState == TESObjectREFR::kOpen || acEvent.PreActivationOpenState == TESObjectREFR::kOpening);
+                m_levers.emplace(cFormId, Used{acEvent.PreActivationOpenState == TESObjectREFR::kOpen || acEvent.PreActivationOpenState == TESObjectREFR::kOpening, IsLever(acEvent.pObject)});
             else if (!cInterior)
                 return;
             m_look[cFormId] = cNow;
@@ -871,7 +916,7 @@ void WorldMarksService::LetGo(uint32_t aFormId) noexcept
     m_world.GetOverlayService().SendSystemMessage(fmt::format("{} already follows another player.", pName && pName->value.AsAscii() ? pName->value.AsAscii() : "This follower"));
 }
 
-void WorldMarksService::ReportMoved(uint32_t aButton, bool aSprangBack) noexcept
+void WorldMarksService::ReportMoved(uint32_t aButton, bool aSprangBack, bool aDoorsOnly) noexcept
 {
     const auto it = m_before.find(aButton);
     if (it == m_before.end())
@@ -881,8 +926,9 @@ void WorldMarksService::ReportMoved(uint32_t aButton, bool aSprangBack) noexcept
         auto* pObject = Cast<TESObjectREFR>(TESForm::GetById(formId));
         if (!pObject || !pObject->baseForm || !pObject->parentCell || !pObject->GetNiNode() || IsMoving(pObject) || IsOpen(pObject) == wasOpen || m_look.count(formId))
             continue;
-        // A lever that stays moves it in the other games as well, once it's pulled there
-        if (aSprangBack || m_marks.count(formId))
+        // A lever that stays moves it in the other games as well, once it's pulled there. What isn't a lever is not used again
+        // there, so a door that it opened has to be told.
+        if (aDoorsOnly ? pObject->baseForm->formType == FormType::Door : aSprangBack || m_marks.count(formId))
             Report(pObject, IsOpen(pObject) ? WorldMark::kOpen : WorldMark::kClosed, true);
     }
     m_before.erase(it);
@@ -904,11 +950,12 @@ void WorldMarksService::Look(uint32_t aFormId) noexcept
     {
         // Only those that stay the way they were put. A button jumps back.
         const auto cBefore = m_levers.find(aFormId);
-        const bool cStayed = !IsScripted(aFormId) && cBefore != m_levers.end() && cBefore->second != IsOpen(pObject);
-        if (cStayed)
+        const bool cStayed = !IsScripted(aFormId) && cBefore != m_levers.end() && cBefore->second.Open != IsOpen(pObject);
+        const bool cLever = cBefore != m_levers.end() && cBefore->second.Lever;
+        if (cStayed && cLever)
             Report(pObject, IsOpen(pObject) ? WorldMark::kOpen : WorldMark::kClosed);
         m_levers.erase(aFormId);
-        ReportMoved(aFormId, !cStayed);
+        ReportMoved(aFormId, !cStayed, cStayed && !cLever);
     }
     else if (IsItem(pObject->baseForm))
     {
@@ -974,6 +1021,9 @@ void WorldMarksService::Apply(TESObjectREFR* apObject, uint8_t aKind, bool aAgai
     case WorldMark::kClosed:
         if (cType == kActivator && IsOpen(apObject) != (aKind == WorldMark::kOpen))
         {
+            // The server still has shrines, racks and fishing spots from before, all of them once taken for levers
+            if (!aMoved && !IsLever(apObject))
+                break;
             // Pulling it also moves what hangs on it: a bridge, a gate
             s_applying = true;
             // Many gates don't listen to a player

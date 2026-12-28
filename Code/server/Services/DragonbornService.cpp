@@ -39,6 +39,8 @@ Console::StringSetting sBuilder{"TalkingNpcs:sDragonbornBuilder", "The character
 Console::Setting bWingsEveryDeath{"TalkingNpcs:bDragonbornWingsEveryDeath", "The Dragonborn comes back with wings and seven days of wrath after every death. Off: only after his first", false};
 Console::Setting bForgivesInWrath{"TalkingNpcs:bDragonbornForgivesInWrath", "Whoever asks the Dragonborn for forgiveness can get it during his seven days of wrath too", true};
 
+Console::Setting bQuests{"TalkingNpcs:bDragonbornQuests", "The Dragonborn does a quest of his own every week, and what he gets done in it counts for everybody", false};
+
 constexpr auto kEvery = std::chrono::seconds(2);
 const std::string kPlugin = "TogetherDragonborn.esp";
 constexpr uint32_t kBody = 0x801, kMarker = 0x802, kFirstLetter = 0x820, kLetters = 30;
@@ -410,6 +412,8 @@ void DragonbornService::OnUpdate(const UpdateEvent&) noexcept
                 SendLetter(pPlayer, letter, false);
             for (const auto& [place, book] : m_books)
                 SendBook(pPlayer, book);
+            if (!m_homeEdition.empty())
+                pPlayer->Send(m_home);
         }
     }
     Send(cPort);
@@ -450,7 +454,7 @@ void DragonbornService::Send(uint16_t aPort) noexcept
     const auto& calendar = m_world.GetCalendarService();
     const auto [cDay, cMonth, cYear] = calendar.GetDate();
     const auto cWorld = store.WorldDir().u8string();
-    httplib::Params params{{"world", std::string(cWorld.begin(), cWorld.end())}, {"days", fmt::format("{:.4f}", calendar.GetDays())}, {"day", std::to_string(cDay)}, {"month", std::to_string(cMonth + 1)}, {"dated", calendar.HasDate() ? "1" : "0"}, {"mail", "1"}, {"builder", sBuilder.c_str()}, {"wings", bWingsEveryDeath ? "every" : "first"}, {"forgives", bForgivesInWrath ? "1" : "0"}};
+    httplib::Params params{{"world", std::string(cWorld.begin(), cWorld.end())}, {"days", fmt::format("{:.4f}", calendar.GetDays())}, {"day", std::to_string(cDay)}, {"month", std::to_string(cMonth + 1)}, {"dated", calendar.HasDate() ? "1" : "0"}, {"mail", "1"}, {"eats", "1"}, {"builder", sBuilder.c_str()}, {"wings", bWingsEveryDeath ? "every" : "first"}, {"forgives", bForgivesInWrath ? "1" : "0"}, {"quests", bQuests ? "1" : "0"}};
     const auto where = [&](entt::entity aEntity)
     {
         const auto& cell = m_world.get<CellIdComponent>(aEntity);
@@ -512,6 +516,16 @@ void DragonbornService::Send(uint16_t aPort) noexcept
             }
         }
     }
+    if (const GameId cMeet = m_meet.empty() ? GameId{} : IdOf(m_meet)) // whoever he wants to talk to, where they really are
+    {
+        for (const auto entity : m_world.view<FormIdComponent, CharacterComponent, CellIdComponent, MovementComponent>())
+        {
+            if (m_world.get<FormIdComponent>(entity).Id != cMeet)
+                continue;
+            params.emplace("met", m_meet + "\t" + where(entity));
+            break;
+        }
+    }
     params.emplace("chested", fmt::format("{}:{}", m_run, m_lastMoved));
     for (const auto& moved : m_moved)
         params.emplace("chest", fmt::format("{}\t{}\t{}\t{}", moved.Number, moved.Player, moved.Item, moved.Count));
@@ -533,6 +547,7 @@ void DragonbornService::Send(uint16_t aPort) noexcept
     for (const auto& [place, book] : m_books)
         shelf += (shelf.empty() ? "" : ",") + std::to_string(place) + ":" + book.Edition;
     params.emplace("shelf", shelf);
+    params.emplace("home", m_homeEdition.empty() ? "-" : m_homeEdition); // it hears with that that the games know how
     std::thread(&DragonbornService::Ask, m_inbox, aPort, httplib::detail::params_to_query_str(params)).detach();
 }
 
@@ -546,6 +561,7 @@ void DragonbornService::Read(const std::string& acAnswer) noexcept
     m_with.clear();
     m_mark.reset();
     bool hasChest = false;
+    std::string meet;
     for (const auto& line : Split(acAnswer, '\n'))
     {
         const auto cPart = Split(line, '\t');
@@ -575,7 +591,8 @@ void DragonbornService::Read(const std::string& acAnswer) noexcept
                                                                 {"enchanter", NotifyDragonborn::kEnchanter}, {"alchemy", NotifyDragonborn::kAlchemy}, {"cook", NotifyDragonborn::kCook},       {"hammer", NotifyDragonborn::kHammer},
                                                                 {"mill", NotifyDragonborn::kMill},           {"pray", NotifyDragonborn::kPray},       {"farm", NotifyDragonborn::kFarm},       {"sweep", NotifyDragonborn::kSweep},
                                                                 {"warm", NotifyDragonborn::kWarm},           {"look", NotifyDragonborn::kLook},       {"pick", NotifyDragonborn::kPick},
-                                                                {"desk", NotifyDragonborn::kDesk}};
+                                                                {"desk", NotifyDragonborn::kDesk},           {"eat", NotifyDragonborn::kEat},         {"drink", NotifyDragonborn::kDrink},
+                                                                {"bed", NotifyDragonborn::kBed}};
             const auto cWork = s_works.find(cPart[1]);
             m_state.Thing = cWork != s_works.end() ? IdOf(cPart[2]) : GameId{};
             m_state.Task = m_state.Thing ? cWork->second : static_cast<uint8_t>(NotifyDragonborn::kNoWork);
@@ -599,10 +616,18 @@ void DragonbornService::Read(const std::string& acAnswer) noexcept
         else if (what == "slay" && cPart.size() >= 3) // far from every player
         {
             const auto cBar = cPart[1].find('|');
-            const bool cIsDone = cBar != std::string::npos && m_world.GetWorldMemoryService().KillFar(Lower(cPart[1].substr(0, cBar)), static_cast<uint32_t>(std::strtoul(cPart[1].c_str() + cBar + 1, nullptr, 16)), cPart[2] == "1");
+            const bool cIsDone = cBar != std::string::npos && m_world.GetWorldMemoryService().KillFar(Lower(cPart[1].substr(0, cBar)), static_cast<uint32_t>(std::strtoul(cPart[1].c_str() + cBar + 1, nullptr, 16)), cPart[2] == "1" || cPart[2] == "2", bQuests && cPart[2] == "2");
             if (m_news.size() < kNews)
                 m_news.emplace_back("slain", cPart[1] + (cIsDone ? "\t1" : "\t0"));
         }
+        else if (what == "quest" && cPart.size() >= 4 && bQuests)
+        {
+            const auto cBar = cPart[1].find('|');
+            if (cBar != std::string::npos)
+                m_world.GetWorldStoreService().ReachStage(cPart[1].substr(0, cBar), static_cast<uint32_t>(std::strtoul(cPart[1].c_str() + cBar + 1, nullptr, 16)), static_cast<uint8_t>(std::strtoul(cPart[2].c_str(), nullptr, 10)), static_cast<uint16_t>(std::strtoul(cPart[3].c_str(), nullptr, 10)));
+        }
+        else if (what == "meet" && cPart.size() >= 2)
+            meet = cPart[1];
         else if (what == "wear" || what == "spells")
         {
             for (size_t i = 1; i < cPart.size(); ++i)
@@ -622,6 +647,8 @@ void DragonbornService::Read(const std::string& acAnswer) noexcept
             Deliver({static_cast<uint32_t>(std::strtoul(cPart[1].c_str(), nullptr, 10)), cPart[2], cPart[3], cPart[4]});
         else if (what == "book" && cPart.size() >= 5)
             Shelve({static_cast<uint32_t>(std::strtoul(cPart[1].c_str(), nullptr, 10)), cPart[2], cPart[3], cPart[4]});
+        else if (what == "home" && cPart.size() >= 4)
+            Furnish(cPart[1], cPart[2], cPart[3]);
         else if (what == "key" && cPart.size() >= 2)
             HandKey(cPart[1]);
         else if (what == "chest" && cPart.size() >= 2)
@@ -645,6 +672,7 @@ void DragonbornService::Read(const std::string& acAnswer) noexcept
         else if (what == "copy" && cPart.size() >= 4)
             HandOver(static_cast<uint32_t>(std::strtoul(cPart[1].c_str(), nullptr, 10)), cPart[2], static_cast<uint32_t>(std::strtoul(cPart[3].c_str(), nullptr, 10)));
     }
+    m_meet = std::move(meet);
     if (!hasChest) // switched off, then it is a chest like any other
     {
         m_chest.reset();
@@ -775,6 +803,37 @@ void DragonbornService::SendBook(const Player* apPlayer, const Book& acBook) con
         if (notify.Book)
             apPlayer->Send(notify);
     }
+}
+
+void DragonbornService::Furnish(const std::string& acEdition, const std::string& acShown, const std::string& acHidden) noexcept
+{
+    m_home = {};
+    m_homeEdition = acEdition;
+    bool known = true;
+    const auto cRead = [&](const std::string& acList, TiltedPhoques::Vector<GameId>& aOut)
+    {
+        for (const auto& id : Split(acList, ','))
+        {
+            if (id.empty())
+                continue;
+            if (const GameId cId = IdOf(fmt::format("{}|{}", kHome, id)))
+                aOut.push_back(cId);
+            else
+                known = false;
+        }
+    };
+    cRead(acShown, m_home.Shown);
+    cRead(acHidden, m_home.Hidden);
+    if (!known) // nobody with his farm has been here since the server started: the helper says it again
+    {
+        m_home = {};
+        m_homeEdition.clear();
+        return;
+    }
+    for (const Player* pPlayer : m_world.GetPlayerManager())
+        if (m_hasMail.count(pPlayer->GetConnectionId()))
+            pPlayer->Send(m_home);
+    spdlog::info("The Dragonborn's house: {} pieces of his own, {} old ones put away", m_home.Shown.size(), m_home.Hidden.size());
 }
 
 // A copy of one of his books. It counts as a letter: the helper waits for its number

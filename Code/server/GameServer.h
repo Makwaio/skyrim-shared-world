@@ -124,7 +124,18 @@ private:
         std::chrono::steady_clock::time_point Since{};
         uint64_t Sent{};
         DownloadPace Pace{};
+        std::string Address;
+        uint32_t First{};   // the piece this connection began with (fix26_resume)
+        uint32_t Arrived{}; // pieces that are surely there
     };
+    // A game that comes back by itself after a restart of the server closes the connection after 25 seconds and connects
+    // again at once. It keeps the pieces it has and takes only the next one, so the download can go on there.
+    struct UpdateBreak
+    {
+        uint32_t Arrived{};
+        std::chrono::steady_clock::time_point At{};
+    };
+    std::map<std::string, UpdateBreak> m_updateBreaks;
     bool OfferUpdate(ConnectionId_t aConnectionId, const String& acVersion) noexcept;
     void SendUpdates() noexcept;
     std::map<ConnectionId_t, UpdateDownload> m_updates;

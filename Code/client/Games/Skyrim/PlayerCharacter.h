@@ -105,6 +105,7 @@ struct PlayerCharacter : Actor
     static PlayerCharacter* Get() noexcept;
 
     static void SetGodMode(bool aSet) noexcept;
+    static bool IsGodMode() noexcept; // NoConsole
 
     const GameArray<TintMask*>& GetTints() const noexcept;
 

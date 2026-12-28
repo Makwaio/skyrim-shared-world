@@ -1,6 +1,7 @@
 #include "MenuTopicManager.h"
 
 #include <Events/PlayerDialogueEvent.h>
+#include <Services/NpcTalkService.h>
 #include <TESObjectREFR.h>
 
 TP_THIS_FUNCTION(TPlayDialogueOption, bool, MenuTopicManager, int32_t aIndex);
@@ -38,6 +39,10 @@ bool TP_MAKE_THISCALL(HookPlayDialogueOption, MenuTopicManager, int32_t aIndex)
             }
             i++;
         }
+
+        const auto* pSpeaker = pText && apThis->speaker ? TESObjectREFR::GetByHandle(apThis->speaker.handle.iBits) : nullptr;
+        if (pSpeaker && World::Get().ctx().at<NpcTalkService>().OnTopicPicked(pSpeaker->formID, pText))
+            return false;
 
         if (pText != nullptr)
             World::Get().GetRunner().Trigger(PlayerDialogueEvent(pText));

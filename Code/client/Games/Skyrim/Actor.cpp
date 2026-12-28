@@ -25,6 +25,7 @@
 #include <Games/Misc/MenuTopicManager.h>
 #include <Events/HitEvent.h>
 #include <Services/DragonbornService.h>
+#include <Services/NpcTalkService.h>
 #include <Services/OwnCrimesService.h>
 #include <Events/RemoveSpellEvent.h>
 
@@ -1663,6 +1664,9 @@ float TP_MAKE_THISCALL(HookSpeakSoundFunction, Actor, const char* apName, uint32
         sceneId = pScene->formID;
         scenePhase = pScene->currentPhaseIndex;
     }
+
+    if (!cIsPlayerDialogue && !sceneId && NpcTalkService::IsHushed(apThis))
+        return 0.f;
 
     if (cShouldSync)
         World::Get().GetRunner().Trigger(DialogueEvent(apThis->formID, apName, sceneId, scenePhase));

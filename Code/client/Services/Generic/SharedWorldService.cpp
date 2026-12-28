@@ -7,10 +7,12 @@
 #include <TimeManager.h>
 #include <Games/TES.h>
 #include <Services/TransportService.h>
+#include <Services/UpdateService.h>
 #include <Services/OverlayService.h>
 
 #include <Events/ConnectedEvent.h>
 #include <Events/DisconnectedEvent.h>
+#include <Events/EquipmentChangeEvent.h>
 #include <Events/UpdateEvent.h>
 
 #include <Messages/NotifyAccountStatus.h>
@@ -75,6 +77,8 @@ std::atomic<bool> s_worldSaveRefused{false}; // the game wouldn't save for the l
 constexpr auto kSaveSettleTime = 2s;
 constexpr auto kMainMenuSettles = 3s;
 constexpr auto kCharacterSaveInterval = 30s;
+constexpr auto kCharacterSettles = 2s; // after a change in the bag it's sent once nothing more changes for this long,
+constexpr auto kCharacterSoonest = 5s; // or this long after the last time while things keep changing (shooting arrows)
 constexpr auto kAfterWorldLoad = 2s;       // let the loaded world settle before changing the character
 constexpr auto kAfterAppearance = 1500ms;  // the body is rebuilt in between
 constexpr auto kRaceMenuGrace = 10s;       // how long to wait for the race menu to show up
@@ -312,6 +316,7 @@ SharedWorldService::SharedWorldService(World& aWorld, entt::dispatcher& aDispatc
     m_saveRequestConnection = aDispatcher.sink<NotifyWorldSaveRequest>().connect<&SharedWorldService::OnWorldSaveRequest>(this);
     m_characterConnection = aDispatcher.sink<NotifyCharacterData>().connect<&SharedWorldService::OnCharacterData>(this);
     m_rewardsConnection = aDispatcher.sink<NotifyQuestRewards>().connect<&SharedWorldService::OnQuestRewards>(this);
+    m_equipmentConnection = aDispatcher.sink<EquipmentChangeEvent>().connect<&SharedWorldService::OnEquipmentChange>(this);
 
     EventDispatcherManager::Get()->loadGameEvent.RegisterSink(this);
     EventDispatcherManager::Get()->containerChangedEvent.RegisterSink(this);
@@ -441,6 +446,7 @@ void SharedWorldService::OnAccountStatus(const NotifyAccountStatus& acMessage) n
         spdlog::info("Shared world: back online with the world and the character");
         m_world.GetOverlayService().SendSystemMessage("Back online in the server's world.");
         m_characterLastSent = std::chrono::steady_clock::now() - kCharacterSaveInterval + 3s;
+        m_characterQuietUntil = std::chrono::steady_clock::now() + 3s;
         SendServerCommand(EnterWorldCommand().c_str());
         return;
     }
@@ -720,6 +726,13 @@ void SharedWorldService::UpdateRejoin() noexcept
     const auto cNow = std::chrono::steady_clock::now();
     if (cNow < *m_rejoinAt)
         return;
+    // fix26_resume: the server is sending a newer version, connecting again would only break that off
+    if (m_world.ctx().at<UpdateService>().IsBusy())
+    {
+        m_rejoinAt = cNow + kRejoinAttempt;
+        m_rejoinUntil = std::max(m_rejoinUntil, cNow + 60s);
+        return;
+    }
     if (cNow > m_rejoinUntil)
     {
         spdlog::warn("Shared world: couldn't get back in");
@@ -818,6 +831,8 @@ void SharedWorldService::OnCharacterData(const NotifyCharacterData& acMessage) n
 
 // The step in m_characterStep while the main thread is at work on the character
 static constexpr int kOnMainThread = 100;
+// A new character has its new face, the rest and the race menu come next
+static constexpr int kNewFaceMade = 101;
 
 void SharedWorldService::UpdateCharacter() noexcept
 {
@@ -982,6 +997,19 @@ void SharedWorldService::UpdateCharacter() noexcept
                 {
                     if (m_characterState != CharacterState::Create || m_characterStep != kOnMainThread)
                         return;
+                    SharedCharacter::StartWithNewFace();
+                    m_characterNextStep = std::chrono::steady_clock::now() + kAfterAppearance;
+                    m_characterStep = kNewFaceMade;
+                });
+        }
+        else if (m_characterStep == kNewFaceMade)
+        {
+            m_characterStep = kOnMainThread;
+            QueueMainLoopTask(
+                [this]()
+                {
+                    if (m_characterState != CharacterState::Create || m_characterStep != kOnMainThread)
+                        return;
                     SharedCharacter::ResetForNewCharacter(m_world);
                     // Testing aid: STR_SKIPRACEMENU=1 keeps the reset character as it is
                     if (GetEnv("STR_SKIPRACEMENU").empty())
@@ -1018,8 +1046,17 @@ void SharedWorldService::UpdateCharacter() noexcept
         return;
     }
 
-    // Ready: the server keeps a fresh copy
-    if (m_loggedIn && m_transport.IsOnline() && cNow - m_characterLastSent >= kCharacterSaveInterval && SharedCharacter::CanCapture())
+    // Ready: the server keeps a fresh copy. Soon after something went into or out of the bag: chests and other players keep
+    // their side at once, and a game that ends suddenly would lose what it got in the meantime, or have what it gave away twice.
+    if (m_characterChanged.exchange(false))
+    {
+        m_characterChangedAt = cNow;
+        m_characterUnsent = true;
+    }
+    const auto cSinceSent = cNow - m_characterLastSent;
+    const bool cSoon = m_characterUnsent && cNow >= m_characterQuietUntil && cSinceSent >= kCharacterSoonest &&
+                       (cNow - m_characterChangedAt >= kCharacterSettles || cSinceSent >= kCharacterSoonest + kCharacterSettles);
+    if (m_loggedIn && m_transport.IsOnline() && (cSoon || cSinceSent >= kCharacterSaveInterval) && SharedCharacter::CanCapture())
         SendCharacter();
 }
 
@@ -1032,6 +1069,7 @@ void SharedWorldService::FinishCharacterApply() noexcept
     m_characterState = CharacterState::Ready;
     // First save once the move has settled
     m_characterLastSent = std::chrono::steady_clock::now() - kCharacterSaveInterval + 10s;
+    m_characterQuietUntil = std::chrono::steady_clock::now() + 10s;
     m_world.GetOverlayService().SendSystemMessage("Your character is loaded.");
     // Now quest steps the world save missed can run here
     CharacterSettled();
@@ -1042,8 +1080,16 @@ void SharedWorldService::SendCharacter() noexcept
     if (s_foreignSave)
         return;
     m_characterLastSent = std::chrono::steady_clock::now();
+    m_characterUnsent = false;
 
     std::string blob = SharedCharacter::Capture(m_world);
+    // It's written down more often now: say so when that takes long enough to feel
+    static std::chrono::steady_clock::duration s_longest = 5ms;
+    if (const auto cTook = std::chrono::steady_clock::now() - m_characterLastSent; cTook > s_longest)
+    {
+        s_longest = cTook;
+        spdlog::info("Shared world: writing the character down took {} ms", std::chrono::duration_cast<std::chrono::milliseconds>(cTook).count());
+    }
     if (blob.empty())
         return;
 
@@ -1392,8 +1438,16 @@ void SharedWorldService::OnUpdate(const UpdateEvent&) noexcept
 // doesn't have yet. Party members who are online usually get the reward themselves, because the quest stage runs in
 // their game too; the server counts that as theirs.
 
+void SharedWorldService::OnEquipmentChange(const EquipmentChangeEvent& acEvent) noexcept
+{
+    if (acEvent.ActorId == 0x14)
+        m_characterChanged = true;
+}
+
 BSTEventResult SharedWorldService::OnEvent(const TESContainerChangedEvent* apEvent, const EventDispatcher<TESContainerChangedEvent>*)
 {
+    if (apEvent && (apEvent->newContainerID == 0x14 || apEvent->oldContainerID == 0x14))
+        m_characterChanged = true;
     // Only items that appear from nowhere: a world pickup has a reference, looting and buying come from a container.
     // Nothing we put there ourselves: what somebody else dropped goes to the ground through the player's bag, and with a
     // quest beginning in the same seconds everybody was given it as a reward (seen 27/12 21:13)

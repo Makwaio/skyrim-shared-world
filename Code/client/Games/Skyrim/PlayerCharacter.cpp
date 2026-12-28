@@ -57,6 +57,13 @@ const GameArray<TintMask*>& PlayerCharacter::GetTints() const noexcept
     return baseTints;
 }
 
+// For players whose console the server has turned off (sNoConsole)
+bool PlayerCharacter::IsGodMode() noexcept
+{
+    POINTER_SKYRIMSE(bool, bGodMode, 404238);
+    return *bGodMode.Get();
+}
+
 void PlayerCharacter::SetGodMode(bool aSet) noexcept
 {
     POINTER_SKYRIMSE(bool, bGodMode, 404238);

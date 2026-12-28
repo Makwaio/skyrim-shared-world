@@ -19,6 +19,9 @@ struct ExtraTextDisplayData : BSExtraData
 {
     inline static constexpr auto eExtraData = ExtraDataType::TextDisplayData;
 
+    // A name of its own for one thing or person
+    static ExtraTextDisplayData* Create(const char* acpName) noexcept;
+
     BSFixedString DisplayName{};
     BGSMessage* pDisplayNameText{};
     TESQuest* pOwnerQuest{};

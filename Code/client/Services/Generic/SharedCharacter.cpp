@@ -1429,6 +1429,63 @@ void ApplyPosition(World& aWorld, const Data& acData) noexcept
     }
 }
 
+// The world comes with the character of whoever sent it last. A new player starts like in a new game: a Nord nobody has
+// touched yet. The race menu looks at the face sliders when it opens: only while they were never moved does it lay the
+// race's first face, its tints and its hair on the player (1.7.104: 0x9686BD, the same call as after picking another race).
+// The rest is what the menu itself does when a race is picked (0x9694C0). The body needs a moment afterwards.
+void StartWithNewFace() noexcept
+{
+    PlayerCharacter* pPlayer = PlayerCharacter::Get();
+    TESNPC* pNpc = pPlayer ? Cast<TESNPC>(pPlayer->baseForm) : nullptr;
+    if (!pNpc)
+        return;
+
+    using TNpcCall = void(TESNPC*);
+    // A list of the game: whose heap it's on, the pointers, room, how many. With room enough the game never makes it grow.
+    struct HeadPartList
+    {
+        void* pHeap{};
+        BGSHeadPart** ppParts{};
+        uint32_t Room{};
+        uint32_t Pad{};
+        uint32_t Count{};
+        uint32_t Pad2{};
+    };
+    static_assert(offsetof(HeadPartList, Count) == 0x18);
+    using THeadParts = void(TESNPC*, HeadPartList*);
+    POINTER_SKYRIMSE(TNpcCall, s_forgetSliders, 24686);
+    POINTER_SKYRIMSE(TNpcCall, s_forgetHeadParts, 24744);
+    POINTER_SKYRIMSE(THeadParts, s_getHeadPartsOfRace, 24730);
+    POINTER_SKYRIMSE(THeadParts, s_setHeadParts, 24749);
+
+    const uint32_t cOldRace = pPlayer->race ? pPlayer->race->formID : 0;
+    const uint32_t cOldParts = pNpc->headpartsCount;
+    s_forgetHeadParts.Get()(pNpc);
+
+    constexpr uint32_t cNord = 0x13746;
+    if (TESRace* pNord = Cast<TESRace>(TESForm::GetById(cNord)))
+    {
+        CharGenRace(pPlayer) = pNord;
+        if (pPlayer->race != pNord)
+            CallNativeVoid("Actor", "SetRace", static_cast<Actor*>(pPlayer), pNord);
+    }
+
+    BGSHeadPart* parts[128]{};
+    HeadPartList list{};
+    list.ppParts = parts;
+    list.Room = 128;
+    s_forgetHeadParts.Get()(pNpc);
+    s_getHeadPartsOfRace.Get()(pNpc, &list);
+    s_setHeadParts.Get()(pNpc, &list);
+    s_forgetSliders.Get()(pNpc);
+    Complexion(pPlayer) = nullptr;
+    pNpc->MarkChanged(kChangeFace);
+
+    spdlog::info("Shared world: a new face for the new character (race {:X} to {:X}, {} head parts to {})", cOldRace,
+                 pPlayer->race ? pPlayer->race->formID : 0, cOldParts, pNpc->headpartsCount);
+    pPlayer->QueueUpdate();
+}
+
 void ResetForNewCharacter(World& aWorld) noexcept
 {
     PlayerCharacter* pPlayer = PlayerCharacter::Get();

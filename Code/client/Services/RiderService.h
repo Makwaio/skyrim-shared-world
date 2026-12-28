@@ -44,6 +44,8 @@ struct RiderService
 
     // On any thread
     [[nodiscard]] static bool StaysUp(const Actor* apActor) noexcept;
+    // Still on the way into the saddle. Any other order now, and they leave the horse standing
+    [[nodiscard]] static bool IsGettingOn(const Actor* apActor) noexcept;
     // Up there, and nobody else should tell them to fight
     [[nodiscard]] static bool IsRidingPast(uint32_t aFormId) noexcept;
 

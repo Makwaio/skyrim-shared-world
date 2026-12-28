@@ -59,6 +59,8 @@ Console::Setting uWorldSaveSeconds{"SharedWorld:uSaveIntervalSeconds", "How ofte
 
 Console::StringSetting sQuickCast{"Gameplay:sQuickCast", "Players whose favorites hotkeys (1 to 8) cast their spell at once instead of putting it into a hand: login names with commas between them, or all. Empty: nobody", ""};
 
+Console::StringSetting sNoConsole{"Gameplay:sNoConsole", "Players who can't type console commands and have no god mode, whatever bAllowConsoleCommands says: login names with commas between them, or all. Empty: nobody", ""};
+
 constexpr uint8_t kKindSave = 0;
 constexpr uint8_t kKindCoSave = 1;
 constexpr uint8_t kKindCrash = 2; // not a save: what happened when that player's game crashed
@@ -254,8 +256,18 @@ bool WorldStoreService::IsLoggedIn(const Player* apPlayer) const noexcept
 
 bool WorldStoreService::IsQuickCaster(const Player* apPlayer) const noexcept
 {
+    return IsOnList(apPlayer, sQuickCast.c_str());
+}
+
+bool WorldStoreService::IsNoConsole(const Player* apPlayer) const noexcept
+{
+    return IsOnList(apPlayer, sNoConsole.c_str());
+}
+
+bool WorldStoreService::IsOnList(const Player* apPlayer, const char* acpNames) const noexcept
+{
     const std::string cPlayer = IsLoggedIn(apPlayer) ? AccountKey(m_accounts.find(apPlayer->GetConnectionId())->second.Name) : "";
-    std::istringstream names(sQuickCast.c_str());
+    std::istringstream names(acpNames);
     for (std::string name; std::getline(names, name, ',');)
     {
         const std::string cName = AccountKey(String(name.c_str()));
@@ -1587,6 +1599,57 @@ void WorldStoreService::OnQuestUpdate(const PacketEvent<RequestQuestUpdate>& acM
     // Quest progress is worth keeping: have the world saved shortly (once for a burst of stages)
     if (!m_questSaveAt)
         m_questSaveAt = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+}
+
+bool WorldStoreService::ReachStage(const std::string& acPlugin, uint32_t aId, uint8_t aType, uint16_t aStage) noexcept
+{
+    uint32_t modId = 0;
+    if (!IsEnabled() || aType == 0 || !ModNameToId(m_world, acPlugin, modId))
+        return false;
+    const GameId cId(modId, aId);
+    std::string modName;
+    QuestRecord* it = FindQuestRecord(cId, modName);
+    if (modName.empty() || (it && !it->Running && !it->Stages.empty()))
+        return false;
+    if (!it)
+    {
+        QuestRecord record{};
+        record.Mod = modName;
+        record.BaseId = aId;
+        m_quests.push_back(std::move(record));
+        it = &m_quests.back();
+        it->QuestType = aType;
+    }
+    it->Running = true;
+    if (std::find(it->Stages.begin(), it->Stages.end(), aStage) != it->Stages.end())
+        return true;
+    it->Stages.push_back(aStage);
+    m_questsDirty = true;
+
+    NotifyQuestUpdate notify{};
+    notify.Id = cId;
+    notify.ClientQuestType = it->QuestType;
+    notify.Status = NotifyQuestUpdate::StageUpdate;
+    notify.Stage = aStage;
+    if (const auto statesIt = m_questStates.find({cId.ModId, cId.BaseId}); statesIt != m_questStates.end())
+    {
+        statesIt->second.Sent.clear();
+        statesIt->second.JournalSent.clear();
+        for (const auto& [index, target] : statesIt->second.Roles)
+            notify.Roles.push_back({index, target});
+    }
+    uint32_t sent = 0;
+    for (Player* pPlayer : m_world.GetPlayerManager())
+    {
+        if (!IsInWorld(pPlayer))
+            continue;
+        pPlayer->Send(notify);
+        ++sent;
+    }
+    if (sent && !m_questSaveAt)
+        m_questSaveAt = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    spdlog::info("Shared world: quest {}:{:06X} got to stage {} without a player, told {} of them", modName, aId, aStage, sent);
+    return true;
 }
 
 void WorldStoreService::SendQuestRecord(Player* apPlayer) noexcept

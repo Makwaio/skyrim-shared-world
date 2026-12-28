@@ -32,6 +32,8 @@ struct NotifyDragonborn final : ServerMessage
         kHalo = 1 << 3,    // the light behind his head
         kMild = 1 << 4,    // the last of those days: his eyes are his own again
         kGlimmer = 1 << 5, // they are over, a little of the light is still on him
+        kAloof = 1 << 6,   // he helps none of the players near him in a fight
+        kAims = 1 << 7,    // in the air above whoever he hunts: he shoots his bow at them
     };
 
     // What his hands do at Thing
@@ -58,6 +60,9 @@ struct NotifyDragonborn final : ServerMessage
         kLook,
         kPick, // a plant, he takes what grows on it
         kDesk, // over his books, in his own study
+        kEat,
+        kDrink,
+        kBed,
     };
 
     NotifyDragonborn()

@@ -54,7 +54,8 @@ struct WorldMemoryService
     bool BringBack(const std::string& acPlugin, uint32_t aId) noexcept;
     // Killed by someone who was hired for it, while no player is near. Plugin in lower case, and number. False when it can't be.
     // aIsLair: one of those who live in a lair and have no name, they come back with the rest of the place
-    bool KillFar(const std::string& acPlugin, uint32_t aId, bool aIsLair = false) noexcept;
+    // aIsForQuest: also when a running quest is about them, because it's that quest that is being done
+    bool KillFar(const std::string& acPlugin, uint32_t aId, bool aIsLair = false, bool aIsForQuest = false) noexcept;
     [[nodiscard]] bool IsKilled(const std::string& acPlugin, uint32_t aId) const noexcept;
 
     // Their game has the server's world from here on: what was assigned to them while it loaded gets its due
@@ -101,6 +102,7 @@ struct WorldMemoryService
         bool HasBody{}; // what was on it when the last player left is known
         bool Found{};   // lay there dead from the start, so there's nobody to bring back
         bool Story{};   // died in a quest they were part of, and stay dead
+        bool Victim{};  // of a battle for their city, those are back sooner
         Inventory Body{};
         std::string Lines; // as in ObjectRecord
     };

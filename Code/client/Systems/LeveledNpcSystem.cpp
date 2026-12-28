@@ -3,6 +3,7 @@
 #include <Systems/LeveledNpcSystem.h>
 #include <Actor.h>
 #include <ExtraData/ExtraLeveledCreature.h>
+#include <ExtraData/ExtraTextDisplayData.h>
 #include <Forms/TESNPC.h>
 #include <Misc/GarbageCollector.h>
 
@@ -26,6 +27,31 @@ TESNPC* LeveledNpcSystem::GetOriginalBase(const Actor* apActor) noexcept
 
     auto* pBase = Cast<TESNPC>(apActor->baseForm);
     return IsLeveledNpcBase(pBase) ? pBase : nullptr;
+}
+
+void LeveledNpcSystem::KeepName(Actor* apActor, TESNPC* apOriginal, TESNPC* apPick) noexcept
+{
+    auto* pBase = apActor ? Cast<TESNPC>(apActor->baseForm) : nullptr;
+    if (!pBase || !apPick || pBase == apOriginal || !IsLeveledNpcBase(apOriginal))
+        return;
+
+    // Only the game knows whose name counts, so it makes such a person once
+    static TiltedPhoques::Map<uint64_t, TiltedPhoques::String> s_names;
+    const auto [it, cNew] = s_names.try_emplace(static_cast<uint64_t>(apOriginal->formID) << 32 | apPick->formID);
+    if (cNew)
+        if (auto* pResolved = static_cast<TESNPC*>(TESActorBaseData::CreateTemplateActorBase(apOriginal, apPick)))
+        {
+            if (const char* pName = pResolved->fullName.value.AsAscii())
+                it.value() = pName;
+            if (pResolved != apOriginal && pResolved != apPick)
+                GarbageCollector::Get()->Add(pResolved);
+        }
+
+    const char* pOwnName = pBase->fullName.value.AsAscii();
+    if (it->second.empty() || (pOwnName && it->second == pOwnName) || apActor->extraData.Contains(ExtraDataType::TextDisplayData))
+        return;
+    apActor->extraData.Add(ExtraDataType::TextDisplayData, ExtraTextDisplayData::Create(it->second.c_str()));
+    spdlog::info("{:X} is called {} like in the owner's game, not {}", apActor->formID, it->second.c_str(), pOwnName ? pOwnName : "");
 }
 
 bool LeveledNpcSystem::ApplyPick(Actor* apActor, TESNPC* apPick) noexcept

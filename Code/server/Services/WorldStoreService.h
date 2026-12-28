@@ -57,6 +57,8 @@ struct WorldStoreService
     [[nodiscard]] bool IsLoggedIn(const Player* apPlayer) const noexcept;
     // Their favorites hotkeys cast spells at once (Gameplay:sQuickCast)
     [[nodiscard]] bool IsQuickCaster(const Player* apPlayer) const noexcept;
+    [[nodiscard]] bool IsNoConsole(const Player* apPlayer) const noexcept;
+    bool IsOnList(const Player* apPlayer, const char* acpNames) const noexcept; // login names with commas between them, or all
     // Their game has the server's world and their own character
     [[nodiscard]] bool IsInWorld(const Player* apPlayer) const noexcept;
     // A game that just got the world catches up with quests that are over: what it reports of them isn't news
@@ -69,6 +71,9 @@ struct WorldStoreService
     void GiveOne(Player* apPlayer, const GameId& acForm, const std::string& acName, int32_t aCount = 1) noexcept;
     // Someone fills a role in a quest that is in the journal now, with something left to do
     [[nodiscard]] bool IsInQuest(const GameId& acId) const noexcept;
+    // Somebody who isn't a player got a quest this far (the Dragonborn). It counts for everybody, like a stage of a player.
+    // False when that quest is over already or can't be in a journal.
+    bool ReachStage(const std::string& acPlugin, uint32_t aId, uint8_t aType, uint16_t aStage) noexcept;
 
     // The server window's /give: "<player or all> <item name or id> [how many]"
     void Give(const std::string& acLine) noexcept;

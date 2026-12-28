@@ -358,6 +358,14 @@ void UpdateTestCommands() noexcept
                 if (Actor* pActor = Cast<Actor>(TESForm::GetById(id)))
                     pActor->actorState.flags1 = (pActor->actorState.flags1 & ~(7u << 25)) | (2u << 25);
             });
+        else if (line.rfind("@life ", 0) == 0) // @life <ref> <number>: a life state he shouldn't have
+            QueueMainLoopTask([line]()
+            {
+                char* pEnd = nullptr;
+                Actor* pActor = Cast<Actor>(TESForm::GetById(static_cast<uint32_t>(std::strtoul(line.c_str() + 6, &pEnd, 16))));
+                if (pActor)
+                    pActor->actorState.flags1 = (pActor->actorState.flags1 & ~ActorState::kLifeState) | (static_cast<uint32_t>(std::strtoul(pEnd, nullptr, 10)) & 0xF) << 21;
+            });
         else if (line == "@quests")
             QueueMainLoopTask([]() { WriteQuests(); });
         else if (line == "@battle") // the frame rate since the last time, and everybody in the battle
@@ -540,6 +548,13 @@ void UpdateTestCommands() noexcept
             World::Get().GetRunner().Queue([text = line.substr(5)]() { spdlog::info("Someone heard it: {}", World::Get().ctx().at<NpcTalkService>().Say(text)); });
         else if (line == "@puff" || line == "@pass") // the H key: a tap, or held down
             World::Get().GetRunner().Queue([isPuff = line == "@puff"]() { auto& talk = World::Get().ctx().at<NpcTalkService>(); isPuff ? talk.Puff() : talk.PassJoint(); });
+        else if (line.rfind("@hand ", 0) == 0) // @hand <npc> <item> <count>: as if it was picked in the gift menu. @hand <npc>: the menu itself
+        {
+            unsigned npc = 0, item = 0;
+            int count = 1;
+            sscanf_s(line.c_str() + 6, "%x %x %d", &npc, &item, &count);
+            World::Get().GetRunner().Queue([=]() { World::Get().ctx().at<NpcTalkService>().TestHand(npc, item, count); });
+        }
         else if (line.rfind("@walk ", 0) == 0) // @walk <npc> <ref> <0 path, 1 offset, 2 stop> <speed>
         {
             unsigned npc = 0, target = 0;
