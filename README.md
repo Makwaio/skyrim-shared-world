@@ -122,6 +122,12 @@ The installer is made with `Installer/make.py`, which explains itself. It needs 
 - **The Together Team and everyone who contributed to [TiltedEvolution](https://github.com/tiltedphoques/TiltedEvolution)**, who made Skyrim Together. Nearly everything here stands on their work, and their full history is in this repository. Play the original from their [Nexus page](https://www.nexusmods.com/skyrimspecialedition/mods/69993).
 - **meh321**, for the [Address Library](https://www.nexusmods.com/skyrimspecialedition/mods/32444), included unchanged in the download.
 - **TES3MP**, for the idea of a world that lives on the server.
+- **The mods our server sends to players.** They aren't in this repository or in the installer:
+  - **NickNak**, for [Jumping Attack](https://www.nexusmods.com/skyrimspecialedition/mods/68043).
+  - **Kyrgyzguitarist**, for [KG Animations - Two-handers](https://www.nexusmods.com/skyrimspecialedition/mods/101541) and [KG Animations - One-handers and Dual Wield](https://www.nexusmods.com/skyrimspecialedition/mods/129519).
+  - **1990srider, J3w3ls and robertgk2017**, for [SR Exterior Cities](https://www.nexusmods.com/skyrimspecialedition/mods/87954).
+  - **MadNuttah, Virakotxa and fattyzhouse**, for [Cannabis Skyrim SE](https://www.nexusmods.com/skyrimspecialedition/mods/4953).
+  - The behavior files for these animations were made with **Pandora Behaviour Engine**.
 - The changes in this fork were written with an AI (Claude) and tested in the game.
 
 ## License
