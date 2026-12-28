@@ -1,38 +1,24 @@
-# Downloads the installer of the last release like a player does, lets Windows Defender look at it, installs it next to a stand-in
-# for Skyrim and lets Defender look at everything it installed. Runs on a clean Windows on GitHub, not on a PC with Skyrim.
-$ErrorActionPreference = 'Stop'
-$root = (Get-Location).Path; $s_bad = 0
-function Check($what, $ok) { "  $(if ($ok) { 'ok' } else { 'PROBLEM' }): $what"; if (-not $ok) { $script:s_bad++ } }
+# Downloads a released installer like a player does, lets Windows Defender look at it and at everything it installs, and checks that
+# the icon on the desktop starts the game with the server from the front page. Without a tag: the latest release.
+param([string]$Tag)
+. Installer\test\helpers.ps1
 New-Item -ItemType Directory -Force rel | Out-Null
-$game = "$root\rel\Skyrim Special Edition"; New-Item -ItemType Directory -Force "$game\Data" | Out-Null
 
-@'
-1 VERSIONINFO
-FILEVERSION 1,7,104,0
-PRODUCTVERSION 1,7,104,0
-BEGIN
-  BLOCK "StringFileInfo"
-  BEGIN
-    BLOCK "040904b0"
-    BEGIN
-      VALUE "FileVersion", "1.7.104.0"
-      VALUE "ProductVersion", "1.7.104.0"
-    END
-  END
-  BLOCK "VarFileInfo"
-  BEGIN
-    VALUE "Translation", 0x409, 1200
-  END
-END
-'@ | Set-Content rel\v.rc
-$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
-"@echo off`r`ncall `"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul`r`ncd /d $root\rel`r`nrc /nologo v.rc`r`ncl /nologo /EHsc /MT ..\Installer\test\fakesteam.cpp v.res /FeSkyrimSE.exe advapi32.lib user32.lib`r`n" | Set-Content rel\b.bat
-cmd /c rel\b.bat; Copy-Item rel\SkyrimSE.exe $game
+'--- stand-ins'
+StandIns
+$steam = 'C:\Program Files (x86)\Steam'; $game = "$steam\steamapps\common\Skyrim Special Edition"; $mod = "$game\Data\SkyrimTogetherReborn"
+New-Item -ItemType Directory -Force "$game\Data" | Out-Null
+Copy-Item tmp\steam.exe $steam; Copy-Item tmp\SkyrimSE.exe $game
+SteamKeys
+(New-Object -ComObject Shell.Application).MinimizeAll()
+$docs = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'My Games\Skyrim Special Edition'
+New-Item -ItemType Directory -Force $docs | Out-Null; 'x' | Set-Content "$docs\SkyrimPrefs.ini"
 
 '--- the download'
-$setup = "$root\rel\SkyrimTogether-Installer.exe"
-curl.exe -sSL --fail --retry 3 -o $setup "https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/SkyrimTogether-Installer.exe"
+$setup = "$root\rel\SkyrimTogether-Installer.exe"; $from = if ($Tag) { "releases/download/$Tag" } else { 'releases/latest/download' }
+curl.exe -sSL --fail --retry 3 -o $setup "https://github.com/$env:GITHUB_REPOSITORY/$from/SkyrimTogether-Installer.exe"
 "  $((Get-Item $setup).VersionInfo.ProductVersion.Trim()), $((Get-Item $setup).Length) bytes, sha256 $((Get-FileHash $setup).Hash.ToLower())"
+if ($Tag) { Check 'it is the right version' ("v$((Get-Item $setup).VersionInfo.ProductVersion.Trim())" -eq $Tag) }
 
 '--- Defender'
 try { Update-MpSignature; '  signatures updated' } catch { "  update: $_" }
@@ -42,10 +28,25 @@ function Scan($what) { $o = & $mp.FullName -Scan -ScanType 3 -File $what -Disabl
 Scan $setup
 
 '--- installing'
-$p = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/SKYRIM=`"$game`"" -PassThru; $null = $p.WaitForExit(180000)
-Check 'installs without an error' ($p.ExitCode -eq 0)
-foreach ($f in 'SkyrimTogether.exe', 'STServer.dll', 'EarlyLoad.dll', 'TPProcess.exe', 'Play Skyrim Together.exe', 'install\server.txt', 'install\password.txt') { Check "$f is there" (Test-Path "$game\Data\SkyrimTogetherReborn\$f") }
+$p = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -PassThru; $null = $p.WaitForExit(180000)
+Check 'finds Skyrim and installs without an error' ($p.ExitCode -eq 0)
+foreach ($f in 'SkyrimTogether.exe', 'STServer.dll', 'EarlyLoad.dll', 'TPProcess.exe', 'Play Skyrim Together.exe', 'install\server.txt', 'install\password.txt') { Check "$f is there" (Test-Path "$mod\$f") }
 Check 'the Address Library is there' (Test-Path "$game\Data\SKSE\Plugins\versionlib-1-7-104-0.bin")
-Check 'the icon is on the desktop' (@(@('Desktop', 'CommonDesktopDirectory') | Where-Object { Test-Path "$([Environment]::GetFolderPath($_))\Skyrim Together.lnk" }).Count -eq 1)
+$icon = @('Desktop', 'CommonDesktopDirectory' | ForEach-Object { "$([Environment]::GetFolderPath($_))\Skyrim Together.lnk" } | Where-Object { Test-Path $_ })
+Check 'the icon is on the desktop' ($icon.Count -eq 1)
 Scan "$game\Data"
-"problems: $s_bad"; exit $s_bad
+
+'--- the icon, straight into the server'
+$address = "$(Get-Content "$mod\install\server.txt" -Raw)".Trim(); $password = "$(Get-Content "$mod\install\password.txt" -Raw)".Trim()
+Check 'the installer knows an address and a password' ($address -match '^[\w.-]+:\d+$' -and $password.Length -ge 4)
+Copy-Item -Force tmp\fakegame.exe "$mod\SkyrimTogether.exe"
+Start-Process explorer.exe "`"$($icon[0])`""
+Check 'asks who you are' (WaitText 'Who are you' 40)
+Keys 'Bob{TAB}pass1{ENTER}'; Check 'starts the game' (WaitText 'Skyrim is starting' 15); Start-Sleep 3
+$e = @(Get-Content "$mod\env.txt" -ErrorAction SilentlyContinue)
+Check 'the game goes to the server from the installer' ($e -ccontains "STR_AUTOCONNECT=$address")
+Check 'with the password of the server' ($e -ccontains "STR_PASSWORD=$password")
+Check 'loads by itself and logs in by itself' ($e -ccontains 'STR_AUTOLOAD=STR_Start' -and $e -ccontains 'STR_AUTOLOGIN=Bob pass1')
+$page = curl.exe -sSL --fail "https://raw.githubusercontent.com/$env:GITHUB_REPOSITORY/main/README.md?$(Get-Random)" | Out-String
+Check 'the front page names the same address and password' ($page.Contains($address) -and $page.Contains($password))
+"problems: $script:bad"; exit $script:bad

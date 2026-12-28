@@ -4,10 +4,15 @@ on:
   push:
     branches: [installer]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: the release to look at, empty for the latest one
+        default: ''
 permissions:
   contents: write
 jobs:
   test:
+    if: github.event_name == 'push'
     runs-on: windows-2022
     timeout-minutes: 25
     steps:
@@ -42,4 +47,6 @@ jobs:
       - uses: actions/checkout@v4
       - name: Look at the released installer the way a player gets it
         shell: pwsh
-        run: Installer\test\released.ps1
+        env:
+          TAG: ${{ inputs.tag }}
+        run: Installer\test\released.ps1 -Tag "$env:TAG"

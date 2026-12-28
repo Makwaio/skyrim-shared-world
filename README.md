@@ -83,8 +83,10 @@ This is not made or supported by the Together Team. Please report problems with 
 - **City battles**, set on the server: the Jarl of Whiterun sends you into them, with hundreds of soldiers, the same battle in every game.
 - **Players can kill each other**, if the server allows it.
 - **Dodge.** Press the sprint key while you move sideways or backwards with a weapon in your hand.
-- **People with a life of their own.** They take shelter from rain, remember what they saw, write letters and guard their chests.
-- **The Dragonborn** walks the world as somebody of his own, with his own gear, books and home. This also comes from our server.
+- **People with a life of their own.** They take shelter from rain, remember what they saw, write letters, guard their chests and get tired when they come along on a long run. They only know your name once somebody told them.
+- **Give people things.** Press O next to somebody, or say "here, take this". They decide whether to take it, wear it, pay for it or give it back. They can also pick up what lies on the ground and bring it to you.
+- **Fair fistfights and hurt feelings.** People can take you on with their fists, and somebody who refuses to serve you stays closed until you make up for it.
+- **The Dragonborn** walks the world as somebody of his own, with his own gear, books, home, farm and quests. This also comes from our server.
 - Many crash and sync fixes.
 
 ## Status
