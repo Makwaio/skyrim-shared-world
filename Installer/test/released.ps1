@@ -47,6 +47,6 @@ $e = @(Get-Content "$mod\env.txt" -ErrorAction SilentlyContinue)
 Check 'the game goes to the server from the installer' ($e -ccontains "STR_AUTOCONNECT=$address")
 Check 'with the password of the server' ($e -ccontains "STR_PASSWORD=$password")
 Check 'loads by itself and logs in by itself' ($e -ccontains 'STR_AUTOLOAD=STR_Start' -and $e -ccontains 'STR_AUTOLOGIN=Bob pass1')
-$page = curl.exe -sSL --fail "https://raw.githubusercontent.com/$env:GITHUB_REPOSITORY/main/README.md?$(Get-Random)" | Out-String
-Check 'the front page names the same address and password' ($page.Contains($address) -and $page.Contains($password))
+# On the other branches the front page isn't filled in yet, publishing does that
+if ($env:GITHUB_REF_NAME -eq 'main') { $page = Get-Content README.md -Raw; Check 'the front page names the same address and password' ($page.Contains($address) -and $page.Contains($password)) }
 "problems: $script:bad"; exit $script:bad
