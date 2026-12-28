@@ -25,7 +25,7 @@ struct ModEffectService
     TP_NOCOPYMOVE(ModEffectService);
 
     // Only in this game, the others aren't told
-    static void PlayHere(TESForm* apVisualEffect, Actor* apActor, bool aStart) noexcept;
+    static void PlayHere(TESForm* apVisualEffect, TESObjectREFR* apActor, bool aStart) noexcept;
     // This player's own animation, weapon away first and the others see it too. On the main thread
     void PlayOnMe(const char* apEvent) noexcept;
     // From the hooks, on a script thread. False: another game's actor already got this one from its owner.

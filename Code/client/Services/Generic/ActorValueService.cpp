@@ -7,6 +7,9 @@
 #include <Games/References.h>
 #include <Components.h>
 #include <Systems/OwnershipSystem.h>
+#include <Services/SharedCharacter.h>
+#include <Games/Skyrim/SharedDeath.h>
+#include <Forms/TESNPC.h>
 
 #include <Events/UpdateEvent.h>
 #include <Events/ActorRemovedEvent.h>
@@ -310,6 +313,53 @@ void ActorValueService::RunSmallHealthUpdates() noexcept
     }
 }
 
+namespace
+{
+// Somebody the others know as dead, whom this game has just taken over and still has on their feet
+bool StillHasToDie(Actor* apActor) noexcept
+{
+    constexpr auto cNeededFor = 8s, cBetween = 1s, cBetweenLater = 10s;
+    constexpr uint32_t cDropDeferred = 6, cLayDown = 15;
+
+    const auto it = SharedDeath::s_orders.find(apActor->formID);
+    if (it == SharedDeath::s_orders.end())
+        return false;
+    auto& order = it->second;
+    const auto cNow = std::chrono::steady_clock::now();
+    if (SharedCharacter::IsLoadingScreenUp() || !apActor->GetNiNode())
+    {
+        order.Since = cNow;
+        return true;
+    }
+    // A quest of this player needs them, or magic got them up: then it's true that they live. Right after they were built everybody
+    // immortal looks needed, who really is turns out within a few seconds.
+    const bool cIsNeeded = apActor->IsEssential();
+    if (apActor->IsCommandedActor() || (cIsNeeded && cNow - order.Since > cNeededFor))
+    {
+        spdlog::warn("{:X} is dead for everybody else and lives here (needed {}, raised {}, {} tries), telling them", apActor->formID, apActor->IsEssential(), apActor->IsCommandedActor(), order.Tries);
+        SharedDeath::s_orders.erase(it);
+        return false;
+    }
+    // While they are built anew there's nobody to kill
+    if (cIsNeeded || cNow < order.Next || apActor->GetExtension()->Reconciliation != ActorExtension::ReconciliationStage::None)
+        return true;
+    ++order.Tries;
+    order.Next = cNow + (order.Tries < cLayDown ? cBetween : cBetweenLater);
+    spdlog::info("{:X} is dead for everybody else and still on their feet here, try {}", apActor->formID, order.Tries);
+    if (order.Tries >= cDropDeferred)
+        SharedDeath::DropDeferredKill(apActor);
+    apActor->Kill();
+    if (!apActor->IsDead() && order.Tries >= cLayDown)
+    {
+        spdlog::warn("{:X} can't be killed here, laying them down", apActor->formID);
+        SharedDeath::LayDown(apActor);
+    }
+    const auto* pNpc = Cast<TESNPC>(apActor->baseForm);
+    spdlog::info("{:X} {} (life {}, flags {:X}, base {:X})", apActor->formID, apActor->IsDead() ? "lies dead here too now" : "didn't die", (apActor->actorState.flags1 & ActorState::kLifeState) >> 21, apActor->flags2, pNpc ? pNpc->actorData.actorBaseFlags : 0);
+    return true;
+}
+} // namespace
+
 void ActorValueService::RunDeathStateUpdates() noexcept
 {
     static std::chrono::steady_clock::time_point lastSendTimePoint;
@@ -333,6 +383,8 @@ void ActorValueService::RunDeathStateUpdates() noexcept
         auto& localComponent = localView.get<LocalComponent>(entity);
 
         bool isDead = pActor->IsDead();
+        if (!isDead && localComponent.IsDead && StillHasToDie(pActor))
+            continue;
         if (isDead != localComponent.IsDead)
         {
             localComponent.IsDead = isDead;
@@ -355,6 +407,15 @@ void ActorValueService::RunDeathStateUpdates() noexcept
             m_transport.Send(requestChange);
         }
     }
+
+    // They have lain dead long enough not to be built anew any more: from now on getting up counts
+    std::erase_if(
+        SharedDeath::s_orders,
+        [now](const auto& acEntry)
+        {
+            const auto* pActor = Cast<Actor>(TESForm::GetById(acEntry.first));
+            return !pActor || (now - acEntry.second.Since > 2s && pActor->IsDead());
+        });
 
     MatchOwnersDeaths();
 }

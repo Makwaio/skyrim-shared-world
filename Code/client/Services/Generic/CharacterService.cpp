@@ -10,6 +10,7 @@
 #include <Services/InventoryService.h>
 #include <Services/QuestService.h>
 #include <Services/SharedCharacter.h>
+#include <Games/Skyrim/SharedDeath.h>
 #include <Services/TransportService.h>
 
 #include <Games/References.h>
@@ -454,6 +455,9 @@ void CharacterService::ReconcileActorData(
                 apActor->SetActorInventory(acActorData.InitialInventory);
         }
     }
+
+    if (aIsLocalOwner && acActorData.IsDead)
+        SharedDeath::Expect(apActor->formID);
 
     if (apActor->IsDead() != acActorData.IsDead)
     {
@@ -1258,6 +1262,39 @@ constexpr double cWeaponDifferentFor = 3.0;
 constexpr int cWeaponTries = 3;
 } // namespace
 
+namespace
+{
+// Somebody whose steps arrive and whom this game doesn't have: lost again right after they came, and the server sends nobody twice
+struct Unknown
+{
+    std::chrono::steady_clock::time_point Since{};
+    std::chrono::steady_clock::time_point Last{};
+    std::chrono::steady_clock::time_point Next{};
+    uint32_t Asked{};
+};
+std::unordered_map<uint32_t, Unknown> s_unknown; // By server id
+
+// True when it's time to ask for them
+bool IsMissing(uint32_t aServerId) noexcept
+{
+    constexpr auto cUntilAsking = 2s, cGap = 1s, cForget = 60s;
+
+    const auto cNow = std::chrono::steady_clock::now();
+    std::erase_if(s_unknown, [cNow](const auto& acEntry) { return cNow - acEntry.second.Last > cForget; });
+    auto& unknown = s_unknown[aServerId];
+    const UI* pUI = UI::Get();
+    // While this game stands still nobody is built. And somebody who is only just being handed over is known again in a moment.
+    if (cNow - unknown.Last > cGap || SharedCharacter::IsLoadingScreenUp() || (pUI && pUI->IsGamePaused()))
+        unknown.Since = cNow;
+    unknown.Last = cNow;
+    if (cNow - unknown.Since < cUntilAsking || cNow < unknown.Next)
+        return false;
+    unknown.Next = cNow + std::min<std::chrono::seconds>(5s * (1 << std::min(unknown.Asked, 4u)), 60s);
+    ++unknown.Asked;
+    return true;
+}
+} // namespace
+
 void CharacterService::OnReferencesMoveRequest(const ServerReferencesMoveRequest& acMessage) const noexcept
 {
     // When it came off the network, not when this frame got to it. Otherwise a long frame on our side would look like
@@ -1271,7 +1308,18 @@ void CharacterService::OnReferencesMoveRequest(const ServerReferencesMoveRequest
         auto itor = std::find_if(std::begin(view), std::end(view), [serverId = serverId, view](entt::entity entity) { return view.get<RemoteComponent>(entity).Id == serverId; });
 
         if (itor == std::end(view))
+        {
+            const auto cEntity = Utils::FindEntityByServerId(serverId);
+            const bool cIsKnown = (cEntity && m_world.any_of<LocalComponent, RemoteComponent>(*cEntity)) || m_missingSpawns.find(serverId) != m_missingSpawns.end();
+            if (!cIsKnown && IsMissing(serverId))
+            {
+                RequestOwnershipClaim request{};
+                request.ServerId = serverId; // without an epoch it's a question
+                m_transport.Send(request);
+                spdlog::info("Server id {:X} moves near here and isn't in this game, asking for them (time {})", serverId, s_unknown[serverId].Asked);
+            }
             continue;
+        }
 
         auto& interpolationComponent = view.get<InterpolationComponent>(*itor);
 

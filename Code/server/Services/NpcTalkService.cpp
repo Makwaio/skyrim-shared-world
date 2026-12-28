@@ -65,6 +65,9 @@ Console::Setting bRecord{"TalkingNpcs:bRecord", "The games tell the helper's rec
 Console::Setting bTired{"TalkingNpcs:bTired", "NPCs who come along get tired: some grumble, some turn back unless a player talks them into going on. Real followers never do", true};
 Console::Setting bFarTalk{"TalkingNpcs:bFarTalk", "Out in the open, with hardly anybody around, players can talk to someone up to 60 meters away whom they look at or call by name", true};
 Console::Setting bOwnWords{"TalkingNpcs:bOwnWords", "The game's own greetings and side remarks stay silent for whoever is in a talk, and three minutes after it", true};
+Console::Setting bHeard{"TalkingNpcs:bHeard", "NPCs remember what they and a player said in the game's own dialogue", true};
+Console::Setting bStaysWith{"TalkingNpcs:bStaysWith", "What a player says without a name goes to whoever they were just talking with", true};
+Console::Setting bParley{"TalkingNpcs:bParley", "Whoever attacks a player hears them out once in every fight, and stops or goes on", true};
 Console::Setting bDebts{"TalkingNpcs:bDebts", "Players can haggle with merchants and borrow gold from NPCs, who come to get it back", true};
 Console::Setting bReacts{"TalkingNpcs:bReacts", "NPCs say something about how a player looks and what they just did", true};
 Console::Setting bTies{"TalkingNpcs:bTies", "NPCs have friends and grudges, gossip about players, and now and then two of them have a fistfight", true};
@@ -82,6 +85,11 @@ constexpr float kSees = 2800.f; // about 40 meters
 constexpr float kNotices = 900.f, kNoticesSneaking = 220.f; // somebody who stands at another one's chest
 constexpr uint32_t kSneaks = 1 << 9; // in the first state of an actor
 constexpr auto kRummages = std::chrono::seconds(8); // everything they take in one go is one theft
+
+uint32_t MorePartsOn() noexcept
+{
+    return static_cast<uint32_t>((bParley ? NotifyNpcsAway::kParley : 0) | (bHeard ? NotifyNpcsAway::kHeard : 0) | (bStaysWith ? NotifyNpcsAway::kStaysWith : 0));
+}
 
 uint32_t PartsOn() noexcept
 {
@@ -213,7 +221,11 @@ bool IsAllowed(const std::string& acAction, bool aIsChild, bool aIsGuard, bool a
     if (std::sscanf(acAction.c_str(), "paid %u%c", &gold, &rest) == 1)
         return gold <= kMostGold;
     if (std::sscanf(acAction.c_str(), "truce %u%c", &gold, &rest) == 1 || std::sscanf(acAction.c_str(), "side %u%c", &gold, &rest) == 1)
-        return bBribes && aIsGuard && aIsAttacking && gold <= kMostBribe;
+        return aIsAttacking && gold <= kMostBribe && (aIsGuard ? bBribes : bParley && acAction[0] == 't'); // only guards change sides
+    if (std::sscanf(acAction.c_str(), "listen %u%c", &count, &rest) == 1)
+        return bParley && aIsAttacking && count && count <= 30;
+    if (acAction == "goon")
+        return bParley && aIsAttacking;
     if (std::sscanf(acAction.c_str(), "hush %u%c", &gold, &rest) == 1)
         return bReports && aIsGuard && !aIsAttacking && gold <= kMostBribe;
     if (std::sscanf(acAction.c_str(), "arrest %u%c", &gold, &rest) == 1)
@@ -242,7 +254,7 @@ bool IsAllowed(const std::string& acAction, bool aIsChild, bool aIsGuard, bool a
         return bTired;
     if (acAction.rfind("body ", 0) == 0)
     {
-        static const std::set<std::string> s_ways{"space", "far", "closer", "walk", "run", "normal", "wait", "away"};
+        static const std::set<std::string> s_ways{"space", "far", "closer", "walk", "run", "normal", "wait", "away", "look", "sit", "stand", "sheathe", "draw", "free"};
         return bBody && s_ways.count(acAction.substr(5));
     }
     if (std::sscanf(acAction.c_str(), "owes %x %u%c", &item, &gold, &rest) == 2)
@@ -445,11 +457,15 @@ void NpcTalkService::OnTalk(const PacketEvent<RequestNpcTalk>& acMessage) noexce
     const bool cIsDid = packet.IsEvent && std::string(packet.Text.c_str()).rfind("did:", 0) == 0;
     if (cIsDid && (!bRecord || packet.OtherId))
         return;
+    // What was said in the game's own dialogue
+    const bool cIsHeard = packet.IsEvent && std::string(packet.Text.c_str()).rfind("heard:", 0) == 0;
+    if (cIsHeard && (!bHeard || packet.OtherId))
+        return;
     // How long somebody has been on the road with this player
     const bool cIsTired = packet.IsEvent && std::string(packet.Text.c_str()).rfind("tired:", 0) == 0;
     if (cIsTired && (!bTired || packet.OtherId))
         return;
-    const bool cIsQuiet = cIsTired || cIsDid || cIsNamed || cIsDebts || cIsDaily || cIsWatch || cIsStep || cIsDeed || cIsWhere;
+    const bool cIsQuiet = cIsHeard || cIsTired || cIsDid || cIsNamed || cIsDebts || cIsDaily || cIsWatch || cIsStep || cIsDeed || cIsWhere;
 
     const auto cNow = std::chrono::steady_clock::now();
     const auto cIsBusy = [&](uint32_t aId) { return m_answers.count(aId) || std::any_of(m_chats.begin(), m_chats.end(), [&](const auto& acChat) { return acChat.first == aId || acChat.second.OtherId == aId; }); };
@@ -479,7 +495,7 @@ void NpcTalkService::OnTalk(const PacketEvent<RequestNpcTalk>& acMessage) noexce
         if (cIsBusy(packet.ServerId))
             return;
     }
-    else if (cIsWhere || cIsNamed || cIsDid) // comes right after the question, or needs no answer
+    else if (cIsWhere || cIsNamed || cIsDid || cIsHeard) // comes right after the question, or needs no answer
     {
     }
     else if (cIsStep || cIsDeed)
@@ -558,8 +574,9 @@ void NpcTalkService::OnTalk(const PacketEvent<RequestNpcTalk>& acMessage) noexce
         {"hires", bHires ? "1" : "0"},
         {"towns", bTowns ? "1" : "0"},
         {"debts", bDebts ? "1" : "0"},
+        {"parley", bParley ? "1" : "0"},
         {"tires", bTired ? "1" : "0"},
-        {"body", bBody ? "1" : "0"},
+        {"body", bBody ? "2" : "0"}, // 2: also sit, stand, look, sheathe, draw and free
         {"fists", bFistfights ? "1" : "0"},
         {"refuses", bRefusals ? "1" : "0"},
         {"orders", bOrders ? "1" : "0"},
@@ -764,6 +781,37 @@ void NpcTalkService::Leave(const Talk& acTalk, uint32_t aHours) noexcept
     SaveTrips();
 }
 
+void NpcTalkService::Settle(const std::string& acKey, const std::string& acName, bool aIsAway) noexcept
+{
+    if (acKey.rfind('_') == std::string::npos || acKey.rfind("temp", 0) == 0 || !m_world.GetWorldStoreService().IsEnabled())
+        return;
+    if (!m_hasTrips)
+        LoadTrips();
+    const auto cIt = std::find_if(m_trips.begin(), m_trips.end(), [&](const Trip& acTrip) { return acTrip.Key == acKey; });
+    const bool cIsSettled = cIt != m_trips.end() && !cIt->IsBack && cIt->Back < 0.f;
+    if (cIsSettled == aIsAway)
+        return;
+    if (!aIsAway)
+    {
+        cIt->Back = 0.f; // long ago: UpdateTrips brings them back
+        cIt->Leaves = {};
+        SaveTrips();
+        return;
+    }
+    if (cIt != m_trips.end())
+        m_trips.erase(cIt);
+    Trip trip{};
+    trip.Key = acKey;
+    trip.Name = acName;
+    std::replace_if(trip.Name.begin(), trip.Name.end(), [](char c) { return c == '\t' || c == '\n' || c == '\r'; }, ' ');
+    trip.Player = "-";
+    trip.Back = -1.f;
+    trip.HasTold = true; // nobody waits for them
+    trip.Leaves = std::chrono::steady_clock::now() + kSaysGoodbye;
+    m_trips.push_back(std::move(trip));
+    SaveTrips();
+}
+
 bool NpcTalkService::AddTo(NotifyNpcsAway& aMessage, const Trip& acTrip) const noexcept
 {
     const auto cAt = acTrip.Key.rfind('_');
@@ -802,9 +850,11 @@ void NpcTalkService::UpdateTrips() noexcept
     const float cDay = m_world.GetCalendarService().GetDays();
     NotifyNpcsAway news{}, all{};
     news.Parts = all.Parts = PartsOn();
+    news.MoreParts = all.MoreParts = MorePartsOn();
     news.TalkDistance = all.TalkDistance = std::clamp(uTalkDistance.value_as<uint32_t>(), 6u, 50u);
-    const bool cIsOther = m_parts != news.Parts || m_talkDistance != news.TalkDistance;
+    const bool cIsOther = m_parts != news.Parts || m_moreParts != news.MoreParts || m_talkDistance != news.TalkDistance;
     m_parts = news.Parts;
+    m_moreParts = news.MoreParts;
     m_talkDistance = news.TalkDistance;
     bool hasChanged = false;
     for (auto& trip : m_trips)
@@ -818,7 +868,7 @@ void NpcTalkService::UpdateTrips() noexcept
             static_cast<void>(AddTo(news, trip));
         }
         // More than a day too long: the calendar was set back
-        else if (!trip.IsBack && (cDay >= trip.Back || trip.Back - cDay > 2.f))
+        else if (!trip.IsBack && trip.Back >= 0.f && (cDay >= trip.Back || trip.Back - cDay > 2.f))
         {
             trip.IsBack = hasChanged = true;
             trip.Repeat = kRepeatsBack;

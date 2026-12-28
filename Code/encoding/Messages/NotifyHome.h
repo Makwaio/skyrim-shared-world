@@ -2,6 +2,7 @@
 
 #include "Message.h"
 #include <Structs/GameId.h>
+#include <Structs/Vector3_NetQuantize.h>
 
 using TiltedPhoques::Vector;
 
@@ -11,6 +12,16 @@ struct NotifyHome final : ServerMessage
 {
     static constexpr ServerOpcode Opcode = kNotifyHome;
 
+    // Something of his under the open sky of Skyrim that is in no mod: a campfire, a plant. The games put it there themselves
+    struct Thing
+    {
+        bool operator==(const Thing& acRhs) const noexcept { return Base == acRhs.Base && At == acRhs.At && Turn == acRhs.Turn; }
+
+        GameId Base{};
+        Vector3_NetQuantize At{};
+        uint16_t Turn{}; // degrees
+    };
+
     NotifyHome()
         : ServerMessage(Opcode)
     {
@@ -19,8 +30,9 @@ struct NotifyHome final : ServerMessage
     void SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept override;
     void DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept override;
 
-    bool operator==(const NotifyHome& acRhs) const noexcept { return GetOpcode() == acRhs.GetOpcode() && Shown == acRhs.Shown && Hidden == acRhs.Hidden; }
+    bool operator==(const NotifyHome& acRhs) const noexcept { return GetOpcode() == acRhs.GetOpcode() && Shown == acRhs.Shown && Hidden == acRhs.Hidden && Things == acRhs.Things; }
 
     Vector<GameId> Shown{};
     Vector<GameId> Hidden{};
+    Vector<Thing> Things{};
 };

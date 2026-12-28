@@ -110,6 +110,7 @@ struct WorldStoreService
         uint32_t CharacterReceived{};
         std::chrono::steady_clock::time_point CharacterKeptAt{}; // the last backup
         bool CharacterInPlay{}; // this connection sent it at least once
+        std::string UsedTicket; // the code they came back with, by its hash: good until their game has the next one
         // Quest rewards this account has (kept in players/<name>.rewards) and ones sent but not confirmed yet
         bool RewardsLoaded{false};
         std::set<uint32_t> RewardsReceived;
@@ -169,7 +170,7 @@ struct WorldStoreService
     [[nodiscard]] std::string FormText(const GameId& acId) const noexcept;
     void Resync(Player* apPlayer) noexcept;
     void Resume(Player* apPlayer, const std::string& acToken) noexcept;
-    [[nodiscard]] std::string IssueResumeToken(const String& acAccountName) noexcept;
+    [[nodiscard]] std::string IssueResumeToken(const String& acAccountName, const std::string& acKeep) noexcept;
 
     [[nodiscard]] Player* GetHolder() const noexcept;
     [[nodiscard]] bool HasWorld() const noexcept;

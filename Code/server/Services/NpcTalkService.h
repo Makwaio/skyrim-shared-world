@@ -31,6 +31,9 @@ struct NpcTalkService
 
     // Where the helper listens, 0 when NPCs do not talk
     [[nodiscard]] static uint16_t HelperPort() noexcept;
+    // Somebody moves away for good (they walk off and are gone for everyone), or comes back to where they lived.
+    // Survives a restart, and saying the same thing again changes nothing.
+    void Settle(const std::string& acKey, const std::string& acName, bool aIsAway) noexcept;
 
   protected:
     void OnTalk(const PacketEvent<RequestNpcTalk>& acMessage) noexcept;
@@ -110,7 +113,7 @@ struct NpcTalkService
         std::string Key;
         std::string Name;
         std::string Player;
-        float Back{};         // day of the calendar
+        float Back{};         // day of the calendar, below 0: gone for good
         float Repeat{};       // seconds with players in the world that everyone still hears they're back
         bool IsBack{};
         bool HasTold{};
@@ -127,6 +130,7 @@ struct NpcTalkService
     std::chrono::steady_clock::time_point m_nextTrips{};
     bool m_hasTrips{}; // read from the disk
     uint32_t m_parts{};
+    uint32_t m_moreParts{};
     uint32_t m_talkDistance{};
 
     // NPCs talking to each other: one sentence after the other, at the same moment for everyone

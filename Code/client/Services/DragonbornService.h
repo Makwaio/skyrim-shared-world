@@ -11,6 +11,7 @@ struct World;
 struct NotifyLetter;
 struct NotifyHome;
 struct NotifyBlessing;
+struct NotifyRemoveSpell;
 struct TransportService;
 struct UpdateEvent;
 struct DisconnectedEvent;
@@ -65,12 +66,29 @@ struct DragonbornService
     void ShowGlory(Actor* apActor) noexcept;
     void HangShield(Actor* apActor) noexcept;
     void SpareTheFallen(Actor* apActor) noexcept;
+    void BringBack(Actor* apActor) noexcept;
+    void Strike(Actor* apActor) noexcept;
+    void Still(Actor* apActor) noexcept;
+    void OnStillEnds(const NotifyRemoveSpell& acMessage) noexcept;
+    void ShowBolts() noexcept;
+    void CountSwings(const Actor* apActor) const noexcept;
     void UseHands(Actor* apActor, bool aIsMine) noexcept;
     void FreeHim(Actor* apActor, bool aIsMine) noexcept;
     void LeaveWork(Actor* apActor, bool aIsMine) noexcept;
     void ShowAs(Actor* apActor, int aLook) noexcept;
     void TellSoul() noexcept;
     void Furnish() noexcept;
+    struct Thing
+    {
+        uint32_t Base{};
+        glm::vec3 At{};
+        uint16_t Turn{};
+        uint32_t Ref{}; // 0 while this ground isn't loaded
+    };
+    void TendThings() noexcept;
+    static void TakeAway(Thing& aThing) noexcept;
+    std::vector<Thing> m_things;
+    std::chrono::steady_clock::time_point m_nextThings{};
 
     using Clock = std::chrono::steady_clock;
     struct Flight
@@ -140,6 +158,13 @@ struct DragonbornService
         bool IsCalmed{};
     };
     std::map<uint32_t, Mercy> m_mercy; // who gave up in a fight with him
+    Clock::time_point m_nextStrike{}, m_nextDraw{};
+    Clock::time_point m_shownLast{}; // when this game had him last, while another one runs him
+    std::map<uint32_t, Clock::time_point> m_still; // who follows this player and lies stunned, and when it's cast again
+    Clock::time_point m_stillUntil{};
+    uint32_t m_spot{};        // where the next bolt comes down
+    bool m_wasHit[2]{};       // by a bolt, by the three of the judgement
+    const void* m_pStyleOf{}; // the fight that has his own way to fight already
     uint32_t m_thing{}, m_givenUp{}; // what he should work at, and what he couldn't get to
     uint8_t m_task{};
     Hands m_hands{};
@@ -163,6 +188,7 @@ struct DragonbornService
     entt::scoped_connection m_letterConnection;
     entt::scoped_connection m_homeConnection;
     entt::scoped_connection m_blessingConnection;
+    entt::scoped_connection m_stillEndsConnection;
     entt::scoped_connection m_updateConnection;
     entt::scoped_connection m_disconnectedConnection;
 };

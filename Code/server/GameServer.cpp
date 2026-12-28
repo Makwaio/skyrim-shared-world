@@ -840,7 +840,20 @@ void GameServer::OnDisconnection(const ConnectionId_t aConnectionId, EDisconnect
 
     auto* pPlayer = m_pWorld->GetPlayerManager().GetByConnectionId(aConnectionId);
 
-    spdlog::info("Connection ended {:x} - '{}' disconnected", aConnectionId, (pPlayer != NULL ? pPlayer->GetUsername().c_str() : "NULL"));
+    const char* pName = pPlayer != NULL ? pPlayer->GetUsername().c_str() : "NULL";
+    if (aReason == EDisconnectReason::Kicked)
+        spdlog::info("Connection ended {:x} - '{}' disconnected (closed by the server)", aConnectionId, pName);
+    else
+    {
+        // The library still knows why. How many packets got through lately is below zero when it can't tell
+        const auto cEnd = GetConnectionInfo(aConnectionId);
+        const auto cLine = GetConnectionStatus(aConnectionId);
+        const auto cShare = [](const float acQuality) { return acQuality < 0.f ? std::string("unknown") : std::to_string(static_cast<int>(acQuality * 100.f)) + "%"; };
+        spdlog::info(
+            "Connection ended {:x} - '{}' disconnected ({}, reason {} '{}', ping {} ms, packets that got through: {} to here, {} to them, {} KB still on the way)", aConnectionId, pName,
+            aReason == EDisconnectReason::Quit ? "ended by their game" : "the line broke", static_cast<int>(cEnd.m_eEndReason), cEnd.m_szEndDebug, cLine.m_nPing, cShare(cLine.m_flConnectionQualityLocal),
+            cShare(cLine.m_flConnectionQualityRemote), (std::max(0, cLine.m_cbPendingReliable) + std::max(0, cLine.m_cbSentUnackedReliable)) / 1024);
+    }
 
     m_pWorld->GetScriptService().HandlePlayerQuit(aConnectionId, aReason);
 

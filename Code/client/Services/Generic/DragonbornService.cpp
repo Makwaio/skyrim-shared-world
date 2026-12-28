@@ -1,23 +1,38 @@
 #include <TiltedOnlinePCH.h>
 
 #include <Services/DragonbornService.h>
+#include <Services/NpcTalkService.h>
 #include <Services/ModEffectService.h>
 #include <Services/OwnNature.h>
 #include <Services/PapyrusService.h>
 #include <Services/SharedCharacter.h>
 #include <Services/TransportService.h>
 
+#include <Events/AddTargetEvent.h>
 #include <Events/DisconnectedEvent.h>
+#include <Events/RemoveSpellEvent.h>
 #include <Events/UpdateEvent.h>
 #include <Messages/NotifyBlessing.h>
 #include <Messages/NotifyHome.h>
 #include <Messages/NotifyLetter.h>
+#include <Messages/NotifyRemoveSpell.h>
 #include <Messages/RequestSoul.h>
 
 #include <Components/TESFullName.h>
+#include <Combat/CombatController.h>
 #include <Forms/SpellItem.h>
+#include <Forms/TESWorldSpace.h>
+#include <Structs/GridCellCoords.h>
+#include <Magic/EffectItem.h>
+#include <Magic/MagicTarget.h>
+#include <Forms/BGSAction.h>
+#include <Forms/TESCombatStyle.h>
 #include <Forms/TESFaction.h>
+#include <Forms/TESNPC.h>
 #include <Forms/TESObjectCELL.h>
+#include <Forms/TESRace.h>
+#include <Games/Animation/ActorMediator.h>
+#include <Games/Animation/TESActionData.h>
 #include <Games/References.h>
 #include <Games/TES.h>
 #include <Misc/ActorState.h>
@@ -31,12 +46,16 @@
 #include <cmath>
 #include <map>
 #include <mutex>
+#include <random>
+#include <set>
 
 namespace
 {
 using Clock = std::chrono::steady_clock;
 
 constexpr float kGoalMoved = 60.f;
+constexpr uint32_t kSkyrim = 0x3C; // the land under the open sky
+constexpr float kThingSeen = 7000.f, kThingGone = 10000.f;
 constexpr float kLost = 6000.f; // further than this from where he should be: put there
 
 const char* const kPlugin = "TogetherDragonborn.esp";
@@ -57,6 +76,24 @@ constexpr float kOpens = 0.7f; // seconds
 
 constexpr uint32_t kIsAnimal = 0x13798, kIsPerson = 0x13794, kIsGiant = 0x10E984; // keywords
 constexpr uint32_t kGreatHealing = 0xB62EE;
+
+// How he fights. The first of two is the man, the second the angel
+constexpr uint32_t kStyles[] = {0x950, 0x951};
+constexpr float kArms[] = {1.1f, 1.3f}, kBreath[] = {150.f, 300.f}; // how fast his blade is, how fast stamina and magicka come back, where 100 is any other man
+constexpr uint32_t kRightBlow = 0x13005, kHardBlow = 0x13383;       // the game's own actions
+constexpr float kArmsReach = 175.f, kArmsHeight = 130.f;
+constexpr int kBetween[] = {450, 150}, kBetweenMore[] = {700, 350}; // milliseconds from the end of a blow to the next
+constexpr int kHardOnes[] = {15, 30};                               // of a hundred
+constexpr float kHardCosts = 60.f;                                  // stamina
+
+// The bolts in front of the player they hit, and what lies there to hang them on
+constexpr uint32_t kBoltFelt[] = {0x853, 0x854}, kBoltSeen[] = {0x952, 0x953}, kNothingThere = 0xB79FF;
+constexpr float kBoltAhead = 270.f;
+
+// For whoever follows the player he fights
+constexpr uint32_t kStillness = 0x955;
+constexpr float kStillWithin = 3500.f;
+constexpr auto kStillAgain = 40s, kStillAfter = 5s;
 constexpr uint32_t kSpellForm = 22; // a form's type
 constexpr float kRival = 2500.f;
 constexpr uint32_t kPlayersAllies = 0x5A1A4; // a faction
@@ -100,7 +137,11 @@ struct Fight
     Clock::time_point LastGiven{}, LastTaken{};
     float Burned{}, Burns{}; // out of Gave and Took: what fire, frost, sparks and the like do in every frame, each time a little
     uint32_t With{};
+    Clock::time_point First{};
+    int Swings{}, Mine{}; // how often he and this player struck, hit or not
 };
+std::mutex s_stillLock;
+std::set<uint32_t> s_still; // nothing hurts them
 std::mutex s_fightLock;
 Fight s_fight{};
 std::atomic<float> s_hisBlows{1.f}, s_giantBlows{1.f}, s_playerBlows{1.f};
@@ -334,6 +375,7 @@ DragonbornService::DragonbornService(World& aWorld, entt::dispatcher& aDispatche
     m_letterConnection = aDispatcher.sink<NotifyLetter>().connect<&DragonbornService::OnLetter>(this);
     m_homeConnection = aDispatcher.sink<NotifyHome>().connect<&DragonbornService::OnHome>(this);
     m_blessingConnection = aDispatcher.sink<NotifyBlessing>().connect<&DragonbornService::OnBlessing>(this);
+    m_stillEndsConnection = aDispatcher.sink<NotifyRemoveSpell>().connect<&DragonbornService::OnStillEnds>(this);
     m_updateConnection = aDispatcher.sink<UpdateEvent>().connect<&DragonbornService::OnUpdate>(this);
     m_disconnectedConnection = aDispatcher.sink<DisconnectedEvent>().connect<&DragonbornService::OnDisconnected>(this);
 }
@@ -361,6 +403,10 @@ void DragonbornService::OnDragonborn(const NotifyDragonborn& acMessage) noexcept
     s_playerBlows = acMessage.Might[3];
     const Actor* pNamed = acMessage.PlayerServerId && (acMessage.Doing == NotifyDragonborn::kHunt || acMessage.Doing == NotifyDragonborn::kFly) ? Utils::GetByServerId<Actor>(acMessage.PlayerServerId) : nullptr;
     s_prey = pNamed ? pNamed->formID : 0;
+    if (s_prey == 0x14)
+        m_stillUntil = Clock::now() + 120s;
+    else
+        m_stillUntil = std::min(m_stillUntil, Clock::now() + kStillAfter);
     m_isMover = acMessage.IsMover && acMessage.Doing != NotifyDragonborn::kAway;
     if (!m_isMover && m_flight.IsOn)
     {
@@ -435,7 +481,7 @@ void DragonbornService::OnDragonborn(const NotifyDragonborn& acMessage) noexcept
         if (pFoe && (!pActor->IsInCombat() || (pActor->GetCombatTarget() != pFoe && (m_foe != pFoe->formID || Clock::now() > m_nextTurn))))
         {
             m_foe = pFoe->formID;
-            m_nextTurn = Clock::now() + 6s;
+            m_nextTurn = Clock::now() + (pFoe == pPrey ? 2s : 6s);
             spdlog::info("The Dragonborn goes for {:X}", pFoe->formID);
             pActor->StartCombat(pFoe);
         }
@@ -655,6 +701,25 @@ void DragonbornService::MakeStrong(Actor* apActor, const NotifyDragonborn& acMes
         }
         spdlog::info("The Dragonborn is {}, health {:.0f} of {:.0f}", cIsStrong ? "full of wrath" : "a man like any other", apActor->GetActorValue(ActorValueInfo::kHealth), apActor->GetActorPermanentValue(ActorValueInfo::kHealth));
     }
+    // The way he fights belongs to him and to the fight he is in
+    if (auto* pStyle = Cast<TESCombatStyle>(TESForm::GetById(FormOf(kPlugin, kStyles[cIsStrong]))))
+    {
+        if (auto* pBase = Cast<TESNPC>(apActor->baseForm); pBase && pBase->combatStyle != pStyle)
+        {
+            pBase->combatStyle = pStyle;
+            m_pStyleOf = nullptr;
+        }
+        if (CombatController* pFight = apActor->pCombatController; pFight && pFight != m_pStyleOf)
+        {
+            pFight->pCombatStyle = pStyle;
+            m_pStyleOf = pFight;
+        }
+    }
+    if (std::abs(apActor->GetActorPermanentValue(ActorValueInfo::kWeaponSpeedMult) - kArms[cIsStrong]) >= 0.01f)
+        apActor->SetActorValue(ActorValueInfo::kWeaponSpeedMult, kArms[cIsStrong]);
+    for (const uint32_t cId : {ActorValueInfo::kStaminaRateMult, ActorValueInfo::kMagickaRateMult})
+        if (std::abs(apActor->GetActorPermanentValue(cId) - kBreath[cIsStrong]) >= 0.5f)
+            apActor->SetActorValue(cId, kBreath[cIsStrong]);
     // He was a carpenter: his hands do something without a blade, and nobody walks faster
     for (const auto& [cId, cValue] : {std::pair{ActorValueInfo::kSpeedMult, cIsStrong ? kSwiftWithWings : kSwift}, std::pair{ActorValueInfo::kUnarmedDamage, kFists}})
         if (std::abs(apActor->GetActorPermanentValue(cId) - cValue) >= 0.5f)
@@ -683,11 +748,18 @@ float DragonbornService::Weigh(const Actor* apHitter, const Actor* apVictim, flo
     const uint32_t cHim = s_bodyId;
     if (!cHim || !apHitter || !apVictim)
         return aDamage;
+    {
+        std::lock_guard _(s_stillLock);
+        if (s_still.count(apVictim->formID))
+            return std::min(aDamage, 0.f);
+    }
     const Actor* pMaster = apHitter->formID == cHim ? nullptr : apHitter->GetCommandingActor(); // the atronach he calls does what he wants
     const bool cIsHis = apHitter->formID == cHim || (pMaster && pMaster->formID == cHim);
     if (!cIsHis && apVictim->formID != cHim)
         return aDamage;
     Actor* pVictim = const_cast<Actor*>(apVictim);
+    if (cIsHis && !pVictim->GetExtension()->IsPlayer() && pVictim->GetActorValue(ActorValueInfo::kParalysis) > 0.f)
+        return std::min(aDamage, 0.f);
     if (cIsHis && !pMaster)
         aDamage *= pVictim->GetExtension()->IsPlayer() ? s_playerBlows : s_hisBlows;
     if (cIsHis && aDamage > 0.f && IsBystander(pVictim)) // half of what's left, the difficulty may double it
@@ -701,6 +773,8 @@ float DragonbornService::Weigh(const Actor* apHitter, const Actor* apVictim, flo
         aDamage *= s_giantBlows;
     std::lock_guard _(s_fightLock);
     s_fight.Last = Clock::now();
+    if (s_fight.First == Clock::time_point{})
+        s_fight.First = s_fight.Last;
     s_fight.With = (cIsHis ? apVictim : apHitter)->formID;
     auto& last = cIsHis ? s_fight.LastGiven : s_fight.LastTaken;
     if (aDamage < 8.f && s_fight.Last - last < 150ms)
@@ -831,8 +905,72 @@ void DragonbornService::OnBlessing(const NotifyBlessing& acMessage) noexcept
     spdlog::info("The Dragonborn heals this player: {}", acMessage.What);
 }
 
+// Takes away only what is still that thing: the numbers of references made for a moment are given out again
+void DragonbornService::TakeAway(Thing& aThing) noexcept
+{
+    auto* pRef = aThing.Ref ? Cast<TESObjectREFR>(TESForm::GetById(std::exchange(aThing.Ref, 0))) : nullptr;
+    if (!pRef || pRef->IsDeleted() || !pRef->IsTemporary() || !pRef->baseForm || pRef->baseForm->formID != aThing.Base)
+        return;
+    pRef->Disable();
+    pRef->Delete();
+}
+
+void DragonbornService::TendThings() noexcept
+{
+    if (m_things.empty() || Clock::now() < m_nextThings || !m_transport.IsOnline() || SharedCharacter::IsLoadingScreenUp())
+        return;
+    m_nextThings = Clock::now() + 1s;
+    auto* pPlayer = PlayerCharacter::Get();
+    TESWorldSpace* pWorld = pPlayer ? pPlayer->GetWorldSpace() : nullptr;
+    const bool cIsOutside = pWorld && pWorld->formID == kSkyrim;
+    int came = 0;
+    for (auto& thing : m_things)
+    {
+        const float cFar = cIsOutside ? glm::distance(thing.At, glm::vec3(pPlayer->position.x, pPlayer->position.y, pPlayer->position.z)) : kThingGone;
+        if (cFar >= kThingGone)
+            TakeAway(thing);
+        if (cFar > kThingSeen || thing.Ref)
+            continue;
+        const auto cCoords = GridCellCoords::CalculateGridCellCoords(thing.At.x, thing.At.y);
+        TESObjectCELL* pCell = pWorld->GetCellForMove(cCoords.X, cCoords.Y);
+        TESForm* pBase = TESForm::GetById(thing.Base);
+        if (!pCell || !pBase)
+            continue;
+        using ObjectReference = TESObjectREFR;
+        PAPYRUS_FUNCTION(TESObjectREFR*, ObjectReference, PlaceAtMe, TESForm*, int32_t, bool, bool);
+        TESObjectREFR* pRef = s_pPlaceAtMe(pPlayer, pBase, 1, false, false);
+        if (!pRef)
+            continue;
+        NiPoint3 at;
+        at.x = thing.At.x;
+        at.y = thing.At.y;
+        at.z = thing.At.z;
+        pRef->rotation.x = pRef->rotation.y = 0.f;
+        pRef->rotation.z = glm::radians(static_cast<float>(thing.Turn));
+        pRef->MoveTo(pCell, at);
+        thing.Ref = pRef->formID;
+        ++came;
+    }
+    if (came)
+        spdlog::info("{} things of the Dragonborn appear outside, of {}", came, m_things.size());
+}
+
 void DragonbornService::OnHome(const NotifyHome& acMessage) noexcept
 {
+    std::vector<Thing> things;
+    for (const auto& one : acMessage.Things)
+    {
+        Thing thing{m_world.GetModSystem().GetGameId(one.Base), {one.At.x, one.At.y, one.At.z}, one.Turn};
+        if (!thing.Base)
+            continue;
+        const auto cOld = std::find_if(m_things.begin(), m_things.end(), [&](const Thing& acOld) { return acOld.Base == thing.Base && acOld.Ref && glm::distance(acOld.At, thing.At) < 20.f; });
+        if (cOld != m_things.end())
+            thing.Ref = std::exchange(cOld->Ref, 0);
+        things.push_back(thing);
+    }
+    for (auto& old : m_things)
+        TakeAway(old);
+    m_things = std::move(things);
     m_home.clear();
     for (const auto* pList : {&acMessage.Hidden, &acMessage.Shown})
         for (const GameId& id : *pList)
@@ -868,9 +1006,12 @@ void DragonbornService::OnUpdate(const UpdateEvent& acEvent) noexcept
 {
     TellSoul();
     Furnish();
+    TendThings();
+    ShowBolts();
     Actor* pActor = m_bodyId ? Cast<Actor>(TESForm::GetById(m_bodyId)) : nullptr;
     if (!pActor || pActor->IsDisabled() || !pActor->GetNiNode() || !m_transport.IsOnline() || SharedCharacter::IsLoadingScreenUp())
     {
+        BringBack(pActor);
         m_wings = {};
         m_pHaloOn = nullptr;
         m_glory = {};
@@ -882,11 +1023,14 @@ void DragonbornService::OnUpdate(const UpdateEvent& acEvent) noexcept
         std::lock_guard _(s_fightLock);
         if (s_fight.Given + s_fight.Taken && Clock::now() - s_fight.Last > 6s)
         {
+            if (const float cLong = std::chrono::duration<float>(s_fight.Last - s_fight.First).count(); cLong > 5.f)
+                spdlog::info("In that fight of {:.0f} s he struck {} times, {:.0f} a minute, this player {} times, {:.0f} a minute", cLong, s_fight.Swings, s_fight.Swings * 60.f / cLong, s_fight.Mine, s_fight.Mine * 60.f / cLong);
             spdlog::info("The Dragonborn's fight, last with {:X}: {} blows given, {:.0f} in all, {:.0f} of it over time, {} taken, {:.0f} in all, {:.0f} of it over time, the hardest {:.0f}, health {:.0f} of {:.0f}{}", s_fight.With, s_fight.Given, s_fight.Gave, s_fight.Burned, s_fight.Taken, s_fight.Took, s_fight.Burns, s_fight.Hardest,
                          pActor->GetActorValue(ActorValueInfo::kHealth), pActor->GetActorPermanentValue(ActorValueInfo::kHealth), pActor->IsDead() ? ", dead" : "");
             s_fight = {};
         }
     }
+    m_shownLast = Clock::now();
     const float cDelta = std::clamp(static_cast<float>(acEvent.Delta), 0.f, 0.1f);
     const bool cIsMine = m_isMover && !pActor->GetExtension()->IsRemote() && !pActor->IsDead();
     if (m_flight.IsOn && !cIsMine)
@@ -920,6 +1064,9 @@ void DragonbornService::OnUpdate(const UpdateEvent& acEvent) noexcept
             Fly(pActor, cDelta);
     }
     Rush(pActor, cDelta, cIsMine);
+    CountSwings(pActor);
+    if (cIsMine)
+        Strike(pActor);
     ShowWings(pActor, cDelta);
     ShowHalo(pActor);
     ShowGlory(pActor);
@@ -932,6 +1079,7 @@ void DragonbornService::OnUpdate(const UpdateEvent& acEvent) noexcept
         UseHands(pActor, cIsMine);
         FreeHim(pActor, cIsMine);
         HangShield(pActor);
+        Still(pActor);
         if (cIsMine)
             SpareTheFallen(pActor);
     }
@@ -948,6 +1096,8 @@ void DragonbornService::FreeHim(Actor* apActor, bool aIsMine) noexcept
         m_life = cLife;
         m_lifeSince = Clock::now();
     }
+    if (m_world.ctx().at<NpcTalkService>().IsOnSeat(apActor->formID))
+        m_lifeSince = Clock::now(); // sat down because a player asked him to
     // 0 alive, 1 dying, 2 dead, 7 and 8 down and bleeding
     if (!aIsMine || m_isHeld || m_flight.IsOn || cLife <= 2 || cLife == 7 || cLife == 8 || Clock::now() - m_lifeSince < 3s)
         return;
@@ -1449,6 +1599,19 @@ void DragonbornService::SpareTheFallen(Actor* apActor) noexcept
     auto& mercy = m_mercy[pEnemy->formID];
     mercy.Until = cNow + kMercyLasts;
     spdlog::info("The Dragonborn has mercy on {:X}, who gave up", pEnemy->formID);
+    const auto cName = [](TESForm* apForm)
+    {
+        const auto* pName = Cast<TESFullName>(apForm);
+        return std::string(pName && pName->value.AsAscii() ? pName->value.AsAscii() : "");
+    };
+    RequestSoul request{};
+    request.What = RequestSoul::kYielded;
+    request.Nature = static_cast<uint8_t>(m_nature);
+    request.Who = ServerIdOf(pEnemy->formID);
+    const auto* pNpc = Cast<TESNPC>(pEnemy->baseForm);
+    request.Told = (cName(pEnemy->race) + "\t" + (pNpc && pNpc->actorData.actorBaseFlags & 1 ? "female" : "male") + "\t" + cName(pEnemy->baseForm)).c_str();
+    if (request.Who)
+        m_transport.Send(request);
     apActor->StopCombat();
     CastAt(apActor, kCalm, pEnemy);
     if (!pEnemy->GetExtension()->IsRemote())
@@ -1457,6 +1620,234 @@ void DragonbornService::SpareTheFallen(Actor* apActor) noexcept
         mercy.IsCalmed = true;
         pEnemy->SetActorValue(ActorValueInfo::kAggression, 0.f);
         pEnemy->StopCombat();
+    }
+}
+
+// Another game runs him and he should be near, but this one has no body to show: put to where the server has him, that makes the game build it anew
+void DragonbornService::BringBack(Actor* apActor) noexcept
+{
+    const auto cNow = Clock::now();
+    TESObjectCELL* pCell = PlayerCharacter::Get() ? PlayerCharacter::Get()->parentCell : nullptr;
+    if (!apActor || m_isMover || m_doing == NotifyDragonborn::kAway || !m_transport.IsOnline() || SharedCharacter::IsLoadingScreenUp() || !pCell)
+    {
+        m_shownLast = cNow;
+        return;
+    }
+    if (cNow - m_shownLast < 15s)
+        return;
+    m_shownLast = cNow; // the next try as long after
+    const auto view = m_world.view<RemoteComponent, InterpolationComponent>();
+    for (const auto entity : view)
+    {
+        if (view.get<RemoteComponent>(entity).CachedRefId != apActor->formID)
+            continue;
+        const auto& at = view.get<InterpolationComponent>(entity).Position;
+        spdlog::warn("The Dragonborn should be near and isn't to be seen, {}, brought to {:.0f} {:.0f} {:.0f}", apActor->IsDisabled() ? "switched off" : "without a body", at.x, at.y, at.z);
+        apActor->MoveTo(pCell, at);
+        apActor->Enable();
+        return;
+    }
+}
+
+// A player strikes as soon as the last blow is over, the game's own mind walks around first. So whoever stands within reach gets the next one from here
+void DragonbornService::Strike(Actor* apActor) noexcept
+{
+    const auto cNow = Clock::now();
+    Actor* pFoe = apActor->IsInCombat() ? apActor->GetCombatTarget() : nullptr;
+    if (!pFoe || m_flight.IsOn || m_rush.IsOn || m_looks & NotifyDragonborn::kHealing || pFoe->IsDead() || pFoe->IsDisabled() || !pFoe->GetNiNode())
+        return;
+    const uint32_t cAttack = apActor->actorState.GetAttackState();
+    if (cAttack) // the pause begins when this one is over
+    {
+        static std::minstd_rand s_dice{std::random_device{}()};
+        m_nextStrike = cNow + std::chrono::milliseconds(kBetween[m_isStrong] + s_dice() % kBetweenMore[m_isStrong]);
+        return;
+    }
+    if (cNow < m_nextStrike || apActor->actorState.IsKnockedDown() || apActor->actorState.IsInFurniture() || apActor->actorState.IsBleedingOut())
+        return;
+    const float cX = pFoe->position.x - apActor->position.x, cY = pFoe->position.y - apActor->position.y;
+    if (std::hypot(cX, cY) > kArmsReach || std::abs(pFoe->position.z - apActor->position.z) > kArmsHeight)
+        return;
+    // Nobody who gave up, no animal, no townsman who only gets in his way, nobody who lies stunned
+    if (m_mercy.count(pFoe->formID) || pFoe->actorState.IsBleedingOut() || Is(pFoe, kIsAnimal) || (m_isStrong && IsBystander(pFoe)))
+        return;
+    m_nextStrike = cNow + 200ms;
+    if (!apActor->actorState.IsWeaponFullyDrawn())
+    {
+        if (!apActor->actorState.IsWeaponDrawn() && cNow > m_nextDraw)
+        {
+            m_nextDraw = cNow + 3s;
+            apActor->SetWeaponDrawnEx(true);
+        }
+        return;
+    }
+    if (const int cHolds = Ask<int32_t, Actor, int32_t>("Actor", "GetEquippedItemType", 9, apActor, 1); cHolds > 6) // bows, staffs and spells have their own time
+        return;
+    const float cYaw = std::atan2(cX, cY);
+    if (std::abs(std::remainder(cYaw - apActor->rotation.z, 6.2832f)) > 0.45f)
+        apActor->SetRotation(0.f, 0.f, cYaw);
+    const bool cIsHard = apActor->GetActorValue(ActorValueInfo::kStamina) > kHardCosts && static_cast<int>(cNow.time_since_epoch().count() / 100 % 100) < kHardOnes[m_isStrong];
+    auto* pBlow = Cast<BGSAction>(TESForm::GetById(cIsHard ? kHardBlow : kRightBlow));
+    if (!pBlow)
+        return;
+    TESActionData blow(2, apActor, pBlow, nullptr);
+    if (ActorMediator::Get()->PerformAction(&blow) && cIsHard)
+        apActor->ForceActorValue(ActorValueOwner::ForceMode::DAMAGE, ActorValueInfo::kStamina, apActor->GetActorValue(ActorValueInfo::kStamina) - kHardCosts);
+}
+
+void DragonbornService::CountSwings(const Actor* apActor) const noexcept
+{
+    static bool s_hisArm = false, s_myArm = false;
+    const auto cStrikes = [](const Actor* apWho, bool& aWas)
+    {
+        const uint32_t cState = apWho ? apWho->actorState.GetAttackState() : 0;
+        const bool cIs = cState > 0 && cState < 8; // 8 and more is a bow
+        return !std::exchange(aWas, cIs) && cIs;
+    };
+    const bool cHe = cStrikes(apActor, s_hisArm), cI = cStrikes(PlayerCharacter::Get(), s_myArm);
+    std::lock_guard _(s_fightLock);
+    if (s_fight.First == Clock::time_point{})
+        return;
+    s_fight.Swings += cHe;
+    s_fight.Mine += cI;
+}
+
+// The game lets nothing that he casts touch somebody whom another player's game moves. So that one is told, and does the same there
+void LayStill(Actor* apHim, Actor* apOther, MagicItem* apSpell) noexcept
+{
+    if (!apOther->GetExtension()->IsRemote())
+        return;
+    for (EffectItem* pEffect : apSpell->listOfEffects)
+    {
+        if (!pEffect || !pEffect->pEffectSetting)
+            continue;
+        MagicTarget::AddTargetData data{};
+        data.pCaster = apHim;
+        data.pSpell = apSpell;
+        data.pEffectItem = pEffect;
+        data.fMagnitude = pEffect->data.fMagnitude;
+        data.fUnkFloat1 = 1.0f;
+        data.eCastingSource = MagicSystem::CastingSource::CASTING_SOURCE_COUNT;
+        apOther->magicTarget.AddTarget(data, false, false);
+        AddTargetEvent told{};
+        told.TargetID = apOther->formID;
+        told.CasterID = apHim->formID;
+        told.SpellID = apSpell->formID;
+        told.EffectID = pEffect->pEffectSetting->formID;
+        told.Magnitude = pEffect->data.fMagnitude;
+        World::Get().GetRunner().Trigger(told);
+    }
+}
+
+// Only the game of the player they follow knows them. They get up again a few seconds after it is over
+// The game of the player they follow says that it's over, this one moves them
+void DragonbornService::OnStillEnds(const NotifyRemoveSpell& acMessage) noexcept
+{
+    const uint32_t cStillness = FormOf(kPlugin, kStillness);
+    if (cStillness == 0 || m_world.GetModSystem().GetGameId(acMessage.SpellId) != cStillness)
+        return;
+    TESForm* pStillness = TESForm::GetById(cStillness);
+    Actor* pOther = Utils::GetByServerId<Actor>(acMessage.TargetId);
+    if (!pStillness || !pOther || !pOther->GetNiNode())
+        return;
+    Ask<bool, Actor, TESForm*>("Actor", "DispelSpell", false, pOther, pStillness);
+    spdlog::info("{:X} gets up again, the other game says it's over", pOther->formID);
+}
+
+void DragonbornService::Still(Actor* apActor) noexcept
+{
+    const auto cNow = Clock::now();
+    TESForm* pStillness = TESForm::GetById(FormOf(kPlugin, kStillness));
+    ProcessLists* const pLists = ProcessLists::Get();
+    if (!pStillness || !pLists)
+        return;
+    if (cNow < m_stillUntil && !apActor->IsDead())
+    {
+        for (uint32_t i = 0; i < pLists->highActorHandleArray.length; ++i)
+        {
+            Actor* pOther = Cast<Actor>(TESObjectREFR::GetByHandle(pLists->highActorHandleArray[i]));
+            if (!pOther || pOther == apActor || pOther == PlayerCharacter::Get() || !pOther->GetNiNode() || pOther->IsDead() || pOther->IsDisabled() || pOther->GetExtension()->IsPlayer())
+                continue;
+            if (Far(pOther->position, glm::vec3(apActor->position.x, apActor->position.y, apActor->position.z)) > kStillWithin || !Ask<bool, Actor>("Actor", "IsPlayerTeammate", false, pOther))
+                continue;
+            auto [it, isNew] = m_still.try_emplace(pOther->formID);
+            if (!isNew && cNow < it->second)
+                continue;
+            it->second = cNow + kStillAgain;
+            if (isNew)
+            {
+                spdlog::info("The Dragonborn stills {:X}, who follows this player", pOther->formID);
+                std::lock_guard _(s_stillLock);
+                s_still.insert(pOther->formID);
+            }
+            CastAt(apActor, pStillness->formID, pOther);
+            if (auto* pSpell = Cast<MagicItem>(pStillness))
+                LayStill(apActor, pOther, pSpell);
+            pOther->StopCombat();
+        }
+        return;
+    }
+    if (m_still.empty())
+        return;
+    for (const auto& [id, again] : m_still)
+        if (Actor* pOther = Cast<Actor>(TESForm::GetById(id)))
+        {
+            Ask<bool, Actor, TESForm*>("Actor", "DispelSpell", false, pOther, pStillness);
+            RemoveSpellEvent told{};
+            told.TargetId = id;
+            told.SpellId = pStillness->formID;
+            m_world.GetRunner().Trigger(told);
+        }
+    spdlog::info("{} who lay stunned get up again", m_still.size());
+    m_still.clear();
+    std::lock_guard _(s_stillLock);
+    s_still.clear();
+}
+
+// The bolt hangs on the body it hits. Whoever looks out of that body sees nothing of it, so for them another one comes down a few steps ahead
+void DragonbornService::ShowBolts() noexcept
+{
+    PlayerCharacter* pPlayer = PlayerCharacter::Get();
+    if (!(m_looks & NotifyDragonborn::kWrath) || !m_bodyId || !pPlayer || !pPlayer->parentCell || !pPlayer->GetNiNode() || !m_transport.IsOnline() || SharedCharacter::IsLoadingScreenUp())
+    {
+        m_wasHit[0] = m_wasHit[1] = false;
+        return;
+    }
+    auto* pSpot = m_spot ? Cast<TESObjectREFR>(TESForm::GetById(m_spot)) : nullptr;
+    if (pSpot && (pSpot->IsDeleted() || pSpot->parentCell != pPlayer->parentCell || !pSpot->GetNiNode()))
+    {
+        static Clock::time_point s_nextMove{};
+        if (Clock::now() < s_nextMove)
+            return;
+        s_nextMove = Clock::now() + 1s;
+        if (!pSpot->IsDeleted() && pSpot->parentCell != pPlayer->parentCell)
+            pSpot->MoveTo(pPlayer->parentCell, pPlayer->position);
+        return;
+    }
+    if (!pSpot)
+    {
+        TESForm* pNothing = TESForm::GetById(kNothingThere);
+        if (s_prey != 0x14 || !pNothing || !TESForm::GetById(FormOf(kPlugin, kBoltSeen[0])))
+            return;
+        pSpot = Ask<TESObjectREFR*, TESObjectREFR, TESForm*, int32_t, bool, bool>("ObjectReference", "PlaceAtMe", nullptr, pPlayer, pNothing, 1, false, false);
+        m_spot = pSpot ? pSpot->formID : 0;
+        return;
+    }
+    for (int i = 0; i < 2; ++i)
+    {
+        TESForm* pFelt = TESForm::GetById(FormOf(kPlugin, kBoltFelt[i]));
+        const bool cIsHit = pFelt && Ask<bool, Actor, TESForm*>("Actor", "HasMagicEffect", false, pPlayer, pFelt);
+        if (std::exchange(m_wasHit[i], cIsHit) || !cIsHit)
+            continue;
+        TESForm* pBolt = TESForm::GetById(FormOf(kPlugin, kBoltSeen[i]));
+        if (!pBolt)
+            continue;
+        NiPoint3 there = pPlayer->position;
+        there.x += std::sin(pPlayer->rotation.z) * kBoltAhead;
+        there.y += std::cos(pPlayer->rotation.z) * kBoltAhead;
+        pSpot->MoveTo(pPlayer->parentCell, there);
+        ModEffectService::PlayHere(pBolt, pSpot, false);
+        ModEffectService::PlayHere(pBolt, pSpot, true);
     }
 }
 
@@ -1484,6 +1875,9 @@ void DragonbornService::OnLetter(const NotifyLetter& acMessage) noexcept
 
 void DragonbornService::OnDisconnected(const DisconnectedEvent&) noexcept
 {
+    for (auto& thing : m_things)
+        TakeAway(thing);
+    m_things.clear();
     m_isHere = m_isHunting = m_isStrong = m_isMover = false;
     m_worn.clear();
     m_spells.clear();

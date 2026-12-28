@@ -82,6 +82,29 @@ void CountHandBack(uint32_t aPlayerId, const GameId& acFormId) noexcept
     spdlog::info("Player {:X} keeps losing {:x}:{:06x} ({} times), the others go first for a while", aPlayerId, acFormId.ModId, acFormId.BaseId, entry.Count);
 }
 
+void SendAgain(World& aWorld, Player* apPlayer, entt::entity aEntity) noexcept
+{
+    constexpr auto kBetween = std::chrono::seconds(4); // a game asks after 5 at the earliest
+    static std::map<std::pair<uint32_t, uint32_t>, std::chrono::steady_clock::time_point> s_sentAgain; // Player, server id
+
+    const auto view = aWorld.view<OwnerComponent, CharacterComponent, CellIdComponent, MovementComponent, AnimationComponent>();
+    const auto it = view.find(aEntity);
+    if (it == view.end() || !view.get<OwnerComponent>(*it).GetOwner() || view.get<OwnerComponent>(*it).GetOwner() == apPlayer)
+        return;
+    if (!view.get<CellIdComponent>(*it).IsInRange(apPlayer->GetCellComponent(), view.get<CharacterComponent>(*it).IsDragon()))
+        return;
+
+    const auto cNow = std::chrono::steady_clock::now();
+    std::erase_if(s_sentAgain, [cNow](const auto& acEntry) { return cNow - acEntry.second > kBetween; });
+    if (!s_sentAgain.try_emplace({apPlayer->GetId(), World::ToInteger(aEntity)}, cNow).second)
+        return;
+
+    CharacterSpawnRequest message;
+    CharacterService::Serialize(aWorld, aEntity, &message);
+    apPlayer->Send(message);
+    spdlog::info("Player {:X} doesn't have {:x}:{:06x} ({:X}) although they're near, sending them again", apPlayer->GetId(), message.FormId.ModId, message.FormId.BaseId, message.ServerId);
+}
+
 bool IsLeftToOthers(uint32_t aPlayerId, const GameId& acFormId) noexcept
 {
     const auto it = s_handBacks.find({acFormId.ModId, acFormId.BaseId, aPlayerId});
@@ -424,6 +447,13 @@ void CharacterService::OnOwnershipClaimRequest(const PacketEvent<RequestOwnershi
     const auto& message = acMessage.Packet;
     const entt::entity cEntity = static_cast<entt::entity>(message.ServerId);
     const auto cReason = message.ForCrime ? OwnershipTransferReason::Crime : OwnershipTransferReason::LeaderClaim;
+
+    // A game that hears somebody's steps and doesn't have them asks, with a claim without an epoch. They're sent once more.
+    if (!message.ForCrime && message.ExpectedOwnershipEpoch == 0)
+    {
+        SendAgain(m_world, acMessage.pPlayer, cEntity);
+        return;
+    }
 
     if (message.ForCrime)
     {

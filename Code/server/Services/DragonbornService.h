@@ -20,6 +20,7 @@ struct PlayerRespawnRequest;
 struct RequestEquipmentChanges;
 struct SpellCastRequest;
 struct RequestSoul;
+struct RequestActionEvents;
 struct LockChangeRequest;
 struct RequestInventoryChanges;
 struct NotifyMapUpdate;
@@ -53,6 +54,7 @@ struct DragonbornService
     void OnSpellCast(const PacketEvent<SpellCastRequest>& acMessage) noexcept;
     void OnEquip(const PacketEvent<RequestEquipmentChanges>& acMessage) noexcept;
     void OnSoul(const PacketEvent<RequestSoul>& acMessage) noexcept;
+    void OnActions(const PacketEvent<RequestActionEvents>& acMessage) noexcept;
     void OnItemMoved(const PacketEvent<RequestInventoryChanges>& acMessage) noexcept;
 
   private:
@@ -137,8 +139,10 @@ struct DragonbornService
     std::vector<Letter> m_letters;
     std::map<uint32_t, Book> m_books; // by their place on the shelf, out of the helper: nothing of it is kept here
     std::set<ConnectionId_t> m_hasMail; // who was sent the texts
+    void PutDown(const std::string& acEdition, const std::string& acThings) noexcept;
     NotifyHome m_home{};                // what he has made for his house, out of the helper too
     std::string m_homeEdition;          // the helper's own number for it
+    std::string m_thingsEdition;        // and for the things outside
     bool m_hasLetters{};
     std::map<uint32_t, std::chrono::steady_clock::time_point> m_lockAt; // when the door of his library and his chest fall into their lock again
 
@@ -161,6 +165,9 @@ struct DragonbornService
     entt::scoped_connection m_spellConnection;
     entt::scoped_connection m_equipConnection;
     entt::scoped_connection m_soulConnection;
+    entt::scoped_connection m_actionConnection;
+    std::map<std::string, int> m_swings; // blows begun in the last half minute, by name
+    std::chrono::steady_clock::time_point m_nextCount{};
     entt::scoped_connection m_itemConnection;
     entt::scoped_connection m_lockConnection;
 };

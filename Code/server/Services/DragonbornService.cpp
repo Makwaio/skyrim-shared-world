@@ -17,6 +17,7 @@
 #include <Messages/NotifyMapUpdate.h>
 #include <Messages/NotifyNpcTalk.h>
 #include <Messages/PlayerRespawnRequest.h>
+#include <Messages/RequestActionEvents.h>
 #include <Messages/RequestDeathStateChange.h>
 #include <Messages/RequestEquipmentChanges.h>
 #include <Messages/RequestInventoryChanges.h>
@@ -103,6 +104,7 @@ DragonbornService::DragonbornService(World& aWorld, entt::dispatcher& aDispatche
     m_spellConnection = aDispatcher.sink<PacketEvent<SpellCastRequest>>().connect<&DragonbornService::OnSpellCast>(this);
     m_equipConnection = aDispatcher.sink<PacketEvent<RequestEquipmentChanges>>().connect<&DragonbornService::OnEquip>(this);
     m_soulConnection = aDispatcher.sink<PacketEvent<RequestSoul>>().connect<&DragonbornService::OnSoul>(this);
+    m_actionConnection = aDispatcher.sink<PacketEvent<RequestActionEvents>>().connect<&DragonbornService::OnActions>(this);
     m_itemConnection = aDispatcher.sink<PacketEvent<RequestInventoryChanges>>().connect<&DragonbornService::OnItemMoved>(this);
     m_lockConnection = aDispatcher.sink<PacketEvent<LockChangeRequest>>().connect<&DragonbornService::OnLock>(this);
 }
@@ -254,15 +256,51 @@ void DragonbornService::OnSoul(const PacketEvent<RequestSoul>& acMessage) noexce
 {
     const auto& packet = acMessage.Packet;
     m_natures[acMessage.pPlayer->GetConnectionId()] = packet.Nature;
-    static constexpr const char* s_kinds[] = {"", "stole", "pocketed", "struck", "spared"};
+    static constexpr const char* s_kinds[] = {"", "stole", "pocketed", "struck", "spared", "yielded"};
     if (packet.What == RequestSoul::kNature || packet.What >= std::size(s_kinds))
         return;
     const auto cWho = static_cast<entt::entity>(packet.Who);
     const bool cIsKnown = packet.Who && m_world.valid(cWho) && m_world.all_of<CharacterComponent>(cWho);
-    See("did", acMessage.pPlayer, std::string(s_kinds[packet.What]) + "\t" + (cIsKnown ? WhoIs(cWho) : std::string()));
+    std::string line = std::string(s_kinds[packet.What]) + "\t" + (cIsKnown ? WhoIs(cWho) : std::string());
+    if (packet.What == RequestSoul::kYielded)
+    {
+        std::string told(packet.Told.c_str(), std::min<size_t>(packet.Told.size(), 120));
+        std::replace_if(told.begin(), told.end(), [](unsigned char c) { return c < 32 && c != '\t'; }, ' ');
+        if (!cIsKnown || std::count(told.begin(), told.end(), '\t') != 2)
+            return;
+        line += "\t" + told;
+    }
+    See("did", acMessage.pPlayer, line);
 }
 
 // Anything off somebody whom a player killed, by whoever
+// How often he strikes and how often the players do, to set him right by. Only counted, nothing else
+void DragonbornService::OnActions(const PacketEvent<RequestActionEvents>& acMessage) noexcept
+{
+    constexpr uint32_t cBlows[] = {0x13004, 0x13005, 0x13383, 0x2E2F6, 0x2E2F7}; // left, right, a hard one with the right, the left, with both
+    const auto cHe = FindBody();
+    for (const auto& [id, actions] : acMessage.Packet.Actions)
+    {
+        const auto cWho = static_cast<entt::entity>(id);
+        const bool cIsHe = cHe && *cHe == cWho;
+        if (!cIsHe && (!acMessage.pPlayer->GetCharacter() || *acMessage.pPlayer->GetCharacter() != cWho))
+            continue;
+        for (const auto& action : actions)
+            if (std::find(std::begin(cBlows), std::end(cBlows), action.ActionId) != std::end(cBlows))
+                ++m_swings[cIsHe ? "Dragonborn" : NameOf(acMessage.pPlayer)];
+    }
+    const auto cNow = std::chrono::steady_clock::now();
+    if (cNow < m_nextCount)
+        return;
+    m_nextCount = cNow + std::chrono::seconds(30);
+    std::string text;
+    for (const auto& [name, count] : m_swings)
+        text += fmt::format("{}{} {}", text.empty() ? "" : ", ", name, count);
+    if (!text.empty())
+        spdlog::info("Blows in the last half minute: {}", text);
+    m_swings.clear();
+}
+
 void DragonbornService::OnItemMoved(const PacketEvent<RequestInventoryChanges>& acMessage) noexcept
 {
     if (acMessage.Packet.Item.Count < 0 && m_slain.count(acMessage.Packet.ServerId))
@@ -548,6 +586,7 @@ void DragonbornService::Send(uint16_t aPort) noexcept
         shelf += (shelf.empty() ? "" : ",") + std::to_string(place) + ":" + book.Edition;
     params.emplace("shelf", shelf);
     params.emplace("home", m_homeEdition.empty() ? "-" : m_homeEdition); // it hears with that that the games know how
+    params.emplace("things", m_thingsEdition.empty() ? "-" : m_thingsEdition);
     std::thread(&DragonbornService::Ask, m_inbox, aPort, httplib::detail::params_to_query_str(params)).detach();
 }
 
@@ -647,8 +686,12 @@ void DragonbornService::Read(const std::string& acAnswer) noexcept
             Deliver({static_cast<uint32_t>(std::strtoul(cPart[1].c_str(), nullptr, 10)), cPart[2], cPart[3], cPart[4]});
         else if (what == "book" && cPart.size() >= 5)
             Shelve({static_cast<uint32_t>(std::strtoul(cPart[1].c_str(), nullptr, 10)), cPart[2], cPart[3], cPart[4]});
+        else if (what == "settle" && cPart.size() >= 3) // an outlaw who lives at his farm from now on
+            m_world.ctx().at<NpcTalkService>().Settle(cPart[1], cPart[2], true);
         else if (what == "home" && cPart.size() >= 4)
             Furnish(cPart[1], cPart[2], cPart[3]);
+        else if (what == "things" && cPart.size() >= 2)
+            PutDown(cPart[1], cPart.size() >= 3 ? cPart[2] : "");
         else if (what == "key" && cPart.size() >= 2)
             HandKey(cPart[1]);
         else if (what == "chest" && cPart.size() >= 2)
@@ -807,7 +850,9 @@ void DragonbornService::SendBook(const Player* apPlayer, const Book& acBook) con
 
 void DragonbornService::Furnish(const std::string& acEdition, const std::string& acShown, const std::string& acHidden) noexcept
 {
+    const auto cThings = m_home.Things; // those have a line of their own
     m_home = {};
+    m_home.Things = cThings;
     m_homeEdition = acEdition;
     bool known = true;
     const auto cRead = [&](const std::string& acList, TiltedPhoques::Vector<GameId>& aOut)
@@ -827,6 +872,7 @@ void DragonbornService::Furnish(const std::string& acEdition, const std::string&
     if (!known) // nobody with his farm has been here since the server started: the helper says it again
     {
         m_home = {};
+        m_home.Things = cThings;
         m_homeEdition.clear();
         return;
     }
@@ -834,6 +880,38 @@ void DragonbornService::Furnish(const std::string& acEdition, const std::string&
         if (m_hasMail.count(pPlayer->GetConnectionId()))
             pPlayer->Send(m_home);
     spdlog::info("The Dragonborn's house: {} pieces of his own, {} old ones put away", m_home.Shown.size(), m_home.Hidden.size());
+}
+
+// All of them that stand there now, "plugin|id,x,y,z,degrees;..."
+void DragonbornService::PutDown(const std::string& acEdition, const std::string& acThings) noexcept
+{
+    m_home.Things.clear();
+    bool known = true;
+    for (const auto& one : Split(acThings, ';'))
+    {
+        const auto cPart = Split(one, ',');
+        if (cPart.size() != 5)
+            continue;
+        NotifyHome::Thing thing{};
+        thing.Base = IdOf(cPart[0]);
+        if (!thing.Base)
+        {
+            known = false; // nobody who has it was here since the server started: the helper says it again
+            continue;
+        }
+        thing.At.x = std::strtof(cPart[1].c_str(), nullptr);
+        thing.At.y = std::strtof(cPart[2].c_str(), nullptr);
+        thing.At.z = std::strtof(cPart[3].c_str(), nullptr);
+        thing.Turn = static_cast<uint16_t>(std::strtoul(cPart[4].c_str(), nullptr, 10) % 360);
+        m_home.Things.push_back(thing);
+    }
+    m_thingsEdition = known ? acEdition : "";
+    if (!known)
+        return;
+    for (const Player* pPlayer : m_world.GetPlayerManager())
+        if (m_hasMail.count(pPlayer->GetConnectionId()))
+            pPlayer->Send(m_home);
+    spdlog::info("Things of the Dragonborn outside: {}", m_home.Things.size());
 }
 
 // A copy of one of his books. It counts as a letter: the helper waits for its number

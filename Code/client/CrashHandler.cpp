@@ -1,6 +1,7 @@
 #include <BranchInfo.h>
 #include "CrashHandler.h"
 #include "HangWatch.h"
+#include "SoundGuard.h"
 #include <DbgHelp.h>
 #include <Windows.h>
 #include <chrono>
@@ -76,6 +77,14 @@ LONG WINAPI VectoredExceptionHandler(PEXCEPTION_POINTERS pExceptionInfo)
 {
     if (GiveDarkLight(pExceptionInfo))
         return EXCEPTION_CONTINUE_EXECUTION;
+
+    if (SkipStaleSoundOrder(pExceptionInfo))
+    {
+        static std::atomic<uint32_t> s_count{0};
+        if (++s_count <= 5)
+            spdlog::warn("The sound library has stopped by itself, an order that was left in its list is skipped. There may be no sound until the game is started again");
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
 
     static int alreadyCrashed = 0;
     auto retval = EXCEPTION_CONTINUE_SEARCH;

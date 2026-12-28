@@ -133,9 +133,11 @@ namespace TiltedPhoques
     bool Client::Connect(const SteamNetworkingIPAddr& acEndpoint) noexcept
     {
         // What doesn't fit in the send buffer is dropped, reliable or not, and the default is only 512 KB
-        SteamNetworkingConfigValue_t opt[2] = {};
+        SteamNetworkingConfigValue_t opt[3] = {};
         opt[0].SetPtr(k_ESteamNetworkingConfig_Callback_ConnectionStatusChanged, reinterpret_cast<void*>(&SteamNetConnectionStatusChangedCallback));
         opt[1].SetInt32(k_ESteamNetworkingConfig_SendBufferSize, 8 * 1024 * 1024);
+        // How long nothing may be heard before the connection counts as lost, 10 seconds by default. The same in Server.cpp
+        opt[2].SetInt32(k_ESteamNetworkingConfig_TimeoutConnected, 20 * 1000);
         // One at a time: the old one would stay open with nobody reading what it receives, and the server would keep sending.
         // Its clock goes too, a new connection only counts as connected (and says who it is) once the clock runs.
         if (m_connection != k_HSteamNetConnection_Invalid)
@@ -147,7 +149,7 @@ namespace TiltedPhoques
             if (cWasConnected)
                 OnDisconnected(kAborted);
         }
-        m_connection = m_pInterface->ConnectByIPAddress(acEndpoint, 2, opt);
+        m_connection = m_pInterface->ConnectByIPAddress(acEndpoint, 3, opt);
 
         return m_connection != k_HSteamNetConnection_Invalid;
     }

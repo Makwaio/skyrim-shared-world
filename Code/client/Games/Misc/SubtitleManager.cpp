@@ -45,6 +45,8 @@ void TP_MAKE_THISCALL(HookShowSubtitle, SubtitleManager, TESObjectREFR* apSpeake
         if (!pOwn || !pOwn->isPlaying)
             return;
     }
+    if (isPlayerDialogue)
+        NpcTalkService::OnOwnLine(pActor->formID, false, apSubtitleText);
     const bool shouldSyncSubtitle = apSubtitleText && isNpc && (pActor->GetExtension()->IsLocal() || isPlayerDialogue);
     if (shouldSyncSubtitle)
     {

@@ -2,6 +2,9 @@
 
 #include <Misc/GameVM.h>
 
+#include <shared_mutex>
+#include <type_traits>
+
 struct TESForm;
 struct TESObjectREFR;
 struct PapyrusFunctionRegisterEvent;
@@ -21,7 +24,9 @@ struct PapyrusService
     void HandlePapyrusFunctionEvent(const PapyrusFunctionRegisterEvent&) noexcept;
 
 private:
+    mutable std::shared_mutex m_lock; // filled while the game starts, read from its job threads too
     Map<String, void*> m_functions;
+    mutable Map<String, bool> m_missing; // asked for and not there, each one is logged once
 
     entt::scoped_connection m_papyrusFunctionRegisterConnection;
 };
@@ -35,7 +40,17 @@ template <class Return, class Type, class... Args> struct PapyrusFunction
     {
     }
 
-    Return operator()(const Type* apThis, Args... args) const noexcept { return m_pFunction(GameVM::Get()->virtualMachine, 0, apThis, std::forward<Args>(args)...); }
+    Return operator()(const Type* apThis, Args... args) const noexcept
+    {
+        if (!m_pFunction) [[unlikely]]
+        {
+            if constexpr (std::is_void_v<Return>)
+                return;
+            else
+                return Return{};
+        }
+        return m_pFunction(GameVM::Get()->virtualMachine, 0, apThis, std::forward<Args>(args)...);
+    }
 
 private:
     TFunction m_pFunction;
@@ -50,7 +65,17 @@ template <class Return, class... Args> struct GlobalPapyrusFunction
     {
     }
 
-    Return operator()(Args... args) const noexcept { return m_pFunction(GameVM::Get()->virtualMachine, std::forward<Args>(args)...); }
+    Return operator()(Args... args) const noexcept
+    {
+        if (!m_pFunction) [[unlikely]]
+        {
+            if constexpr (std::is_void_v<Return>)
+                return;
+            else
+                return Return{};
+        }
+        return m_pFunction(GameVM::Get()->virtualMachine, std::forward<Args>(args)...);
+    }
 
 private:
     TFunction m_pFunction;
@@ -74,6 +99,13 @@ template <class Return, class Type, class... Args> struct LatentPapyrusFunction
 
     Return operator()(const Type* apThis, Args... args) const noexcept
     {
+        if (!m_pFunction) [[unlikely]]
+        {
+            if constexpr (std::is_void_v<Return>)
+                return;
+            else
+                return Return{};
+        }
         RefrOrInventoryObj self{apThis, nullptr, 0};
 
         return m_pFunction(GameVM::Get()->virtualMachine, 0, self, std::forward<Args>(args)...);

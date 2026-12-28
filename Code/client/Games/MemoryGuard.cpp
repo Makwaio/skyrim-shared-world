@@ -78,6 +78,7 @@ struct CodeRange
 };
 
 bool s_isOn = false;
+std::atomic<bool> s_isClosing{false};
 Shard* s_pShards = nullptr;
 std::atomic<void*>* s_pSeen = nullptr; // which blocks are resting. Two on one place: only the last is recognised.
 
@@ -369,6 +370,8 @@ bool Free(void* apData, const void* apCaller) noexcept
 {
     if (!s_isOn || !mi_is_in_heap_region(apData))
         return false;
+    if (s_isClosing.load(std::memory_order_acquire))
+        return true;
     std::atomic<void*>& seen = SeenAt(apData);
     const size_t cSize = mi_usable_size(apData);
     const bool cIsCounted = cSize >= 0x10 && *static_cast<void* const*>(apData) == s_pCounted;
@@ -430,6 +433,11 @@ bool Free(void* apData, const void* apCaller) noexcept
     if (entry.pData)
         Release(entry);
     return true;
+}
+
+void Close() noexcept
+{
+    s_isClosing.store(true, std::memory_order_release);
 }
 
 std::string TakeFindings() noexcept
@@ -538,5 +546,26 @@ TiltedPhoques::Initializer s_pointLightHook([]() {
     static VersionDbPtr<TSetPointLights> s_setPointLights(107313);
     RealSetPointLights = s_setPointLights.Get();
     TP_HOOK(&RealSetPointLights, HookSetPointLights);
+});
+} // namespace
+
+// Skyrim's way out, once the player has quit. It deletes the forms first and the faces that still use their textures later, which
+// only goes well as long as that memory can be read (a crash at 0x1523738, 28/12 06:39 and 10:37).
+namespace
+{
+using TCloseGame = void(void* apMain);
+TCloseGame* RealCloseGame = nullptr;
+
+void HookCloseGame(void* apMain)
+{
+    spdlog::info("The game is closing");
+    MemoryGuard::Close();
+    RealCloseGame(apMain);
+}
+
+TiltedPhoques::Initializer s_closeGameHook([]() {
+    static VersionDbPtr<TCloseGame> s_closeGame(36551);
+    RealCloseGame = s_closeGame.Get();
+    TP_HOOK(&RealCloseGame, HookCloseGame);
 });
 } // namespace

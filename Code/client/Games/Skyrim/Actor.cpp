@@ -5,6 +5,7 @@
 #include <Misc/GameVM.h>
 #include <DefaultObjectManager.h>
 #include <Games/Skyrim/BelongingsAtOnce.h>
+#include <Games/Skyrim/SharedDeath.h>
 #include <Forms/TESNPC.h>
 #include <Forms/BGSOutfit.h>
 #include <Forms/TESObjectARMO.h>
@@ -1182,6 +1183,50 @@ bool Actor::IsDragon() const noexcept
     return BehaviorVar::IsDragon(pExtension->GraphDescriptorHash);
 }
 
+// KillImpl asks the base form and the quest roles once more who is essential or protected, right before it looks at that
+TP_THIS_FUNCTION(TRefreshSafety, void, Actor);
+static TRefreshSafety* RealRefreshSafety = nullptr;
+static Actor* s_pBeingKilled = nullptr;
+
+void TP_MAKE_THISCALL(HookRefreshSafety, Actor)
+{
+    TiltedPhoques::ThisCall(RealRefreshSafety, apThis);
+    if (apThis == s_pBeingKilled)
+        apThis->flags2 &= ~static_cast<uint32_t>(Actor::IS_PROTECTED);
+}
+
+static TiltedPhoques::Initializer s_refreshSafetyHook(
+    []()
+    {
+        POINTER_SKYRIMSE(TRefreshSafety, s_refreshSafety, 37227);
+        RealRefreshSafety = s_refreshSafety.Get();
+        TP_HOOK(&RealRefreshSafety, HookRefreshSafety);
+    });
+
+void SharedDeath::DropDeferredKill(Actor* apActor) noexcept
+{
+    constexpr size_t kCounterAt = 0x2F8; // the same place KillImpl looks at (id 38619)
+    if (!apActor->currentProcess || !apActor->currentProcess->middleProcess)
+        return;
+    auto& counter = *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(apActor->currentProcess->middleProcess) + kCounterAt);
+    if (counter)
+        spdlog::warn("{:X} wasn't allowed to die yet ({})", apActor->formID, counter);
+    counter = 0;
+}
+
+void SharedDeath::LayDown(Actor* apActor) noexcept
+{
+    TP_THIS_FUNCTION(TSetLifeState, void, Actor, uint32_t);
+    POINTER_SKYRIMSE(TSetLifeState, s_setLifeState, 37612);
+    constexpr uint32_t kDead = 2;
+
+    if (apActor->GetExtension()->IsPlayer() || apActor->IsEssential())
+        return;
+    TiltedPhoques::ThisCall(s_setLifeState, apActor, kDead);
+    if (apActor->currentProcess && apActor->GetNiNode())
+        apActor->currentProcess->KnockExplosion(apActor, &apActor->position, 0.f);
+}
+
 void Actor::Kill() noexcept
 {
     // Never kill players
@@ -1189,8 +1234,23 @@ void Actor::Kill() noexcept
     if (pExtension->IsPlayer())
         return;
 
+    // Only a player can kill somebody who is protected, and this names nobody. They went down and got up again, dead in one game and
+    // alive in the other. Whoever a quest needs still only goes down.
+    const uint32_t cProtected = IsEssential() ? 0 : flags2 & ActorFlags::IS_PROTECTED;
+    if (!IsEssential())
+    {
+        flags2 &= ~static_cast<uint32_t>(ActorFlags::IS_PROTECTED);
+        // Gone down before: the game counts that as dead here and would do nothing
+        constexpr uint32_t kDown = 7;
+        if ((actorState.flags1 & ActorState::kLifeState) >> 21 == kDown)
+            actorState.flags1 &= ~ActorState::kLifeState;
+    }
+
     // TODO: these args are kind of bogus of course
+    Actor* const pBefore = std::exchange(s_pBeingKilled, this);
     KillImpl(nullptr, 100.f, true, true);
+    s_pBeingKilled = pBefore;
+    flags2 |= cProtected;
 
     // Papyrus kill will not go through if it is queued by a kill move
     /*
@@ -1225,6 +1285,7 @@ bool Actor::PlayIdle(TESIdleForm* apIdle) noexcept
 
 void Actor::GetUp(bool aResetInventory) noexcept
 {
+    SharedDeath::s_orders.erase(formID);
     Resurrect(aResetInventory, GetNiNode() != nullptr);
 }
 
@@ -1666,7 +1727,10 @@ float TP_MAKE_THISCALL(HookSpeakSoundFunction, Actor, const char* apName, uint32
     }
 
     if (!cIsPlayerDialogue && !sceneId && NpcTalkService::IsHushed(apThis))
+    {
+        spdlog::info("{:X} keeps the game's own words back", apThis->formID);
         return 0.f;
+    }
 
     if (cShouldSync)
         World::Get().GetRunner().Trigger(DialogueEvent(apThis->formID, apName, sceneId, scenePhase));

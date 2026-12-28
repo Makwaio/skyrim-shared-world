@@ -55,6 +55,14 @@ struct NotifyNpcsAway final : ServerMessage
         kReacts = 1048576   // NPCs say something about how a player looks and what they just did
     };
 
+    // The first 32 are used up
+    enum More : uint32_t
+    {
+        kParley = 1, // whoever attacks a player hears them out once
+        kHeard = 2,  // the helper learns what was said in the game's own dialogue
+        kStaysWith = 4 // an answer goes to whoever the player was just talking with
+    };
+
     NotifyNpcsAway()
         : ServerMessage(Opcode)
     {
@@ -63,9 +71,10 @@ struct NotifyNpcsAway final : ServerMessage
     void SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept override;
     void DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept override;
 
-    bool operator==(const NotifyNpcsAway& acRhs) const noexcept { return GetOpcode() == acRhs.GetOpcode() && Npcs == acRhs.Npcs && Parts == acRhs.Parts && TalkDistance == acRhs.TalkDistance; }
+    bool operator==(const NotifyNpcsAway& acRhs) const noexcept { return GetOpcode() == acRhs.GetOpcode() && Npcs == acRhs.Npcs && Parts == acRhs.Parts && MoreParts == acRhs.MoreParts && TalkDistance == acRhs.TalkDistance; }
 
     TiltedPhoques::Vector<Entry> Npcs{};
     uint32_t Parts{};
+    uint32_t MoreParts{};
     uint32_t TalkDistance{}; // in meters, to someone the player looks at or calls
 };

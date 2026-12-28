@@ -359,12 +359,8 @@ void SharedWorldService::OnDisconnected(const DisconnectedEvent& acEvent) noexce
         return;
     }
 
-    // The player left on purpose: next time they log in themselves
-    if (!acEvent.Lost && m_loggedIn && !s_foreignSave)
-    {
-        std::error_code ec;
-        fs::remove(GetTicketPath(), ec);
-    }
+    // The code to log in with stays, also when the player left on purpose: whoever presses Disconnect and Connect wants to be
+    // back in the shared world. Only !logout ends it.
     m_warnAt.reset();
     m_worldFilesReady = false;
     m_awaitingResume = false;
@@ -532,8 +528,7 @@ void SharedWorldService::TryTicket() noexcept
     std::string text;
     if (!ReadWholeFile(GetTicketPath(), text))
         return;
-    std::error_code ec;
-    fs::remove(GetTicketPath(), ec); // works once, logging in brings a new one
+    // The file stays until logging in brings a new code: this try may break off with the connection
     const auto cEnd = text.find('\n');
     if (cEnd == std::string::npos || text.substr(0, cEnd) != m_transport.GetLastEndpoint())
         return;

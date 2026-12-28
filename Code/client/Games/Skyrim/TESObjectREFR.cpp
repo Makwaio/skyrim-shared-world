@@ -89,6 +89,7 @@ TP_THIS_FUNCTION(
 TP_THIS_FUNCTION(
     TTakeOut, BSPointerHandle<TESObjectREFR>*, ExtraContainerChanges::Data, BSPointerHandle<TESObjectREFR>* apResult, TESObjectREFR* apOwner, TESBoundObject* apItem, int32_t aCount, ITEM_REMOVE_REASON aReason, ExtraDataList* apExtraList, TESObjectREFR* apMoveToRef,
     const NiPoint3* apDropLoc, const NiPoint3* apRotate);
+TP_THIS_FUNCTION(TTakeOffFarAway, bool, TESObjectREFR, TESBoundObject* apItem, int32_t aCount, ExtraDataList* apExtraList);
 TP_THIS_FUNCTION(THasExtraFlag, bool, ExtraDataList);
 TP_THIS_FUNCTION(TPlayAnimationAndWait, bool, void, uint32_t auiStackID, TESObjectREFR* apSelf, BSFixedString* apAnimation, BSFixedString* apEventName);
 TP_THIS_FUNCTION(TPlayAnimation, bool, void, uint32_t auiStackID, TESObjectREFR* apSelf, BSFixedString* apEventName);
@@ -100,6 +101,7 @@ static TActivate* RealActivate = nullptr;
 static TAddInventoryItem* RealAddInventoryItem = nullptr;
 static TRemoveInventoryItem* RealRemoveInventoryItem = nullptr;
 static TTakeOut* RealTakeOut = nullptr;
+static TTakeOffFarAway* RealTakeOffFarAway = nullptr;
 static THasExtraFlag* RealHasExtraFlag = nullptr;
 static TPlayAnimationAndWait* RealPlayAnimationAndWait = nullptr;
 static TPlayAnimation* RealPlayAnimation = nullptr;
@@ -1262,12 +1264,75 @@ TP_MAKE_THISCALL(HookRemoveInventoryItem, TESObjectREFR, BSPointerHandle<TESObje
     return pResult;
 }
 
+namespace
+{
+// The extra data that went away in the middle of a removal. Only while that removal runs, the address can be somebody else's later.
+thread_local const ExtraDataList* s_pTakenOffAndGone = nullptr;
+thread_local uint32_t s_removalsRunning = 0;
+
+struct RemovalRuns
+{
+    RemovalRuns() noexcept { ++s_removalsRunning; }
+    ~RemovalRuns() noexcept
+    {
+        if (--s_removalsRunning == 0)
+            s_pTakenOffAndGone = nullptr;
+    }
+};
+
+// Only compares addresses, the extra data itself may be gone already
+bool IsStillWithItem(const TESObjectREFR* apOwner, const TESForm* apItem, const ExtraDataList* apExtraList) noexcept
+{
+    constexpr uint32_t kMostNodes = 100'000;
+
+    const auto* pChanges = apOwner->GetContainerChanges();
+    if (!pChanges || !pChanges->entries)
+        return false;
+    for (const auto* pGameEntry : *pChanges->entries)
+    {
+        if (!pGameEntry || pGameEntry->form != apItem || !pGameEntry->dataList)
+            continue;
+        uint32_t nodes = 0;
+        for (const auto* pNode = &pGameEntry->dataList->entry; pNode && ++nodes < kMostNodes; pNode = pNode->next)
+        {
+            if (pNode->data == apExtraList)
+                return true;
+        }
+    }
+    return false;
+}
+} // namespace
+
+// Takes something off somebody who is far away. Skyrim always says "its extra data is still there" here, even when taking it off
+// deleted it, and the removal around it then deletes it once more ("freed twice: 32 bytes", 28/12 10:41).
+bool TP_MAKE_THISCALL(HookTakeOffFarAway, TESObjectREFR, TESBoundObject* apItem, int32_t aCount, ExtraDataList* apExtraList)
+{
+    // Where the removal takes "false" for "it's gone". At the other place it would leave the item where it is.
+    static const VersionDbPtr<uint8_t> s_removal(16059);
+    const bool cTakesAnswer = static_cast<const uint8_t*>(_ReturnAddress()) == static_cast<const uint8_t*>(s_removal.GetPtr()) + 0x2844;
+
+    const bool cWasThere = apExtraList && IsStillWithItem(apThis, apItem, apExtraList);
+    const bool cResult = TiltedPhoques::ThisCall(RealTakeOffFarAway, apThis, apItem, aCount, apExtraList);
+    if (!cWasThere || IsStillWithItem(apThis, apItem, apExtraList))
+        return cResult;
+
+    static std::atomic<uint32_t> s_count{0};
+    if (const uint32_t cCount = ++s_count; cCount <= 10 || cCount % 100 == 0)
+        spdlog::info("Taking {:X} off {:X} deleted its extra data, Skyrim would have done that twice ({} so far)", apItem->formID, apThis->formID, cCount);
+    s_pTakenOffAndGone = apExtraList;
+    return cTakesAnswer ? false : cResult;
+}
+
 // The game's removal never ends when an item has an empty node in its list of extra data: it turns back to the start there, still
 // looking for the list it was told to take (a guard's arrows, 27/12 19:51)
 BSPointerHandle<TESObjectREFR>*
 TP_MAKE_THISCALL(HookTakeOut, ExtraContainerChanges::Data, BSPointerHandle<TESObjectREFR>* apResult, TESObjectREFR* apOwner, TESBoundObject* apItem, int32_t aCount, ITEM_REMOVE_REASON aReason, ExtraDataList* apExtraList, TESObjectREFR* apMoveToRef, const NiPoint3* apDropLoc, const NiPoint3* apRotate)
 {
     constexpr uint32_t kMostNodes = 100'000; // more than that is a circle
+
+    if (apExtraList && apExtraList == s_pTakenOffAndGone)
+        apExtraList = nullptr;
+    const RemovalRuns cRuns;
 
     if (apThis->entries)
     {
@@ -1375,6 +1440,7 @@ static TiltedPhoques::Initializer s_objectReferencesHooks(
         POINTER_SKYRIMSE(TAddInventoryItem, s_addInventoryItem, 19708);
         POINTER_SKYRIMSE(TRemoveInventoryItem, s_removeInventoryItem, 19689);
         POINTER_SKYRIMSE(TTakeOut, s_takeOut, 16059);
+        POINTER_SKYRIMSE(TTakeOffFarAway, s_takeOffFarAway, 19694);
         POINTER_SKYRIMSE(THasExtraFlag, s_hasExtraFlag, 11699);
         POINTER_SKYRIMSE(TPlayAnimationAndWait, s_playAnimationAndWait, 56206);
         POINTER_SKYRIMSE(TPlayAnimation, s_playAnimation, 56205);
@@ -1388,6 +1454,7 @@ static TiltedPhoques::Initializer s_objectReferencesHooks(
         RealAddInventoryItem = s_addInventoryItem.Get();
         RealRemoveInventoryItem = s_removeInventoryItem.Get();
         RealTakeOut = s_takeOut.Get();
+        RealTakeOffFarAway = s_takeOffFarAway.Get();
         RealHasExtraFlag = s_hasExtraFlag.Get();
         RealPlayAnimationAndWait = s_playAnimationAndWait.Get();
         RealPlayAnimation = s_playAnimation.Get();
@@ -1401,6 +1468,7 @@ static TiltedPhoques::Initializer s_objectReferencesHooks(
         TP_HOOK(&RealAddInventoryItem, HookAddInventoryItem);
         TP_HOOK(&RealRemoveInventoryItem, HookRemoveInventoryItem);
         TP_HOOK(&RealTakeOut, HookTakeOut);
+        TP_HOOK(&RealTakeOffFarAway, HookTakeOffFarAway);
         TP_HOOK(&RealHasExtraFlag, HookHasExtraFlag);
         TP_HOOK(&RealPlayAnimationAndWait, HookPlayAnimationAndWait);
         TP_HOOK(&RealPlayAnimation, HookPlayAnimation);

@@ -24,6 +24,9 @@ void Init() noexcept;
 // False when it isn't from here
 [[nodiscard]] bool Free(void* apData, const void* apCaller) noexcept;
 
+// The game is on its way out: from now on nothing is given back any more
+void Close() noexcept;
+
 // What was caught since the last time, one line each. For the main thread.
 [[nodiscard]] std::string TakeFindings() noexcept;
 } // namespace MemoryGuard

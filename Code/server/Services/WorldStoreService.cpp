@@ -337,7 +337,7 @@ void WorldStoreService::SendStatus(Player* apPlayer) noexcept
         status.AccountName = it->second.Name;
         if (status.LoggedIn)
         {
-            const std::string cToken = IssueResumeToken(it->second.Name);
+            const std::string cToken = IssueResumeToken(it->second.Name, it->second.UsedTicket);
             status.ResumeToken = String(cToken.c_str());
         }
     }
@@ -345,13 +345,13 @@ void WorldStoreService::SendStatus(Player* apPlayer) noexcept
     GameServer::Get()->SendSettings(apPlayer); // some go by the login name
 }
 
-std::string WorldStoreService::IssueResumeToken(const String& acAccountName) noexcept
+std::string WorldStoreService::IssueResumeToken(const String& acAccountName, const std::string& acKeep) noexcept
 {
     const auto cNow = std::chrono::system_clock::now();
-    // One live code per account, and none that ran out
+    // One live code per account and the one they just came back with, and none that ran out
     for (auto it = m_resumeTickets.begin(); it != m_resumeTickets.end();)
     {
-        if (cNow > it->second.Expires || AccountKey(it->second.AccountName) == AccountKey(acAccountName))
+        if (cNow > it->second.Expires || (it->first != acKeep && AccountKey(it->second.AccountName) == AccountKey(acAccountName)))
             it = m_resumeTickets.erase(it);
         else
             ++it;
@@ -408,7 +408,6 @@ void WorldStoreService::Resume(Player* apPlayer, const std::string& acToken) noe
         return;
     }
     const String cName = it->second.AccountName;
-    m_resumeTickets.erase(it);
 
     const ConnectionId_t cId = apPlayer->GetConnectionId();
     DropOtherLogin(cId, AccountKey(cName));
@@ -416,6 +415,7 @@ void WorldStoreService::Resume(Player* apPlayer, const std::string& acToken) noe
     Account& account = m_accounts[cId];
     account.Name = cName;
     account.LoggedIn = true;
+    account.UsedTicket = HashToken(acToken);
     account.WaitingForWorld = false;
     account.InWorld = false;
     // Their character came along: a resync before its first save here would else throw away what they do until it arrives
@@ -595,6 +595,13 @@ bool WorldStoreService::HandleChatCommand(Player* apPlayer, const String& acMess
         {
             account.InWorld = true;
             account.InWorldSince = std::chrono::steady_clock::now();
+            // Their game only asks for this once it has the next code
+            if (!account.UsedTicket.empty())
+            {
+                m_resumeTickets.erase(account.UsedTicket);
+                account.UsedTicket.clear();
+                SaveResumeTickets();
+            }
             std::istringstream time(rest); // how old the world is in their game, and its date
             double days = 0.0;
             uint32_t day = 0, month = 0, year = 0;
@@ -632,12 +639,33 @@ bool WorldStoreService::HandleChatCommand(Player* apPlayer, const String& acMess
             return true;
         }
         const String cName = it->second.AccountName;
-        m_resumeTickets.erase(it);
+        const std::string cUsed = it->first;
         DropOtherLogin(apPlayer->GetConnectionId(), AccountKey(cName));
         Account& own = m_accounts[apPlayer->GetConnectionId()];
         own.Name = cName;
         own.LoggedIn = true;
+        own.UsedTicket = cUsed;
         CompleteLogin(apPlayer);
+        return true;
+    }
+
+    if (command == "!logout")
+    {
+        // To play as somebody else: without a code their game doesn't log them in by itself any more
+        if (!account.LoggedIn)
+        {
+            Reply(apPlayer, "You are not logged in.");
+            return true;
+        }
+        for (auto it = m_resumeTickets.begin(); it != m_resumeTickets.end();)
+        {
+            if (AccountKey(it->second.AccountName) == AccountKey(account.Name))
+                it = m_resumeTickets.erase(it);
+            else
+                ++it;
+        }
+        SaveResumeTickets();
+        Reply(apPlayer, "This game no longer logs in by itself. Press Disconnect and Connect, then: !login name password");
         return true;
     }
 

@@ -57,10 +57,12 @@ namespace TiltedPhoques
         }
 
         // What doesn't fit in the send buffer is dropped, reliable or not, and the default is only 512 KB
-        SteamNetworkingConfigValue_t opt[2] = {};
+        SteamNetworkingConfigValue_t opt[3] = {};
         opt[0].SetPtr(k_ESteamNetworkingConfig_Callback_ConnectionStatusChanged, reinterpret_cast<void*>(&SteamNetConnectionStatusChangedCallback));
         opt[1].SetInt32(k_ESteamNetworkingConfig_SendBufferSize, 16 * 1024 * 1024);
-        m_listenSock = m_pInterface->CreateListenSocketIP(localAddress, 2, opt);
+        // How long nothing may be heard before the connection counts as lost, 10 seconds by default. The same in Client.cpp
+        opt[2].SetInt32(k_ESteamNetworkingConfig_TimeoutConnected, 20 * 1000);
+        m_listenSock = m_pInterface->CreateListenSocketIP(localAddress, 3, opt);
 
         m_pollGroup = m_pInterface->CreatePollGroup();
 

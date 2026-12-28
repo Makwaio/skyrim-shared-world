@@ -128,7 +128,7 @@ bool ModEffectService::IsFromPack(uint32_t aFormId, const char* apEvent) noexcep
         });
 }
 
-void ModEffectService::PlayHere(TESForm* apVisualEffect, Actor* apActor, bool aStart) noexcept
+void ModEffectService::PlayHere(TESForm* apVisualEffect, TESObjectREFR* apActor, bool aStart) noexcept
 {
     if (!Cast<BGSReferenceEffect>(apVisualEffect) || !apActor || !apActor->GetNiNode())
         return;

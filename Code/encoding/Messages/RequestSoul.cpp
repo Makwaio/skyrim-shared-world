@@ -9,6 +9,7 @@ void RequestSoul::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noe
     Serialization::WriteVarInt(aWriter, What);
     Serialization::WriteVarInt(aWriter, Nature);
     Serialization::WriteVarInt(aWriter, Who);
+    Serialization::WriteString(aWriter, Told);
 }
 
 void RequestSoul::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
@@ -18,4 +19,5 @@ void RequestSoul::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcep
     What = Serialization::ReadVarInt(aReader) & 0xFF;
     Nature = Serialization::ReadVarInt(aReader) & 0xFF;
     Who = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
+    Told = Serialization::ReadString(aReader);
 }

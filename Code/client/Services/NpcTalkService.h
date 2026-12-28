@@ -56,6 +56,14 @@ struct NpcTalkService
     void OnTaking(TESObjectREFR* apObject) noexcept;
     // The game wants to have somebody say something of its own, outside of scenes and its dialogue menu
     [[nodiscard]] static bool IsHushed(Actor* apActor) noexcept;
+    // A player told them to sit down, and they're on their way there or sit. They're held on the seat with SetRestrained, that's no reason to free them
+    [[nodiscard]] bool IsOnSeat(uint32_t aFormId) const noexcept
+    {
+        const auto it = m_working.find(aFormId);
+        return it != m_working.end() && it->second.IsSeat;
+    }
+    static void OnOwnLine(uint32_t aFormId, bool aIsPlayer, const char* acpText) noexcept;
+    void HeardUpdate() noexcept;
     // This player puts something into the hands of an NPC, in whatever menu
     void OnHanded(uint32_t aFormId, uint32_t aItemId, Inventory::Entry aItem) noexcept;
     // For tests: without an item only the menu
@@ -202,6 +210,20 @@ struct NpcTalkService
     // A guard who was attacking a player and got paid or talked out of it. Every game keeps this, the one that has the guard acts on it.
     void MakePeace(Actor* apActor, Actor* apPlayer, uint32_t aGold, bool aIsAlly) noexcept;
     void UpdatePeace() noexcept;
+
+    // Whoever attacks a player and hears them out: nobody strikes until it's over
+    struct Listening
+    {
+        uint32_t PlayerId{};
+        uint32_t Speaker{}; // the one who talks, the others wait for them
+        Clock::time_point Until{};
+        float Health{};
+    };
+    void ParleyStart(Actor* apActor, Actor* apPlayer, uint32_t aSeconds) noexcept;
+    void ParleyEnd(Actor* apActor, Actor* apPlayer, bool aIsPeace) noexcept;
+    void ParleyUpdate() noexcept;
+    std::unordered_map<uint32_t, Listening> m_listening; // by form id
+    Clock::time_point m_nextListening{};
     struct Peace
     {
         uint32_t PlayerId{};
@@ -265,6 +287,7 @@ struct NpcTalkService
         uint32_t FormId{};
         int32_t Count{};
         Inventory::Entry What{}; // this very piece, with its enchantment and all
+        bool IsUnheard{};        // only this game saw it go to them
     };
     struct Pick
     {
@@ -306,7 +329,8 @@ struct NpcTalkService
     {
         std::vector<Things> Items;
         bool IsTold{}, IsBack{}; // back with the player, because no answer came
-        Clock::time_point Since{}, NextTry{};
+        bool IsAway{};           // they went out of sight with it, it comes back when they meet again
+        Clock::time_point Since{}, NextTry{}, Met{};
     };
     void UpdateHanded() noexcept;
     std::unordered_map<uint32_t, Handed> m_handed; // by form id
@@ -446,6 +470,7 @@ struct NpcTalkService
     void BodyStart(Actor* apActor, Actor* apPlayer, const std::string& acWay) noexcept;
     void BodyUpdate() noexcept;
     void BodyEnd(uint32_t aFormId) noexcept;
+    void EndSeat(Actor* apActor) noexcept;
     struct BodyWay
     {
         uint32_t PlayerId{};
@@ -455,7 +480,11 @@ struct NpcTalkService
         float X{}, Y{}, Z{};    // where they stand
         float PlayerX{}, PlayerY{};
         bool IsSteered{};
+        int Frees{};            // stuck: 1 walks, 2 let go of everything, 3 was put next to the player
+        float FreeX{}, FreeY{}; // where they last got ahead
+        Clock::time_point FreeSince{};
     };
+    void BodyFree(Actor* apActor, const Actor* apPlayer, BodyWay& aWay) noexcept;
     std::map<uint32_t, BodyWay> m_bodyWays; // by form id
     Clock::time_point m_nextBody{};
     std::set<uint32_t> m_toldName; // who heard this player's name in the game's own dialogue
@@ -514,6 +543,15 @@ struct NpcTalkService
     // Daily life: NPCs of this game walk to a chopping block, a forge or the smith. The server's helper knows what is needed.
     bool StartDaily() noexcept;
     void UpdateWork() noexcept;
+    void UpdatePosed() noexcept;
+    struct Posed // told to sit, in another player's game
+    {
+        Clock::time_point Since{}, Still{};
+        float X{}, Y{};
+        bool HasBegun{};
+    };
+    std::unordered_map<uint32_t, Posed> m_posed; // by form id
+    Clock::time_point m_nextPosed{};
     struct Work
     {
         uint32_t TargetId{}; // a block or a forge, or the smith
@@ -526,6 +564,8 @@ struct NpcTalkService
         float X{}, Y{};
         bool IsSocial{};  // a friend, and no order (last: Work is filled by position)
         bool IsMourner{}; // to somebody who was just killed
+        bool IsSeat{};    // a player told them to sit down
+        NiPoint3 Stood{}; // before that
     };
     std::unordered_map<uint32_t, Work> m_working; // by form id
     std::unordered_map<uint32_t, Clock::time_point> m_worked;

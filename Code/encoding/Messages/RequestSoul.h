@@ -14,6 +14,7 @@ struct RequestSoul final : ClientMessage
         kPocketed, // out of the pockets of Who
         kStruck,   // Who, and they were at peace
         kSpared,   // Who was nearly dead, and they let them live
+        kYielded,  // Who is on their knees in front of the Dragonborn, in the game that moves him. Told: race, sex and name
     };
 
     RequestSoul()
@@ -24,9 +25,10 @@ struct RequestSoul final : ClientMessage
     void SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept override;
     void DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept override;
 
-    bool operator==(const RequestSoul& acRhs) const noexcept { return GetOpcode() == acRhs.GetOpcode() && What == acRhs.What && Nature == acRhs.Nature && Who == acRhs.Who; }
+    bool operator==(const RequestSoul& acRhs) const noexcept { return GetOpcode() == acRhs.GetOpcode() && What == acRhs.What && Nature == acRhs.Nature && Who == acRhs.Who && Told == acRhs.Told; }
 
     uint8_t What{};
     uint8_t Nature{}; // the bits of NotifyBlessing::Kind
     uint32_t Who{};   // server id
+    String Told{};
 };
