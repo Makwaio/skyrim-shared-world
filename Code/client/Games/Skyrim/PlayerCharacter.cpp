@@ -18,6 +18,77 @@
 #include <Games/Skyrim/Forms/ActorValueInfo.h>
 #include <Games/ActorExtension.h>
 #include <Games/TES.h>
+#include <Games/Skyrim/SettlementSpots.h>
+#include <Structs/GridCellCoords.h>
+#include <Forms/TESWorldSpace.h>
+
+namespace
+{
+constexpr uint32_t kTamriel = 0x3C;
+uint32_t s_outdoorWorld = 0; // nothing: not been outside since the game started
+NiPoint3 s_outdoors{};
+
+bool IsSolstheim(uint32_t aWorld) noexcept
+{
+    return (aWorld & 0x00FFFFFF) == 0x800 && (aWorld >> 24) != 0;
+}
+
+// Skyrim, the walled cities and Solstheim. Not Sovngarde, Blackreach or the like, the way out of those matters
+bool IsOpenCountry(uint32_t aWorld) noexcept
+{
+    return aWorld == kTamriel || aWorld == 0x1691D || aWorld == 0x16BB4 || aWorld == 0x16D71 || aWorld == 0x1A26F || aWorld == 0x37EDF || IsSolstheim(aWorld);
+}
+} // namespace
+
+void PlayerCharacter::NoteWhereOutdoors() noexcept
+{
+    if (const TESWorldSpace* pWorld = GetWorldSpace(); pWorld && IsOpenCountry(pWorld->formID))
+    {
+        s_outdoorWorld = IsSolstheim(pWorld->formID) ? pWorld->formID : kTamriel;
+        s_outdoors = position;
+    }
+}
+
+bool PlayerCharacter::MoveToSettlement() noexcept
+{
+    if (!s_outdoorWorld)
+        return false;
+    if (const TESWorldSpace* pHere = GetWorldSpace(); pHere && !IsOpenCountry(pHere->formID))
+        return false;
+
+    const uint32_t cKind = IsSolstheim(s_outdoorWorld) ? 0x800 : kTamriel;
+    const SettlementSpot* pNearest = nullptr;
+    float nearest = 0.f;
+    for (const SettlementSpot& spot : kSettlementSpots)
+    {
+        if (spot.World != cKind)
+            continue;
+        const float cX = spot.X - s_outdoors.x, cY = spot.Y - s_outdoors.y;
+        const float cAway = cX * cX + cY * cY;
+        if (!pNearest || cAway < nearest)
+        {
+            pNearest = &spot;
+            nearest = cAway;
+        }
+    }
+
+    TESWorldSpace* pWorld = Cast<TESWorldSpace>(TESForm::GetById(s_outdoorWorld));
+    if (!pNearest || !pWorld)
+        return false;
+
+    NiPoint3 to{};
+    to.x = pNearest->X;
+    to.y = pNearest->Y;
+    to.z = pNearest->Z + 20.f;
+    const GridCellCoords cCoords = GridCellCoords::CalculateGridCellCoords(to.x, to.y);
+    TESObjectCELL* pCell = pWorld->GetCellForMove(cCoords.X, cCoords.Y);
+    if (!pCell)
+        return false;
+
+    spdlog::info("Back after a death in the nearest town, at {:.0f} {:.0f} {:.0f}", to.x, to.y, to.z);
+    MoveTo(pCell, to);
+    return true;
+}
 #include <Games/References.h>
 #include <Forms/TESWorldSpace.h>
 
@@ -105,6 +176,12 @@ NiPoint3 PlayerCharacter::RespawnPlayer() noexcept
     // TODO(cosideci): there's a cleaner way to do this
     ForceActorValue(ActorValueOwner::ForceMode::DAMAGE, ActorValueInfo::kHealth, 1000000);
 
+    if (MoveToSettlement())
+    {
+        // Make bleedout state unrecoverable again for when the player goes down the next time
+        SetNoBleedoutRecovery(true);
+        return position;
+    }
     TESObjectCELL* pCell = nullptr;
 
     if (GetWorldSpace())

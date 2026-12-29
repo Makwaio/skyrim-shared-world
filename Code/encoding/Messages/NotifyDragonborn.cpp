@@ -51,6 +51,12 @@ void NotifyDragonborn::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) cons
         Serialization::WriteFloat(aWriter, cMight);
     Serialization::WriteVarInt(aWriter, Task);
     Thing.Serialize(aWriter);
+    Serialization::WriteVarInt(aWriter, Between);
+    Serialization::WriteVarInt(aWriter, NotFor.size());
+    for (const uint32_t cWho : NotFor)
+        Serialization::WriteVarInt(aWriter, cWho);
+    Serialization::WriteBool(aWriter, Hand);
+    Serialization::WriteVarInt(aWriter, Calls);
 }
 
 void NotifyDragonborn::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
@@ -68,7 +74,7 @@ void NotifyDragonborn::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) no
     Shout.Deserialize(aReader);
     Read(aReader, Worn);
     Read(aReader, Spells);
-    Looks = Serialization::ReadVarInt(aReader) & 0xFF;
+    Looks = Serialization::ReadVarInt(aReader) & 0xFFFF;
     Height = Serialization::ReadFloat(aReader);
     Strike.Deserialize(aReader);
     Health = Serialization::ReadFloat(aReader);
@@ -80,4 +86,11 @@ void NotifyDragonborn::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) no
         might = Serialization::ReadFloat(aReader);
     Task = Serialization::ReadVarInt(aReader) & 0xFF;
     Thing.Deserialize(aReader);
+    Between = Serialization::ReadVarInt(aReader) & 0xFF;
+    const uint64_t cNotFor = ReadCount(aReader);
+    NotFor.clear();
+    for (uint64_t i = 0; i < cNotFor && i < 256; ++i)
+        NotFor.push_back(Serialization::ReadVarInt(aReader) & 0xFFFFFFFF);
+    Hand = Serialization::ReadBool(aReader);
+    Calls = Serialization::ReadVarInt(aReader) & 0xFF;
 }

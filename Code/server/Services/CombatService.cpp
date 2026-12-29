@@ -11,6 +11,7 @@
 #include <console/Setting.h>
 
 extern Console::Setting<bool> bDodge;
+extern Console::Setting<bool> bDoubleJump;
 
 CombatService::CombatService(World& aWorld, entt::dispatcher& aDispatcher) noexcept
     : m_world(aWorld)
@@ -21,13 +22,20 @@ CombatService::CombatService(World& aWorld, entt::dispatcher& aDispatcher) noexc
 
 void CombatService::OnDodge(const PacketEvent<RequestDodge>& acMessage) const noexcept
 {
-    const auto cCharacter = acMessage.pPlayer->GetCharacter();
-    if (!bDodge || acMessage.Packet.Where >= RequestDodge::kWayMax || !cCharacter || !m_world.valid(*cCharacter))
+    const RequestDodge& cMessage = acMessage.Packet;
+    const auto cCharacter = cMessage.ActorId ? std::optional(static_cast<entt::entity>(cMessage.ActorId)) : acMessage.pPlayer->GetCharacter();
+    if (!(cMessage.Where >= RequestDodge::kFlip ? bDoubleJump : bDodge) || cMessage.Where >= RequestDodge::kWayMax || !cCharacter || !m_world.valid(*cCharacter))
         return;
+    if (cMessage.ActorId)
+    {
+        const auto* pOwner = m_world.try_get<OwnerComponent>(*cCharacter);
+        if (!pOwner || pOwner->GetOwner() != acMessage.pPlayer)
+            return;
+    }
 
     NotifyDodge notify{};
     notify.ActorId = World::ToInteger(*cCharacter);
-    notify.Where = acMessage.Packet.Where;
+    notify.Where = cMessage.Where;
     GameServer::Get()->SendToPlayersInRange(notify, *cCharacter, acMessage.pPlayer);
 }
 

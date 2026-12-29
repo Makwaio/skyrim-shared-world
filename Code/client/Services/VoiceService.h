@@ -14,7 +14,8 @@ struct NotifyVoiceText;
 
 /**
  * @brief Hold the talk key (V) and speak: the server's PC writes it out, and from there it is as if it was typed to the
- * NPC in front. The microphone is only open while the key is down.
+ * NPC in front. What is said goes there in pieces while the key is down, so they can listen. The microphone is only open
+ * that long.
  */
 struct VoiceService
 {
@@ -55,11 +56,12 @@ struct VoiceService
         std::atomic<bool> IsHeld{true};
         std::atomic<bool> IsDone{false};
         bool HasFailed{};
-        std::vector<int16_t> Samples; // to be read after IsDone
+        std::vector<int16_t> Samples; // never moves while somebody speaks
+        std::atomic<size_t> Filled{}; // that many are there
     };
 
     static void Record(std::shared_ptr<Recording> apRecording) noexcept;
-    void Send(const std::vector<int16_t>& acSamples) noexcept;
+    void Send(const int16_t* apSamples, size_t aCount, bool aIsAll) noexcept;
     void Show(State aState, std::chrono::milliseconds aFor) noexcept;
 
     World& m_world;
@@ -68,6 +70,8 @@ struct VoiceService
     std::shared_ptr<Recording> m_recording;
     bool m_wasDown{};
     uint32_t m_id{};
+    size_t m_sent{};    // samples of this recording the server has
+    uint32_t m_index{}; // and in how many pieces
     Clock::time_point m_until{};
     std::atomic<State> m_state{State::kIdle};
 

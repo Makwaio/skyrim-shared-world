@@ -55,7 +55,9 @@
 #include <Messages/NotifyLetter.h>
 #include <Messages/NotifyHome.h>
 #include <Messages/NotifyBlessing.h>
+#include <Messages/NotifyStep.h>
 #include <Messages/NotifyBattle.h>
+#include <Messages/NotifyAround.h>
 #include <Messages/NotifyPlayerDialogue.h>
 #include <Messages/NotifyActorTeleport.h>
 #include <Messages/NotifyPlayerLeft.h>
@@ -87,6 +89,8 @@
 #include <Messages/NotifyModPackChunk.h>
 #include <Messages/NotifyModEffect.h>
 #include <Messages/NotifyDodge.h>
+#include <Messages/NotifySpecial.h>
+#include <Messages/NotifyHands.h>
 #include <Messages/NotifyWorldAreas.h>
 
 using TiltedPhoques::UniquePtr;
@@ -102,7 +106,7 @@ struct ServerMessageFactory
             NotifyActorValueChanges, NotifyPartyJoined, NotifyPartyLeft, NotifyActorMaxValueChanges, NotifyHealthChangeBroadcast, NotifyActivate, NotifyLockChange, AssignObjectsResponse, NotifyDeathStateChange, NotifyOwnershipTransfer, NotifyObjectInventoryChanges, NotifySpellCast,
             NotifyProjectileLaunch, NotifyInterruptCast, NotifyAddTarget, NotifyScriptAnimation, NotifyDrawWeapon, NotifyMount, NotifyNewPackage, NotifyRespawn, NotifySyncExperience, NotifyEquipmentChanges, NotifyChatMessageBroadcast, TeleportCommandResponse, NotifyPlayerRespawn, NotifyDialogue,
             NotifySubtitle, NotifyPlayerDialogue, NotifyActorTeleport, NotifyPlayerLeft, NotifyPlayerJoined, NotifyDialogue, NotifySubtitle, NotifyPlayerDialogue, NotifyPlayerLevel, NotifyPlayerCellChanged, NotifyTeleport, NotifyPlayerHealthUpdate, NotifySettingsChange,
-            NotifyWeatherChange, NotifySetWaypoint, NotifyRemoveWaypoint, NotifySetTimeResult, NotifyRemoveSpell, NotifyActionEvents, NotifyTimeSkip, NotifyWorldChunk, NotifyWorldSaveRequest, NotifyCharacterData, NotifyAccountStatus, NotifyQuestRewards, NotifyMapUpdate, NotifySpawnEnemies, NotifyActorsKilled, NotifyTradeItem, NotifyWorldMarks, NotifyWorldDrops, NotifyQuestState, NotifyUpdateChunk, NotifyWorldAreas, NotifyModPackChunk, NotifyModEffect, NotifyDodge, NotifyNpcTalk, NotifyVoiceText, NotifyNpcVoice, NotifyNpcsAway, NotifyJoint, NotifyDragonborn, NotifyLetter, NotifyHome, NotifyBlessing, NotifyBattle>;
+            NotifyWeatherChange, NotifySetWaypoint, NotifyRemoveWaypoint, NotifySetTimeResult, NotifyRemoveSpell, NotifyActionEvents, NotifyTimeSkip, NotifyWorldChunk, NotifyWorldSaveRequest, NotifyCharacterData, NotifyAccountStatus, NotifyQuestRewards, NotifyMapUpdate, NotifySpawnEnemies, NotifyActorsKilled, NotifyTradeItem, NotifyWorldMarks, NotifyWorldDrops, NotifyQuestState, NotifyUpdateChunk, NotifyWorldAreas, NotifyModPackChunk, NotifyModEffect, NotifyDodge, NotifySpecial, NotifyHands, NotifyNpcTalk, NotifyVoiceText, NotifyNpcVoice, NotifyNpcsAway, NotifyJoint, NotifyDragonborn, NotifyLetter, NotifyHome, NotifyStep, NotifyBlessing, NotifyBattle, NotifyAround>;
 
         return s_visitor(std::forward<T>(func));
     }

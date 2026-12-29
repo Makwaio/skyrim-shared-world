@@ -75,7 +75,7 @@ struct RendererData
     ID3D11DeviceContext* pContext; // 0x0040
 
     BSGraphics::RendererWindow RenderWindowA[32]; // V
-    BSGraphics::RenderTarget pRenderTargetsA[114];
+    BSGraphics::RenderTarget pRenderTargetsA[116]; // 114 before 1.6.1130
     BSGraphics::DepthStencilTarget pDepthStencilTargetsA[12];
     BSGraphics::CubeMapRenderTarget pCubeMapRenderTargetsA[1];
 };
@@ -83,8 +83,8 @@ struct RendererData
 static_assert(offsetof(RendererData, pForwarder) == 0x38);
 static_assert(offsetof(RendererData, RenderWindowA) == 0x48);
 static_assert(offsetof(RendererData, pRenderTargetsA) == 0xA48);
-static_assert(offsetof(RendererData, pDepthStencilTargetsA) == 0x1FA8);
-static_assert(offsetof(RendererData, pCubeMapRenderTargetsA) == 0x26C8);
+static_assert(offsetof(RendererData, pDepthStencilTargetsA) == 0x2008);
+static_assert(offsetof(RendererData, pCubeMapRenderTargetsA) == 0x2728);
 
 struct Renderer
 {
@@ -92,6 +92,9 @@ struct Renderer
     void (*ResetRenderTargets)();
     BSGraphics::RendererData Data;
 };
+
+// The game's own one, once it has been made
+Renderer* GetRenderer();
 
 struct RendererInitReturn
 {

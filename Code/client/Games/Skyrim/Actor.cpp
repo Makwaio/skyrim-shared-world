@@ -330,6 +330,8 @@ void TP_MAKE_THISCALL(HookDrawWeapon, Actor, bool aDraw)
     const ActorExtension* pExtension = apThis->GetExtension();
     if (pExtension && pExtension->IsRemote() && !g_forceAnimation)
         return;
+    if (!aDraw && DragonbornService::HoldsSword(apThis))
+        return;
     TiltedPhoques::ThisCall(RealDrawWeapon, apThis, aDraw);
 }
 
@@ -1177,6 +1179,13 @@ bool Actor::IsDead() const noexcept
     return s_pIsDead(this);
 }
 
+// Everybody with a body like a player's has the keyword ActorTypeNPC: animals, trolls, giants, draugr and the like don't
+bool Actor::IsBeast() const noexcept
+{
+    TESForm* pPerson = TESForm::GetById(0x13794);
+    static PapyrusFunction<bool, TESForm, TESForm*> s_hasKeyword(World::Get().ctx().at<PapyrusService>().Get("Form", "HasKeyword"));
+    return pPerson && !s_hasKeyword(static_cast<const TESForm*>(this), pPerson);
+}
 bool Actor::IsDragon() const noexcept
 {
     const ActorExtension* pExtension = const_cast<Actor*>(this)->GetExtension();
@@ -1591,28 +1600,23 @@ void* TP_MAKE_THISCALL(HookDropObject, Actor, void* apResult, TESBoundObject* ap
 
     ScopedInventoryOverride _;
 
+    // Left to itself the game often forgets where the actor stands (24/12). The place goes in before the thing is
+    // made: moved afterwards it hung in the air and nobody could pick it up (29/12)
+    NiPoint3 position = apThis->position;
+    position.x += 50.f * std::sin(apThis->rotation.z);
+    position.y += 50.f * std::cos(apThis->rotation.z);
+    position.z += 70.f;
+    NiPoint3 rotation{};
+    rotation.z = apThis->rotation.z;
+    if (!apLocation)
+    {
+        apLocation = &position;
+        if (!apRotation)
+            apRotation = &rotation;
+    }
+
     void* pResult = TiltedPhoques::ThisCall(RealDropObject, apThis, apResult, apObject, apExtraData, aCount, apLocation, apRotation);
     TESObjectREFR* pDropped = TESObjectREFR::GetByHandle(*static_cast<uint32_t*>(apResult));
-    if (pDropped && !apLocation && apThis->parentCell)
-    {
-        // The game often forgets to add where the actor stands, and the thing ends up in the middle of the world: gone for
-        // whoever dropped it (24/12)
-        const auto cFar = [apThis](const NiPoint3& acAt) { return std::abs(acAt.x - apThis->position.x) + std::abs(acAt.y - apThis->position.y) > 1000.f; };
-        if (cFar(pDropped->position))
-        {
-            NiPoint3 position = apThis->position;
-            position.x += pDropped->position.x;
-            position.y += pDropped->position.y;
-            position.z += pDropped->position.z;
-            if (cFar(position))
-            {
-                position = apThis->position;
-                position.z += 60.f;
-            }
-            spdlog::info("Drop of {:X} landed at {:.0f} {:.0f}, moved to {:.0f} {:.0f} next to {:X}", pDropped->formID, pDropped->position.x, pDropped->position.y, position.x, position.y, apThis->formID);
-            pDropped->MoveTo(apThis->parentCell, position);
-        }
-    }
     if (cSharing)
         WorldDropsService::Dropped(apThis, std::move(dropped), pDropped);
     return pResult;
@@ -1702,6 +1706,23 @@ void TP_MAKE_THISCALL(HookUnequipObject, Actor, void* apUnk1, TESBoundObject* ap
     TiltedPhoques::ThisCall(RealUnequipObject, apThis, apUnk1, apObject, aUnk2, apUnk3);
 }
 
+// Our settlements' own people speak with the game's recorded voices, each a little higher or lower, so that they don't
+// sound like the same few people. The pitch comes from the person's own record, so every game hears the same.
+static void ShiftVoice(Actor* apActor, Actor::SoundHandle* apHandle) noexcept
+{
+    static constexpr float cPitch[] = {0.94f, 1.05f, 0.97f, 1.03f, 0.95f, 1.06f, 0.96f, 1.04f};
+    const Mod* pMod = ModManager::Get()->GetByName("TogetherSettlements.esp");
+    if (!pMod || !pMod->IsLoaded() || !apActor->baseForm || !apHandle || apHandle->Id == 0xFFFFFFFF)
+        return;
+    const uint32_t cId = apActor->baseForm->formID;
+    if (pMod->IsLite() || (cId >> 24) != pMod->GetId())
+        return;
+    // BSSoundHandle::SetFrequency
+    TP_THIS_FUNCTION(TSetFrequency, bool, Actor::SoundHandle, float);
+    POINTER_SKYRIMSE(TSetFrequency, s_setFrequency, 67627);
+    TiltedPhoques::ThisCall(s_setFrequency, apHandle, cPitch[(cId & 0xFFF) % 8]);
+}
+
 // Returns a float in xmm0, 0 when nothing was played. Callers check it for -1.0 (lip file failed to load).
 TP_THIS_FUNCTION(TSpeakSoundFunction, float, Actor, const char* apName, uint32_t* a3, uint32_t a4, uint32_t a5, uint32_t a6, uint64_t a7, uint64_t a8, uint64_t a9, bool a10, uint64_t a11, bool a12, bool a13, bool a14);
 static TSpeakSoundFunction* RealSpeakSoundFunction = nullptr;
@@ -1735,7 +1756,10 @@ float TP_MAKE_THISCALL(HookSpeakSoundFunction, Actor, const char* apName, uint32
     if (cShouldSync)
         World::Get().GetRunner().Trigger(DialogueEvent(apThis->formID, apName, sceneId, scenePhase));
 
-    return TiltedPhoques::ThisCall(RealSpeakSoundFunction, apThis, apName, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14);
+    const float cResult = TiltedPhoques::ThisCall(RealSpeakSoundFunction, apThis, apName, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14);
+    if (cResult > 0.f)
+        ShiftVoice(apThis, reinterpret_cast<Actor::SoundHandle*>(a3));
+    return cResult;
 }
 
 float Actor::SpeakSound(const char* pFile, SoundHandle* apHandle)
@@ -1743,6 +1767,8 @@ float Actor::SpeakSound(const char* pFile, SoundHandle* apHandle)
     static_assert(sizeof(SoundHandle) == 0xC);
     SoundHandle handle{};
     const float cResult = TiltedPhoques::ThisCall(RealSpeakSoundFunction, this, pFile, reinterpret_cast<uint32_t*>(&handle), 0, 0x32, 0, 0, 0, 0, 0, 0, 0, 1, 1);
+    if (cResult > 0.f)
+        ShiftVoice(this, &handle);
     if (apHandle)
         *apHandle = handle;
     return cResult;

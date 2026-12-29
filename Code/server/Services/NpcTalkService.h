@@ -34,6 +34,13 @@ struct NpcTalkService
     // Somebody moves away for good (they walk off and are gone for everyone), or comes back to where they lived.
     // Survives a restart, and saying the same thing again changes nothing.
     void Settle(const std::string& acKey, const std::string& acName, bool aIsAway) noexcept;
+    // Somebody is at another one's house: away from home, and seen there. Cell or world as plugin|id, both empty while nobody can see
+    // them. Again and again with another spot, they walk there. False when they can't go: a player's quest needs them, or they follow one
+    bool Visit(const std::string& acKey, const std::string& acName, const std::string& acCell, const std::string& acWorld, const glm::vec3& acPosition, float aTurn) noexcept;
+    void EndVisit(const std::string& acKey, bool aIsStaying = false) noexcept; // or they go on from where they are, with a player
+    [[nodiscard]] static bool CanVisit() noexcept;
+    // "play" and a movement, or "quiet": they stop in the middle of a sentence. aTo: whom they turn to
+    void Gesture(entt::entity aNpc, const std::string& acAction, uint32_t aTo) noexcept;
 
   protected:
     void OnTalk(const PacketEvent<RequestNpcTalk>& acMessage) noexcept;
@@ -83,14 +90,14 @@ struct NpcTalkService
     {
         uint32_t Id{};
         uint32_t Next{};
-        std::string Data;
+        std::vector<int16_t> Samples; // everything so far
         std::string Names;
         bool IsBusy{}; // being written out
     };
 
     static void Ask(std::shared_ptr<Inbox> apInbox, Talk aTalk, uint16_t aPort, std::string aBody) noexcept;
 
-    static void Hear(std::shared_ptr<Inbox> apInbox, Spoken aSpoken, uint16_t aPort, std::string aData, std::string aNames) noexcept;
+    static void Hear(std::shared_ptr<Inbox> apInbox, Spoken aSpoken, uint16_t aPort, std::vector<int16_t> aSamples, std::string aQuery) noexcept;
 
     [[nodiscard]] std::string StandingWith(entt::entity aNpc, const Player* apSpeaker) const noexcept;
 
@@ -118,6 +125,11 @@ struct NpcTalkService
         bool IsBack{};
         bool HasTold{};
         std::chrono::steady_clock::time_point Leaves{};
+        bool IsVisit{};
+        bool HasMoved{};         // since the players were told
+        std::string Cell, World; // where they can be seen
+        glm::vec3 Position{};
+        float Turn{};
     };
     void Leave(const Talk& acTalk, uint32_t aHours) noexcept;
     void UpdateTrips() noexcept;
@@ -149,10 +161,22 @@ struct NpcTalkService
     void SendVoice(uint32_t aServerId, const std::string& acData) const noexcept;
 
     std::map<uint32_t, Chat> m_chats; // by the one who starts
+
+    // What they do when the player they talked with walks off
+    struct Bye
+    {
+        ConnectionId_t Player{};
+        std::string What;
+        std::chrono::steady_clock::time_point Since{};
+        bool WasClose{};
+    };
+    void UpdateByes() noexcept;
+    std::map<uint32_t, Bye> m_byes;
+    std::chrono::steady_clock::time_point m_nextByes{};
     std::chrono::steady_clock::time_point m_nextDaily{}, m_nextChat{};
     std::map<uint32_t, std::chrono::steady_clock::time_point> m_startedAt; // who spoke to a player first, and when
 
-    std::map<ConnectionId_t, std::chrono::steady_clock::time_point> m_nextJoint, m_nextWatch;
+    std::map<ConnectionId_t, std::chrono::steady_clock::time_point> m_nextJoint, m_nextWatch, m_nextOdd;
 
     // People who died, by whom, and those who will because someone paid for it
     struct Strike

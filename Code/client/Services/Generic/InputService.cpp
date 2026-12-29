@@ -14,6 +14,8 @@
 #include <World.h>
 
 #include "Games/Skyrim/Interface/MenuControls.h"
+#include <Interface/UI.h>
+#include <Services/TransportService.h>
 
 static OverlayService* s_pOverlay = nullptr;
 static UINT s_currentACP = CP_ACP;
@@ -97,8 +99,13 @@ bool IsDisableKey(int aKey) noexcept
     return aKey == VK_ESCAPE;
 }
 
+static bool s_warTable = false; // the War Table is up (K)
+
 void SetUIActive(OverlayService& aOverlay, auto apRenderer, bool aActive)
 {
+    if (!aActive)
+        s_warTable = false;
+
     TiltedPhoques::DInputHook::Get().SetEnabled(aActive);
     aOverlay.SetActive(aActive);
 
@@ -111,6 +118,25 @@ void SetUIActive(OverlayService& aOverlay, auto apRenderer, bool aActive)
     // This is to disable the Windows cursor
     while (ShowCursor(FALSE) >= 0)
         ;
+}
+
+// Where a k is typed, or the game is busy with a screen of its own, K doesn't open the table
+static bool IsBusyForTheTable()
+{
+    static const BSFixedString s_menus[] = {"Console", "Dialogue Menu", "Loading Menu", "Main Menu", "RaceSex Menu", "InventoryMenu", "MagicMenu", "ContainerMenu", "BarterMenu", "GiftMenu", "MapMenu", "Journal Menu", "Book Menu", "Lockpicking Menu", "Sleep/Wait Menu", "StatsMenu", "TweenMenu", "FavoritesMenu", "Training Menu", "MessageBoxMenu", "Crafting Menu"};
+    UI* pUi = UI::Get();
+    return !pUi || std::any_of(std::begin(s_menus), std::end(s_menus), [&](const BSFixedString& acMenu) { return pUi->GetMenuOpen(acMenu); });
+}
+
+// The screen's own Close button (OverlayClient.cpp)
+void CloseWarTable() noexcept
+{
+    if (!s_warTable || !s_pOverlay)
+        return;
+    const auto pApp = s_pOverlay->GetOverlayApp();
+    const auto pClient = pApp ? pApp->GetClient() : nullptr;
+    if (const auto pRenderer = pClient ? pClient->GetOverlayRenderHandler() : nullptr)
+        SetUIActive(*s_pOverlay, pRenderer, false);
 }
 
 void ProcessKeyboard(uint16_t aKey, uint16_t aScanCode, cef_key_event_type_t aType, bool aE0, bool aE1)
@@ -190,6 +216,21 @@ void ProcessKeyboard(uint16_t aKey, uint16_t aScanCode, cef_key_event_type_t aTy
     const auto active = overlay.GetActive();
 
     spdlog::debug("ProcessKey, type: {}, key: {}, active: {}", aType, aKey, active);
+
+    // K: the War Table. In the chat and everywhere else a k stays a k
+    if (aKey == 'K' && aType != KEYEVENT_CHAR && overlay.GetInGame() && (active ? s_warTable : World::Get().GetTransport().IsConnected() && !IsBusyForTheTable()))
+    {
+        if (aType == KEYEVENT_KEYUP)
+        {
+            SetUIActive(overlay, pRenderer, !active);
+            if (!active)
+            {
+                s_warTable = true;
+                pApp->ExecuteAsync("warTableOpen");
+            }
+        }
+        return;
+    }
 
     if (aType != KEYEVENT_CHAR && (IsToggleKey(aKey) || (IsDisableKey(aKey) && active)))
     {

@@ -6,7 +6,6 @@
 #include <Events/PartyLeftEvent.h>
 #include <Events/UpdateEvent.h>
 
-#include <Services/BattleService.h>
 #include <Services/QuestService.h>
 #include <Services/OwnNature.h>
 #include <Services/ImguiService.h>
@@ -349,8 +348,6 @@ BSTEventResult QuestService::OnEvent(const TESTopicInfoEvent* apEvent, const Eve
 {
     spdlog::debug(
         "Dialogue line {:X} {}, speaker: {:X}", apEvent->uiTopicInfoFormID, apEvent->eType == 0 ? "begin" : "end", apEvent->pSpeakerRef ? apEvent->pSpeakerRef->formID : 0);
-    if (apEvent->eType == 0)
-        m_world.GetRunner().Queue([line = apEvent->uiTopicInfoFormID]() { BattleService::OnLine(line); });
     return BSTEventResult::kOk;
 }
 

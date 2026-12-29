@@ -11,6 +11,8 @@
 #include <glm/glm.hpp>
 #include <EncodingPch.h>
 #include <Structs/BattleGround.h>
+#include <Structs/BattleRoad.h>
+#include <Structs/BattleSide.h>
 #include <Structs/VoiceCodec.h>
 #include <BuildInfo.h>
 #include <ModPack.h>
@@ -174,7 +176,7 @@ struct Bot final : Client
         };
         for (const char* cpPlugin : kPlugins)
             cHas(cpPlugin);
-        if (IsRaid)
+        if (IsWar)
             cHas("TogetherBattles.esp");
         request.Level = 5;
         request.PlayerTime.TimeScale = 20.f;
@@ -192,6 +194,12 @@ struct Bot final : Client
         CharacterId.reset();
         Npcs.clear();
         Objects.clear();
+        if (IsWar) // the server starts again in the middle of it
+        {
+            std::erase_if(s_men, [&](const auto& acMan) { return acMan.second.Owner == PlayerId; });
+            m_townsmen.clear();
+            m_coming.clear();
+        }
         Areas.clear();
         if (!Leaving && aReason != kAborted)
         {
@@ -224,7 +232,7 @@ struct Bot final : Client
             if (!Holder)
                 Problem(Account.Name + ": asked to save the world without holding it");
             Upload.clear();
-            if (!IsRaid && Roll(8) == 0)
+            if (!IsWar && Roll(8) == 0)
             {
                 Count("save requests not answered");
                 break;
@@ -260,7 +268,7 @@ struct Bot final : Client
                 Npcs.push_back({response.ServerId, response.OwnershipEpoch});
             Assigned[response.Cookie] = {response.ServerId, response.OwnershipEpoch};
             Count("characters assigned");
-            if (IsRaid)
+            if (IsWar)
                 OnFighter(response);
             break;
         }
@@ -273,7 +281,9 @@ struct Bot final : Client
         case kNotifySpawnEnemies:
             if (static_cast<NotifySpawnEnemies*>(pMessage.get())->Tag.ModId == NotifySpawnEnemies::kBattleTag)
                 OnRaiders(*static_cast<NotifySpawnEnemies*>(pMessage.get()));
-            else if (!IsRaid)
+            else if (static_cast<NotifySpawnEnemies*>(pMessage.get())->Tag.ModId == NotifySpawnEnemies::kCaptiveTag)
+                OnCaptives(*static_cast<NotifySpawnEnemies*>(pMessage.get()));
+            else if (!IsWar)
                 OnSpawn(*static_cast<NotifySpawnEnemies*>(pMessage.get()));
             break;
         case kNotifyBattle: OnBattle(*static_cast<NotifyBattle*>(pMessage.get())); break;
@@ -369,6 +379,12 @@ struct Bot final : Client
             Others.erase(static_cast<NotifyRemoveCharacter*>(pMessage.get())->ServerId);
             Gone.insert(static_cast<NotifyRemoveCharacter*>(pMessage.get())->ServerId);
             // With the player who had them. What the others can't see any more is still in the game of its owner
+            if (const auto it = s_men.find(static_cast<NotifyRemoveCharacter*>(pMessage.get())->ServerId); IsWar && it != s_men.end() && it->second.Owner == PlayerId)
+            {
+                Count(it->second.IsDead ? "bodies the server took back" : "soldiers the server took back");
+                s_men.erase(it);
+                break;
+            }
             if (const auto it = s_men.find(static_cast<NotifyRemoveCharacter*>(pMessage.get())->ServerId); it != s_men.end() && it->second.Owner != PlayerId && s_offline.contains(it->second.Owner))
             {
                 Count("fighters gone with their player");
@@ -564,10 +580,21 @@ struct Bot final : Client
         glm::vec3 At{};
         int32_t Health{};
         size_t Goal{};
-        bool IsDead{}, IsInside{}, IsGarrison{}, IsOld{}; // old: from the battle before
+        bool IsDead{}, IsInside{};
+        bool IsCaptive{}; // gave up, or was one from the start
+        bool IsGarrison{}, IsMarcher{}, IsFriend{}; // stands guard in a city that was taken, came on foot, is on the players' side
         Clock::time_point DiedAt{};
+
+        [[nodiscard]] static bool IsPatrol(const NotifyBattle& acBattle, uint32_t aId)
+        {
+            return std::any_of(acBattle.Armies.begin(), acBattle.Armies.end(), [&](const auto& acArmy) { return std::find(acArmy.Members.begin(), acArmy.Members.end(), aId) != acArmy.Members.end(); });
+        }
     };
-    static inline bool IsRaid = false, IsAttack = false, IsIdle = false;
+    static inline bool IsWar = false;
+    static inline bool IsAway = false; // nobody's game has the city's people
+    static inline bool IsStaying = false; // and nobody goes in to help
+    static inline float s_pace = 110.f; // of an army, units a second
+    static inline uint32_t s_toKill = 0; // on the road
     static inline size_t s_city = 0;
     static const BattleGround& Ground() { return BattleGround::All()[s_city]; }
     static inline uint32_t s_world = 0x3C;
@@ -639,14 +666,24 @@ struct Bot final : Client
             for (uint32_t i = 0; i < std::min(member.Count, 6u); ++i)
             {
                 Man man{};
-                man.Which = acSpawn.Tag.BaseId ? Man::kGuard : Man::kRaider;
-                man.IsGarrison = Battle.State != 1 && Battle.State != 2;
+                const auto cWho = BattleSide::WhoIs(member.BaseId.BaseId);
+                if (!cWho || cWho->Side >= BattleSide::All().size())
+                    Problem("a soldier nobody knows: " + std::to_string(member.BaseId.BaseId));
+                man.Which = acSpawn.Tag.BaseId & 1 ? Man::kGuard : Man::kRaider;
+                man.IsMarcher = acSpawn.Tag.BaseId >= 1u << 11;
+                man.IsFriend = cWho && cWho->Is == BattleSide::kFriend;
+                man.IsGarrison = !man.IsMarcher && cWho && cWho->Is == BattleSide::kHolder;
+                s_counts[(cWho ? std::string(BattleSide::All()[cWho->Side].cpKey) + " " : std::string()) + (!cWho ? "?" : cWho->Is == BattleSide::kRaider ? "raiders" : cWho->Is == BattleSide::kFriend ? "friends" : cWho->Is == BattleSide::kHolder ? "holders" : "foes")]++;
+                if (cWho && cWho->Kind >= BattleSide::kCaptain)
+                    s_counts[cWho->Kind == BattleSide::kLord ? "lords" : BattleSide::IsCaptain(cWho->Kind) ? "captains" : (cWho->Kind & ~BattleSide::kBetter) >= BattleSide::kElite ? "elites" : "better armor"]++;
                 man.At = cAt + glm::vec3(static_cast<float>(Roll(600)) - 300.f, static_cast<float>(Roll(600)) - 300.f, 0.f);
-                man.Health = man.Which == Man::kGuard && !IsAttack ? 290 : IsAttack && man.Which == Man::kRaider ? 150 : 80;
+                man.Health = 170;
                 Assign(man, GameId(0xFFFFFFFF, 0x800 + Roll(1000000)), member.BaseId, acSpawn.WorldSpaceId, GameId(0, 0x1000), acSpawn.Tag);
             }
         }
-        if (acSpawn.Tag.BaseId == 0)
+        if (acSpawn.Tag.BaseId >= 1u << 11)
+            s_counts["on the road, asked for"] += count;
+        else if (!(acSpawn.Tag.BaseId & 1))
         {
             if (s_firstRaider == Clock::time_point{})
                 s_firstRaider = Clock::now();
@@ -662,8 +699,37 @@ struct Bot final : Client
             Problem("fighters in a world nobody is in");
     }
 
+    // Those who gave up before, at work or in the jail
+    void OnCaptives(const NotifySpawnEnemies& acSpawn)
+    {
+        for (const auto& member : acSpawn.Members)
+        {
+            const auto cWho = BattleSide::WhoIs(member.BaseId.BaseId);
+            if (!cWho || cWho->Is != BattleSide::kPrisoner || member.Count != 1)
+                Problem("an odd captive: " + std::to_string(member.BaseId.BaseId));
+            Man man{};
+            man.Which = Man::kGuard;
+            man.IsCaptive = true;
+            man.IsGarrison = true; // not let go by itself
+            man.Health = 170;
+            man.At = {acSpawn.Position.x, acSpawn.Position.y, acSpawn.Position.z};
+            Count("captives asked for");
+            Assign(man, GameId(0xFFFFFFFF, 0x800 + Roll(1000000)), member.BaseId, acSpawn.WorldSpaceId, GameId(0, 0x1000), acSpawn.Tag);
+        }
+    }
     void OnBattle(const NotifyBattle& acBattle)
     {
+        for (const auto& captive : acBattle.Captives)
+        {
+            const auto it = s_men.find(captive.Id);
+            if (it == s_men.end())
+                continue;
+            if (!it->second.IsCaptive)
+                Count("soldiers who gave up");
+            it->second.IsCaptive = true;
+            if (!captive.Kneels && !std::exchange(it->second.IsGarrison, true))
+                Count("of them captives after the battle");
+        }
         const bool cIsNew = acBattle.State != Battle.State;
         const auto cNow = Clock::now();
         if (acBattle.State == 1 || acBattle.State == 2) // told every second
@@ -687,7 +753,7 @@ struct Bot final : Client
         const BattleGround& ground = Ground();
         const bool cIsOn = Battle.State == 1 || Battle.State == 2;
         // The people of the city, at home
-        if (m_townsmen.empty())
+        if (m_townsmen.empty() && !IsAway)
         {
             m_townsmen.resize(ground.People.size());
             for (size_t i = 0; i < ground.People.size(); ++i)
@@ -707,15 +773,14 @@ struct Bot final : Client
             NextFrames = Clock::now() + 5s;
             const auto cStanding = std::count_if(s_men.begin(), s_men.end(), [](const auto& acMan) { return !acMan.second.IsDead && !acMan.second.IsInside; });
             RequestBattle frames{};
-            frames.What = RequestBattle::kFrames;
             frames.City = static_cast<uint8_t>(s_city);
-            frames.Kind = static_cast<uint8_t>(std::min<int64_t>(60, (IsSlow ? 1900 : 4200) / std::max<int64_t>(cStanding, 1)));
+            frames.Frames = static_cast<uint8_t>(std::min<int64_t>(60, (IsSlow ? 1900 : 4200) / std::max<int64_t>(cStanding, 1)));
             frames.CityWorld = GameId(0, s_world);
             SendMessage(frames);
         }
         // Around the market and the gate
-        Walk(m_me, m_to, IsIdle ? 0.f : 180.f);
-        if (Away(m_me, m_to) < 10.f)
+        Walk(m_me, m_to, cIsOn ? 180.f : 0.f);
+        if (Away(m_me, m_to) < 10.f && cIsOn && !IsStaying)
             m_to = ToVec(ground.Goals[Roll(static_cast<uint32_t>(ground.Goals.size()))]);
         X = m_me.x;
         Y = m_me.y;
@@ -740,7 +805,7 @@ struct Bot final : Client
         std::vector<uint32_t> done;
         for (auto& [id, man] : s_men)
         {
-            if (man.Which == (IsAttack ? Man::kGuard : Man::kRaider) && !man.IsDead && Away(man.At, m_me) < nearest)
+            if (man.Which == (AreWeAttacking() ? Man::kGuard : Man::kRaider) && !man.IsFriend && !man.IsDead && !man.IsCaptive && Away(man.At, m_me) < nearest)
             {
                 nearest = Away(man.At, m_me);
                 pVictim = &man;
@@ -751,7 +816,7 @@ struct Bot final : Client
             {
                 man.IsDead = true;
                 man.DiedAt = cNow;
-                s_killed[man.Which] += !man.IsOld;
+                ++s_killed[man.Which];
                 RequestDeathStateChange death{};
                 death.Id = id;
                 death.OwnershipEpoch = EpochOf(id);
@@ -759,10 +824,25 @@ struct Bot final : Client
                 SendMessage(death);
                 Count("kills sent");
             }
+            if (man.IsCaptive && !man.IsDead)
+            {
+                cAdd(id, man.At, false);
+                continue;
+            }
+            const BattleRoad* pRoad = man.IsMarcher && !man.IsDead && (!cIsOn || man.IsPatrol(Battle, id)) ? RoadOf(id, man) : nullptr;
+            if (pRoad)
+            {
+                const double cWay = pRoad->Find(man.At.x, man.At.y, 0., pRoad->GetLength()) + s_pace / 2.f;
+                const auto cPlace = pRoad->At(cWay);
+                Walk(man.At, {cPlace.X, cPlace.Y, cPlace.Z}, s_pace * .55f);
+                man.At.z = cPlace.Z;
+                cAdd(id, man.At, false);
+                continue;
+            }
             if (man.IsDead || !cIsOn)
             {
                 // Bodies are cleared away after a while, and everybody else once it's over
-                if (man.Which != Man::kTownsman && (man.IsDead ? cNow - man.DiedAt > 20s : HasSeenEnd && !(man.IsGarrison && Battle.Holder)))
+                if (man.Which != Man::kTownsman && (man.IsDead ? cNow - man.DiedAt > 20s : HasSeenEnd && !man.IsGarrison && !man.IsMarcher))
                     done.push_back(id);
                 continue;
             }
@@ -786,13 +866,13 @@ struct Bot final : Client
             {
                 if (other.Which == Man::kTownsman && !Battle.CanChildrenDie && ground.People[other.Person].IsChild)
                     continue; // nobody goes for them
-                if (other.IsDead || other.IsInside || (other.Which == Man::kRaider) == (man.Which == Man::kRaider) || Away(other.At, man.At) >= away)
+                if (other.IsDead || other.IsInside || other.IsCaptive || (other.Which == Man::kRaider) == (man.Which == Man::kRaider) || Away(other.At, man.At) >= away)
                     continue;
                 away = Away(other.At, man.At);
                 pEnemy = &other;
             }
             if (pEnemy && away < 150.f)
-                pEnemy->Health -= static_cast<int32_t>((man.Which == Man::kGuard) != IsAttack ? 10 + Roll(12) : 4 + Roll(8));
+                pEnemy->Health -= static_cast<int32_t>(8 + Roll(12));
             else if (pEnemy)
                 Walk(man.At, pEnemy->At, 190.f);
             else if (man.Which == Man::kRaider)
@@ -809,7 +889,9 @@ struct Bot final : Client
             }
             cAdd(id, man.At, false);
         }
-        if (pVictim && cIsOn && !IsIdle && Roll(2))
+        if (pVictim && !cIsOn && s_killed[Man::kRaider] < s_toKill && Roll(2))
+            pVictim->Health = 0; // on the road
+        if (pVictim && cIsOn && Roll(2))
             pVictim->Health -= 60; // the player's own sword
         SendMessage(move);
         for (const uint32_t cId : done)
@@ -821,6 +903,19 @@ struct Bot final : Client
             s_men.erase(cId);
             Count("fighters let go");
         }
+    }
+
+    [[nodiscard]] bool AreWeAttacking() const { return Battle.AreWeAttacking; }
+    // Where somebody who came on foot walks along, as the server says
+    [[nodiscard]] const BattleRoad* RoadOf(uint32_t aId, const Man& acMan) const
+    {
+        for (const auto& army : Battle.Armies)
+        {
+            const bool cIsPatrol = army.Which >= NotifyBattle::Army::kPatrol;
+            if (cIsPatrol ? std::find(army.Members.begin(), army.Members.end(), aId) != army.Members.end() : !acMan.IsPatrol(Battle, aId) && (army.Which == NotifyBattle::Army::kFriends) == acMan.IsFriend)
+                return BattleRoad::Of(army.From, army.To);
+        }
+        return nullptr;
     }
 
     uint32_t EpochOf(uint32_t aId) const
@@ -2249,176 +2344,132 @@ int main(int argc, char** argv)
         std::printf("END riders, problems %u\n", s_problems);
         return s_problems ? 2 : 0;
     }
-    // TPBots <host:port> <players> <seconds> <seed> raid <closed or open> [argonians] [leave] [attack] [takeback [legion or whiterun]] [again]: a battle for Whiterun, or for Windhelm, from the Jarl to the reward.
-    // takeback: they let the city fall, wait until the others stand guard in it, and take it back
-    if (argc > 6 && std::string(argv[5]) == "raid")
+    // TPBots <host:port> <players> <seconds> <seed> war <city> <closed or open> <where they come from> <percent of the way the first one stands at> <kills on the way> [away] [leave] [hang or hangs]:
+    // hang: all games stand still for 90 s in the middle of it, hangs: only the last one
+    // the others stand in the city, or with "away" far from everything. The army itself comes from the server's window (/battle march)
+    if (argc > 10 && std::string(argv[5]) == "war")
     {
-        const auto cHasWord = [&](const char* acpWord) { return std::any_of(argv + 6, argv + argc, [&](const char* acpArg) { return std::string(acpArg) == acpWord; }); };
-        Bot::IsRaid = Bot::Resting = true;
-        Bot::IsAttack = cHasWord("attack");
-        const bool cIsTakenBack = cHasWord("takeback");
-        Bot::IsIdle = cIsTakenBack;
-        Bot::s_city = Bot::IsAttack;
-        bots.back()->IsSlow = true;
-        const BattleGround& ground = Bot::Ground();
+        const auto cHasWord = [&](const char* acpWord) { return std::any_of(argv + 11, argv + argc, [&](const char* acpArg) { return std::string(acpArg) == acpWord; }); };
+        Bot::IsWar = Bot::Resting = true;
+        Bot::IsAway = cHasWord("away");
+        Bot::IsStaying = cHasWord("stay");
         Bot::RealWorldSize = 0;
-        Bot::s_world = cHasWord("open") ? 0x3C : ground.WorldId;
+        Bot::s_city = BattleGround::Find(argv[6]);
+        if (Bot::s_city >= BattleGround::All().size())
+            return std::printf("there's no city called %s\n", argv[6]), 1;
+        const BattleGround& ground = Bot::Ground();
+        Bot::s_world = std::string(argv[7]) == "open" ? 0x3C : ground.WorldId;
+        const BattleRoad* pRoad = BattleRoad::Of(std::strtoul(argv[8], nullptr, 10), Bot::s_city);
+        if (!pRoad)
+            return std::printf("there's no road from there\n"), 1;
+        Bot::s_toKill = std::strtoul(argv[10], nullptr, 10);
+        const auto cMyPlace = pRoad->At(pRoad->GetLength() * std::strtod(argv[9], nullptr) / 100.);
+        bots.back()->IsSlow = true;
         for (auto& bot : bots)
         {
-            bot->m_me = bot->m_to = Bot::ToVec(ground.Goals[cIsTakenBack ? 1 : 1 + Roll(static_cast<uint32_t>(ground.Goals.size()) - 1)]);
+            const bool cIsFirst = bot == bots.front();
+            bot->m_me = bot->m_to = Bot::IsAway ? glm::vec3(20000.f, -80000.f, 0.f) : cIsFirst || Bot::IsStaying ? glm::vec3(cMyPlace.X, cMyPlace.Y, cMyPlace.Z) : Bot::ToVec(ground.Goals[1]);
             bot->X = bot->m_me.x;
             bot->Y = bot->m_me.y;
         }
-        bool hasAsked = false, hasLeft = !cHasWord("leave") || cPlayers < 2, isLast = !cHasWord("again");
-        auto lastTurn = Clock::now();
-        Clock::duration longestTurn{};
-        auto askedAt = Clock::now(), nextStep = askedAt, nextLine = askedAt, overAt = Clock::time_point{}, fellAt = overAt;
-        while (Clock::now() < cEnd && (overAt == Clock::time_point{} || Clock::now() - overAt < 40s))
+        bool hasLeft = !cHasWord("leave") || cPlayers < 2;
+        auto nextStep = Clock::now(), nextLine = nextStep, beganAt = Clock::time_point{}, overAt = beganAt;
+        uint32_t onTheWay = 0;
+        bool wasHung = false;
+        while (Clock::now() < cEnd && (overAt == Clock::time_point{} || Clock::now() - overAt < 90s)) // long enough to see who stands guard afterwards
         {
             const auto cNow = Clock::now();
-            longestTurn = std::max(longestTurn, cNow - lastTurn);
-            lastTurn = cNow;
-            bool isReady = true;
+            const auto cSince = beganAt == Clock::time_point{} ? 0s : std::chrono::duration_cast<std::chrono::seconds>(cNow - beganAt);
+            const bool cHangs = (cHasWord("hang") || cHasWord("hangs")) && cSince >= 60s && cSince < 150s;
+            const auto cIsHung = [&](const auto& acBot) { return cHangs && (cHasWord("hang") || acBot == bots.back()); };
+            if (!wasHung && cHangs)
+                std::printf("HANGS now, %u raiders left\n", bots.front()->Battle.AttackersLeft);
+            if (wasHung && !cHangs)
+                std::printf("GOES ON, %u raiders left\n", bots.front()->Battle.AttackersLeft);
+            wasHung = cHangs;
             for (auto& bot : bots)
             {
-                bot->Tick();
-                isReady &= bot->InWorld && bot->Online && cNow - bot->InWorldAt > 6s;
+                if (!cIsHung(bot))
+                    bot->Tick();
             }
             if (cNow >= nextStep)
             {
                 nextStep = cNow + 500ms;
                 for (auto& bot : bots)
                 {
-                    if (bot->InWorld && bot->Online)
+                    if (bot->InWorld && bot->Online && !cIsHung(bot))
                         bot->Fight();
                 }
             }
-            Bot& first = *bots.front();
-            if (isReady && !hasAsked)
-            {
-                hasAsked = true;
-                askedAt = cNow;
-                RequestBattle ask{};
-                ask.What = Bot::IsAttack ? RequestBattle::kAttack : RequestBattle::kDefend;
-                ask.City = Bot::IsAttack;
-                ask.Kind = cHasWord("argonians") ? NotifyBattle::kArgonians : NotifyBattle::kImperials;
-                ask.CityWorld = GameId(0, Bot::s_world);
-                first.SendMessage(ask);
-                bots.back()->SendMessage(ask); // both at once: only one battle
-            }
-            // The city is theirs. Once they stand guard in it, back to the Jarl
-            if (Bot::IsIdle && first.HasSeenEnd && bots.back()->HasSeenEnd && cNow - fellAt > 200s)
-            {
-                if (fellAt == Clock::time_point{})
-                {
-                    fellAt = cNow;
-                    if (first.Battle.State != 4 || first.Battle.Holder != first.Battle.Kind + 1)
-                        Problem("the city should be theirs now: state " + std::to_string(first.Battle.State) + ", held by " + std::to_string(first.Battle.Holder));
-                }
-                else
-                {
-                    const auto cGuards = std::count_if(Bot::s_men.begin(), Bot::s_men.end(), [](const auto& acMan) { return acMan.second.IsGarrison && !acMan.second.IsDead; });
-                    std::printf("%zd stand guard in the city\n", static_cast<ptrdiff_t>(cGuards));
-                    if (cGuards < 10 || cGuards > 16)
-                        Problem("that's not a garrison");
-                    if (std::any_of(Bot::s_men.begin(), Bot::s_men.end(), [](const auto& acMan) { return acMan.second.Which != Bot::Man::kTownsman && !acMan.second.IsGarrison; }))
-                        Problem("some of the raid are still there");
-                    Bot::IsIdle = false;
-                    Bot::IsAttack = true;
-                    std::fill(std::begin(Bot::s_killed), std::end(Bot::s_killed), 0u);
-                    RequestBattle ask{};
-                    ask.What = RequestBattle::kDefend;
-                    ask.CityWorld = GameId(0, Bot::s_world);
-                    first.SendMessage(ask); // nobody can defend it now
-                    ask.What = RequestBattle::kAttack;
-                    ask.Kind = cHasWord("legion") ? NotifyBattle::kImperials : cHasWord("whiterun") ? NotifyBattle::kWhiterun : NotifyBattle::kStormcloaks;
-                    first.SendMessage(ask);
-                    first.HasSeenEnd = bots.back()->HasSeenEnd = false;
-                    askedAt = cNow;
-                }
-            }
+            Bot& last = *bots.back();
+            const Bot& sees = last.Battle.State || !bots.front()->Battle.State ? last : *bots.front();
+            const bool cIsOn = sees.Battle.State == 1 || sees.Battle.State == 2;
+            if (cIsOn && beganAt == Clock::time_point{})
+                beganAt = cNow;
+            if (beganAt == Clock::time_point{})
+                onTheWay = Bot::s_killed[0];
+            if (overAt == Clock::time_point{} && sees.HasSeenEnd)
+                overAt = cNow;
             // The game of the last one closes in the middle of it, with everybody it had
-            if (hasAsked && !hasLeft && cNow - askedAt > 75s)
+            if (!hasLeft && beganAt != Clock::time_point{} && cNow - beganAt > 60s)
             {
                 hasLeft = true;
-                std::printf("%s leaves\n", bots.back()->Account.Name.c_str());
-                Bot::s_offline.insert(bots.back()->PlayerId);
-                bots.back()->Leaving = true;
-                bots.back()->Close();
-                bots.back()->m_townsmen.clear();
-                bots.back()->m_coming.clear();
-                bots.back()->NextConnect = cNow + 40s;
+                std::printf("%s leaves\n", last.Account.Name.c_str());
+                Bot::s_offline.insert(last.PlayerId);
+                last.Leaving = true;
+                last.Close();
+                last.m_townsmen.clear();
+                last.m_coming.clear();
+                last.NextConnect = cNow + 40s;
             }
-            // The next one right away, before the field is clear
-            if (!isLast && first.HasSeenEnd && bots.back()->HasSeenEnd && !Bot::IsIdle && cNow - askedAt > 5s)
-            {
-                isLast = true;
-                size_t bodies = 0;
-                for (auto& [id, man] : Bot::s_men)
-                {
-                    man.IsOld = man.Which != Bot::Man::kTownsman;
-                    bodies += man.IsOld && man.IsDead;
-                }
-                std::printf("The next raid, with %zu bodies of the last one\n", bodies);
-                std::fill(std::begin(Bot::s_killed), std::end(Bot::s_killed), 0u);
-                RequestBattle ask{};
-                ask.What = RequestBattle::kDefend;
-                ask.Kind = NotifyBattle::kArgonians;
-                ask.CityWorld = GameId(0, Bot::s_world);
-                first.SendMessage(ask);
-                first.HasSeenEnd = bots.back()->HasSeenEnd = false;
-                askedAt = cNow;
-            }
-            if (overAt == Clock::time_point{} && first.HasSeenEnd && !Bot::IsIdle && cNow - askedAt > 5s)
-                overAt = cNow;
-            if (cNow >= nextLine && hasAsked)
+            if (cNow >= nextLine)
             {
                 nextLine = cNow + 10s;
-                size_t standing[3]{}, bodies = 0, orphans = 0;
+                size_t walking = 0, standing[3]{}, garrison = 0, bodies = 0;
+                double least = 1e9, most = 0.;
                 for (const auto& [id, man] : Bot::s_men)
                 {
+                    garrison += !man.IsDead && man.IsGarrison;
                     ++(man.IsDead ? bodies : standing[man.Which]);
-                    orphans += std::none_of(bots.begin(), bots.end(), [&](const auto& apBot) { return apBot->Online && apBot->PlayerId == man.Owner; });
+                    if (man.IsDead || !man.IsMarcher || Bot::Man::IsPatrol(bots.front()->Battle, id))
+                        continue;
+                    ++walking;
+                    const double cWay = 100. * pRoad->Find(man.At.x, man.At.y, 0., pRoad->GetLength()) / pRoad->GetLength();
+                    least = std::min(least, cWay);
+                    most = std::max(most, cWay);
                 }
-                uint32_t fates[5]{};
-                for (const uint8_t cFate : first.Battle.People)
-                    ++fates[std::min<uint8_t>(cFate, 4)];
-                std::printf("%4lld s: state %u, raiders left %u (standing %zu, killed %u), guards left %u (standing %zu), people home %u running %u safe %u dead %u out %u, bodies %zu, nobody's %zu, from %u, top %u %%, held by %u, hosts", static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(cNow - askedAt).count()), first.Battle.State,
-                    first.Battle.AttackersLeft, standing[0], Bot::s_killed[0], first.Battle.DefendersLeft, standing[1], fates[0], fates[1], fates[2], fates[3], fates[4], bodies, orphans, first.Battle.From, first.Battle.Hold, first.Battle.Holder);
+                std::printf("%4lld s left: states", static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(cEnd - cNow).count()));
                 for (auto& bot : bots)
-                    std::printf(" %d", bot->Battle.IsHost);
-                const auto cMs = [](Clock::duration aTime) { return static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(aTime).count()); };
-                std::printf(", longest wait for the server %lld ms, in here %lld ms\n", cMs(Bot::s_longestWait), cMs(longestTurn));
-                Bot::s_longestWait = longestTurn = {};
+                    std::printf(" %u%s", bot->Battle.State, bot->Online ? "" : "(offline)");
+                std::printf(", around the first one");
+                for (const auto& army : bots.front()->Battle.Armies)
+                    std::printf(" %s%s %u from %u to %u", BattleSide::All()[army.Side].cpKey, army.Which >= NotifyBattle::Army::kPatrol ? "' patrol" : "", army.Count, army.From, army.To);
+                std::printf(", on foot %zu between %.1f and %.1f %%, attackers %u of %u, defenders %u of %u, hold %u %%, raiders %zu guards %zu of them %zu garrison, bodies %zu, killed %u raiders %u guards %u people, belongs to %u\n", walking, walking ? least : 0., most, sees.Battle.AttackersLeft, sees.Battle.Attackers,
+                    sees.Battle.DefendersLeft, sees.Battle.Defenders, sees.Battle.Hold, standing[0], standing[1], garrison, bodies, Bot::s_killed[0], Bot::s_killed[1], Bot::s_killed[2], Bot::s_city < sees.Battle.Owners.size() ? sees.Battle.Owners[Bot::s_city] : 255u);
             }
             std::fflush(stdout);
             std::this_thread::sleep_for(2ms);
         }
-        const NotifyBattle& end = bots.front()->Battle;
-        if (!bots.front()->HasSeenEnd)
-            Problem("the battle never ended");
-        if (cIsTakenBack && (end.State == 3) == (end.Holder != 0))
-            Problem("whose city is it? State " + std::to_string(end.State) + ", held by " + std::to_string(end.Holder));
+        const Bot& witness = bots.back()->HasSeenEnd ? *bots.back() : *bots.front();
+        const NotifyBattle& end = witness.Battle;
+        if (!Bot::IsAway)
+        {
+            if (!witness.HasSeenEnd)
+                Problem("the battle never ended");
+            else if (end.Attackers - end.AttackersLeft != Bot::s_killed[0] - onTheWay)
+                Problem("the server counted " + std::to_string(end.Attackers - end.AttackersLeft) + " dead raiders, there were " + std::to_string(Bot::s_killed[0] - onTheWay));
+            if (const auto cDead = static_cast<uint32_t>(std::count(end.People.begin(), end.People.end(), uint8_t{3})); witness.HasSeenEnd && cDead != Bot::s_killed[2])
+                Problem("the server counted " + std::to_string(cDead) + " dead people, there were " + std::to_string(Bot::s_killed[2]));
+        }
         for (auto& bot : bots)
         {
-            if (bot->Battle.State != end.State || bot->Battle.AttackersLeft != end.AttackersLeft || !(bot->Battle.People == end.People))
-                Problem(bot->Account.Name + " doesn't know the same about the battle");
+            if (bot->Battle.Relations.empty() && bot->Battle.Owners.size() != BattleGround::All().size())
+                Problem(bot->Account.Name + " doesn't know whose cities they are");
             std::printf("%s: gold %u, things received %u\n", bot->Account.Name.c_str(), bot->Battle.Gold, bot->Account.TradesGot);
         }
-        if (end.Attackers - end.AttackersLeft != Bot::s_killed[0])
-            Problem("the server counted " + std::to_string(end.Attackers - end.AttackersLeft) + " dead raiders, there were " + std::to_string(Bot::s_killed[0]));
-        if (end.Defenders - end.DefendersLeft != Bot::s_killed[1])
-            Problem("the server counted " + std::to_string(end.Defenders - end.DefendersLeft) + " dead defenders, there were " + std::to_string(Bot::s_killed[1]));
-        if (const auto cDead = static_cast<uint32_t>(std::count(end.People.begin(), end.People.end(), uint8_t{3})); cDead != Bot::s_killed[2])
-            Problem("the server counted " + std::to_string(cDead) + " dead people, there were " + std::to_string(Bot::s_killed[2]));
-        size_t left = 0;
-        for (const auto& [id, man] : Bot::s_men)
-            left += man.Which != Bot::Man::kTownsman;
-        if (left)
-            Problem(std::to_string(left) + " fighters are still there after it");
         if (Bot::s_most > 128)
             Problem("too many at once");
-        std::printf("END state %u, killed: %u raiders, %u guards, %u people; most at once %zu; problems %u\n", end.State, Bot::s_killed[0], Bot::s_killed[1], Bot::s_killed[2], Bot::s_most, s_problems);
+        std::printf("END state %u, %u came to the city, killed on the way %u, there %u raiders, %u guards, %u people; most at once %zu; problems %u\n", end.State, end.Attackers, onTheWay, Bot::s_killed[0] - onTheWay, Bot::s_killed[1], Bot::s_killed[2], Bot::s_most, s_problems);
         for (const auto& [name, count] : s_counts)
             std::printf("  %s: %u\n", name.c_str(), count);
         return s_problems ? 2 : 0;

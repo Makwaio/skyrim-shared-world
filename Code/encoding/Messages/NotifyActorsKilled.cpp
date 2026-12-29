@@ -16,6 +16,18 @@ void NotifyActorsKilled::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) co
         if (actor.HasBody)
             actor.Body.Serialize(aWriter);
         Serialization::WriteBool(aWriter, actor.Alive);
+        if (actor.Alive)
+        {
+            Serialization::WriteBool(aWriter, actor.IsHere);
+            Serialization::WriteBool(aWriter, actor.IsGone);
+        }
+        Serialization::WriteBool(aWriter, actor.HasPlace);
+        if (actor.HasPlace)
+        {
+            actor.Cell.Serialize(aWriter);
+            actor.World.Serialize(aWriter);
+            actor.Position.Serialize(aWriter);
+        }
     }
 }
 
@@ -34,6 +46,18 @@ void NotifyActorsKilled::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) 
         if (entry.HasBody)
             entry.Body.Deserialize(aReader);
         entry.Alive = Serialization::ReadBool(aReader);
+        if (entry.Alive)
+        {
+            entry.IsHere = Serialization::ReadBool(aReader);
+            entry.IsGone = Serialization::ReadBool(aReader);
+        }
+        entry.HasPlace = Serialization::ReadBool(aReader);
+        if (entry.HasPlace)
+        {
+            entry.Cell.Deserialize(aReader);
+            entry.World.Deserialize(aReader);
+            entry.Position.Deserialize(aReader);
+        }
         Actors.push_back(entry);
     }
 }

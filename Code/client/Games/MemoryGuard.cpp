@@ -51,6 +51,7 @@ struct Finding
     uint64_t Before;
     uint64_t After;
     const void* pCaller;
+    const char* pWhat; // only for something that was left out in time
     uint32_t Thread;
     void* Stack[kFrames];
     // Only for a reference
@@ -188,7 +189,7 @@ void Note(const Finding& acFinding) noexcept
     for (size_t i = 0; i < s_findingCount && !pSame; ++i)
     {
         Finding& other = s_findings[i];
-        if (other.IsTwice == acFinding.IsTwice && other.Size == acFinding.Size && other.pCaller == acFinding.pCaller && other.Word == acFinding.Word && std::equal(other.Stack, other.Stack + kSamePlace, acFinding.Stack))
+        if (other.IsTwice == acFinding.IsTwice && other.Size == acFinding.Size && other.pCaller == acFinding.pCaller && other.pWhat == acFinding.pWhat && other.Word == acFinding.Word && std::equal(other.Stack, other.Stack + kSamePlace, acFinding.Stack))
             pSame = &other;
     }
     if (pSame)
@@ -435,6 +436,27 @@ bool Free(void* apData, const void* apCaller) noexcept
     return true;
 }
 
+bool WasFreed(const void* apData) noexcept
+{
+    return s_isOn && apData && SeenAt(apData).load(std::memory_order_acquire) == apData;
+}
+
+void NoteUse(void* apData, const char* apWhat) noexcept
+{
+    if (!WasFreed(apData))
+        return;
+    Finding finding{};
+    finding.IsTwice = true;
+    finding.Count = 1;
+    finding.Size = static_cast<uint32_t>(mi_usable_size(apData));
+    std::memcpy(&finding.First, apData, sizeof(finding.First));
+    finding.pWhat = apWhat;
+    finding.Thread = GetCurrentThreadId();
+    TakeStack(finding.Stack);
+    Keep(apData); // whoever it is may come back with it
+    Note(finding);
+}
+
 void Close() noexcept
 {
     s_isClosing.store(true, std::memory_order_release);
@@ -463,7 +485,9 @@ std::string TakeFindings() noexcept
         const Finding& cFinding = s_new[i];
         if (cFinding.IsTwice)
         {
-            if (cFinding.FormId || cFinding.DeletedBy)
+            if (cFinding.pWhat)
+                text += fmt::format("already gone, left out ({}): {} bytes, starts with {}, thread {}, stack", cFinding.pWhat, cFinding.Size, Name(cFinding.First), cFinding.Thread);
+            else if (cFinding.FormId || cFinding.DeletedBy)
                 text += fmt::format("somebody still holds on to {:X}, which was deleted: {} bytes, thread {}, stack", cFinding.FormId, cFinding.Size, cFinding.Thread);
             else
                 text += fmt::format("freed twice: {} bytes, starts with {}, thread {}, stack", cFinding.Size, Name(cFinding.First), cFinding.Thread);
@@ -493,6 +517,17 @@ namespace
 using TSetPointLights = void(void* apConstants, uint8_t* apPass, void* apMatrix, int32_t aCount, int32_t aShadows, float aScale, int32_t aSpace);
 TSetPointLights* RealSetPointLights = nullptr;
 
+// Memory that was given back can hold anything by now
+bool IsGameObject(const void* apData) noexcept
+{
+    const auto cAddress = reinterpret_cast<uintptr_t>(apData);
+    if (cAddress < 0x10000 || cAddress >= 0x7FFFFFFF0000 || cAddress % 8 || MemoryGuard::WasFreed(apData))
+        return false;
+    static const uintptr_t s_base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+    const uintptr_t cTable = *static_cast<const uintptr_t*>(apData);
+    return cTable > s_base && cTable < s_base + 0x4000000;
+}
+
 void HookSetPointLights(void* apConstants, uint8_t* apPass, void* apMatrix, int32_t aCount, int32_t aShadows, float aScale, int32_t aSpace)
 {
     // Skyrim gets copies of what it reads: another thread can take the light away between a look at it here and the use of it there
@@ -511,7 +546,9 @@ void HookSetPointLights(void* apConstants, uint8_t* apPass, void* apMatrix, int3
     for (int32_t i = 0; pLights && i < aCount; ++i)
     {
         const uint8_t* pLight = pLights[i + 1];
-        void* pShine = pLight ? *reinterpret_cast<void* const volatile*>(pLight + 0x48) : nullptr;
+        void* pShine = IsGameObject(pLight) ? *reinterpret_cast<void* const volatile*>(pLight + 0x48) : nullptr;
+        if (!IsGameObject(pShine))
+            pShine = nullptr;
         if (pShine)
         {
             if (cIsCopied)

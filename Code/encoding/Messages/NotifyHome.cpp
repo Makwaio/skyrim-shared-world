@@ -6,7 +6,7 @@ using TiltedPhoques::Serialization;
 
 namespace
 {
-constexpr uint64_t kMost = 1024, kMostThings = 128;
+constexpr uint64_t kMost = 1024, kMostThings = 256;
 }
 
 void NotifyHome::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
@@ -25,6 +25,7 @@ void NotifyHome::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noex
         Things[i].Base.Serialize(aWriter);
         Things[i].At.Serialize(aWriter);
         Serialization::WriteVarInt(aWriter, Things[i].Turn);
+        Things[i].Room.Serialize(aWriter);
     }
 }
 
@@ -50,5 +51,6 @@ void NotifyHome::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
         thing.Base.Deserialize(aReader);
         thing.At.Deserialize(aReader);
         thing.Turn = static_cast<uint16_t>(Serialization::ReadVarInt(aReader));
+        thing.Room.Deserialize(aReader);
     }
 }

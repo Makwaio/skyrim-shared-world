@@ -17,6 +17,13 @@ struct QuestReward
         // An item a quest marks as its own (can't be dropped). A report says which of the quest's items it is (the alias id)
         // in Stage; from the server, Stage is how many of them the player should hold by now, and Count how many to add.
         kQuestItem = 3,
+        // Only from the server, the Dragonborn takes back what was stolen from him: a spell out of their head, a thing out of their bag
+        kUnlearn = 4,
+        kTakeBack = 5,
+        // Only from the server: he puts an enchantment into a piece they carry. Which one and for what stands in QuestName
+        kImbue = 6,
+        // Only from the server: a piece of theirs he worked on (dyed) comes back as fine as it was. Count is how fine, in hundredths
+        kFine = 7,
     };
 
     uint32_t Id{}; // the server's reward id (0 in a player's report)

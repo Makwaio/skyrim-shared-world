@@ -110,6 +110,19 @@ bool IsLeftToOthers(uint32_t aPlayerId, const GameId& acFormId) noexcept
     const auto it = s_handBacks.find({acFormId.ModId, acFormId.BaseId, aPlayerId});
     return it != s_handBacks.end() && std::chrono::steady_clock::now() < it->second.LeftUntil;
 }
+
+// People at the edge of what the leader's game has loaded walk out of it after a few steps, are lost there, go to the other game, step
+// back in and are claimed again (Olfina, four times in 25 s, 29/12). The game that has them closer keeps them until they come closer.
+constexpr int32_t kOutermost = GridCellCoords::m_gridsToLoad / 2;
+std::map<uint32_t, uint32_t> s_comesCloser; // Server id, the leader who wanted them
+
+// How many map squares from the middle of what this player's game has loaded, -1 indoors or in another world
+int32_t SquaresAway(const CellIdComponent& acOf, const CellIdComponent& acPlayer) noexcept
+{
+    if (acOf.IsInInteriorCell() || acOf.WorldSpaceId != acPlayer.WorldSpaceId)
+        return -1;
+    return std::max(std::abs(acOf.CenterCoords.X - acPlayer.CenterCoords.X), std::abs(acOf.CenterCoords.Y - acPlayer.CenterCoords.Y));
+}
 } // namespace
 namespace
 {
@@ -149,7 +162,9 @@ void CharacterService::Serialize(World& aRegistry, entt::entity aEntity, Charact
     apSpawnRequest->ChangeFlags = characterComponent.ChangeFlags;
     apSpawnRequest->FaceTints = characterComponent.FaceTints;
     apSpawnRequest->FactionsContent = characterComponent.FactionsContent;
-    apSpawnRequest->IsDead = characterComponent.IsDead();
+    // Brought back since: the game that brought them along only doesn't know yet, and nobody else may get a living one marked as dead
+    const auto* pReference = aRegistry.try_get<FormIdComponent>(aEntity);
+    apSpawnRequest->IsDead = characterComponent.IsDead() && !(pReference && aRegistry.GetWorldMemoryService().IsBroughtBack(pReference->Id));
     apSpawnRequest->IsPlayer = characterComponent.IsPlayer();
     apSpawnRequest->IsWeaponDrawn = characterComponent.IsWeaponDrawn();
     apSpawnRequest->IsPlayerSummon = characterComponent.IsPlayerSummon();
@@ -218,6 +233,7 @@ void CharacterService::OnUpdate(const UpdateEvent&) const noexcept
         return;
     s_nextLook = cNow + std::chrono::seconds(1);
     KeepRiders();
+    GiveCloserOnes();
     for (Player* pPlayer : m_world.GetPlayerManager())
     {
         if (pPlayer->IsPaused())
@@ -299,7 +315,8 @@ void CharacterService::OnAssignCharacterRequest(const PacketEvent<AssignCharacte
             auto& ownerComponent = view.get<OwnerComponent>(*itor);
             auto& characterComponent = view.get<CharacterComponent>(*itor);
             const bool isOwner = ownerComponent.GetOwner() == acMessage.pPlayer;
-            const bool transferToLeader = !isOwner && CanClaimOwnership(acMessage.pPlayer, *itor, ownerComponent.OwnershipEpoch, OwnershipTransferReason::LeaderAssignment);
+            const bool cComesAlong = !isOwner && ComesAlong(acMessage.pPlayer, *itor, message);
+            const bool transferToLeader = !isOwner && !cComesAlong && CanClaimOwnership(acMessage.pPlayer, *itor, ownerComponent.OwnershipEpoch, OwnershipTransferReason::LeaderAssignment);
 
             if (!characterComponent.LeveledNpcPickId && message.LeveledNpcPickId != GameId{})
             {
@@ -321,6 +338,8 @@ void CharacterService::OnAssignCharacterRequest(const PacketEvent<AssignCharacte
             // The assignment response establishes a remote component before the grant arrives.
             if (transferToLeader)
                 TransferOwnership(acMessage.pPlayer, *itor, OwnershipTransferReason::LeaderAssignment);
+            else if (cComesAlong)
+                BringAlong(acMessage.pPlayer, *itor);
 
             return;
         }
@@ -888,6 +907,9 @@ void CharacterService::CreateCharacter(const PacketEvent<AssignCharacterRequest>
     response.Owner = true;
     // Nobody was near it: the last ones to see it decide what and where it is, not this game
     response.Restored = m_world.GetWorldMemoryService().RecallNpc(acMessage.pPlayer, cEntity);
+    // How they sit there already. Not when they belong somewhere else and are put there now
+    if (!message.LatestAction.EventName.empty() && message.LatestAction.State1 >> 14 & 0xF && glm::distance(glm::vec3(message.Position.x, message.Position.y, message.Position.z), m_world.get<MovementComponent>(cEntity).Position) < 150.f)
+        m_world.get<AnimationComponent>(cEntity).ActionsReplayCache.AppendAll({message.LatestAction});
     PopulateAssignmentResponse(cEntity, response);
 
     pServer->Send(acMessage.pPlayer->GetConnectionId(), response);
@@ -1032,7 +1054,41 @@ bool CharacterService::CanClaimOwnership(Player* apPlayer, const entt::entity aE
     if (!pParty || std::find(pParty->Members.begin(), pParty->Members.end(), pCurrentOwner) == pParty->Members.end())
         return reject("the current owner is not in the party");
 
+    if (aReason == OwnershipTransferReason::LeaderClaim && !characterComponent.IsDragon())
+    {
+        const int32_t cHere = SquaresAway(cellIdComponent, apPlayer->GetCellComponent());
+        const int32_t cThere = SquaresAway(cellIdComponent, pCurrentOwner->GetCellComponent());
+        if (cHere >= kOutermost && cThere >= 0 && cThere < cHere)
+        {
+            s_comesCloser[serverId] = apPlayer->GetId();
+            return reject("the owner has them closer");
+        }
+    }
+
     return true;
+}
+
+// Once they are close to the leader too, that game gets them after all
+void CharacterService::GiveCloserOnes() const noexcept
+{
+    const auto view = m_world.view<OwnerComponent, CharacterComponent, CellIdComponent>();
+    std::erase_if(s_comesCloser, [&](const auto& acEntry)
+    {
+        const entt::entity cEntity = static_cast<entt::entity>(acEntry.first);
+        Player* const pLeader = m_world.GetPlayerManager().GetById(acEntry.second);
+        const auto it = view.find(cEntity);
+        if (!pLeader || it == view.end())
+            return true;
+        const auto& cOwner = view.get<OwnerComponent>(*it);
+        const int32_t cAway = SquaresAway(view.get<CellIdComponent>(*it), pLeader->GetCellComponent());
+        if (!cOwner.GetOwner() || cOwner.GetOwner() == pLeader || cAway < 0 || cAway > kOutermost) // out of sight: that game asks again
+            return true;
+        if (cAway >= kOutermost)
+            return false;
+        if (CanClaimOwnership(pLeader, cEntity, cOwner.OwnershipEpoch, OwnershipTransferReason::LeaderClaim))
+            TransferOwnership(pLeader, cEntity, OwnershipTransferReason::LeaderClaim);
+        return true;
+    });
 }
 
 bool CharacterService::TransferOwnership(Player* apPlayer, const entt::entity aEntity, const OwnershipTransferReason aReason, const bool aResetInvalidOwners) const noexcept
@@ -1073,6 +1129,7 @@ bool CharacterService::TransferOwnership(Player* apPlayer, const entt::entity aE
 
     ownerComponent.SetOwner(apPlayer);
     ownerComponent.OwnershipEpoch = newEpoch;
+    ownerComponent.Since = std::chrono::steady_clock::now();
     ownerComponent.CrimeSince = ownerComponent.CrimeUntil = {};
     if (aResetInvalidOwners)
         ownerComponent.InvalidOwners.clear();
@@ -1115,6 +1172,89 @@ void CharacterService::CorrectOwner(Player* apPlayer, const entt::entity aEntity
     if (!GameServer::Get()->SendToPlayersInRange(notify, aEntity, apPlayer))
         spdlog::error("Failed to broadcast the correction of actor {:X}", notify.ServerId);
     apPlayer->Send(notify);
+}
+
+void CharacterService::ForgetPose(const entt::entity aEntity) const noexcept
+{
+    if (auto* pAnimation = m_world.try_get<AnimationComponent>(aEntity))
+        pAnimation->ActionsReplayCache.ForgetPose();
+}
+
+// The way somebody sits or lies, for a game that shows them standing there
+bool CharacterService::PlayPose(Player* apPlayer, const entt::entity aEntity) const noexcept
+{
+    auto* pAnimation = m_world.try_get<AnimationComponent>(aEntity);
+    if (!pAnimation || !pAnimation->ActionsReplayCache.HasPose())
+        return false;
+    NotifyActionEvents notify;
+    auto& actions = notify.Actions[World::ToInteger(aEntity)];
+    for (auto action : pAnimation->ActionsReplayCache.FormRefinedReplayChain().Actions)
+    {
+        action.Tick = 0; // right away
+        actions.push_back(std::move(action));
+    }
+    apPlayer->Send(notify);
+    return true;
+}
+
+void CharacterService::SendOnceMore(Player* apPlayer, const entt::entity aEntity) const noexcept
+{
+    SendAgain(m_world, apPlayer, aEntity);
+}
+
+void CharacterService::PassOn(const entt::entity aEntity) const noexcept
+{
+    TransferToNextOwner(aEntity, OwnershipTransferReason::OwnerUnavailable);
+}
+
+// Their player's game has them in another place than the game that runs them: through a door with their player. From here on they are there.
+// Whoever was told to wait stays where they are in that game too, and isn't asked for.
+bool CharacterService::ComesAlong(Player* apPlayer, const entt::entity aEntity, const AssignCharacterRequest& acMessage) const noexcept
+{
+    const auto* pForm = m_world.try_get<FormIdComponent>(aEntity);
+    const auto* pCharacter = m_world.try_get<CharacterComponent>(aEntity);
+    auto* pCell = m_world.try_get<CellIdComponent>(aEntity);
+    auto* pMovement = m_world.try_get<MovementComponent>(aEntity);
+    if (!pForm || !pCharacter || !pCell || !pMovement || pCharacter->IsPlayer() || pCharacter->IsMount() || pCharacter->IsDead() || apPlayer->IsPaused())
+        return false;
+    if (!acMessage.CellId || m_world.GetWorldMemoryService().GetFollowed(pForm->Id) != apPlayer)
+        return false;
+    if (acMessage.WorldSpaceId ? pCell->WorldSpaceId == acMessage.WorldSpaceId : !pCell->WorldSpaceId && pCell->Cell == acMessage.CellId)
+        return false;
+    CellIdComponent there = *pCell;
+    there.Cell = acMessage.CellId;
+    there.WorldSpaceId = acMessage.WorldSpaceId;
+    there.CenterCoords = GridCellCoords::CalculateGridCellCoords(acMessage.Position);
+    if (!there.IsInRange(apPlayer->GetCellComponent(), false))
+        return false;
+    spdlog::info("{:X} comes along with {} to {:X} at {:.0f} {:.0f} {:.0f}", pForm->Id.BaseId, apPlayer->GetUsername().c_str(), acMessage.CellId.BaseId, acMessage.Position.x, acMessage.Position.y, acMessage.Position.z);
+    *pCell = there;
+    pMovement->Position = acMessage.Position;
+    return true;
+}
+
+void CharacterService::BringAlong(Player* apPlayer, const entt::entity aEntity) const noexcept
+{
+    if (!TransferOwnership(apPlayer, aEntity, OwnershipTransferReason::Follower))
+        return;
+    const auto& cCell = m_world.get<CellIdComponent>(aEntity);
+    NotifyActorTeleport teleport{};
+    teleport.FormId = m_world.get<FormIdComponent>(aEntity).Id;
+    teleport.WorldSpaceId = cCell.WorldSpaceId;
+    teleport.CellId = cCell.Cell;
+    teleport.Position = m_world.get<MovementComponent>(aEntity).Position;
+    NotifyRemoveCharacter remove{};
+    remove.ServerId = World::ToInteger(aEntity);
+    for (Player* pPlayer : m_world.GetPlayerManager())
+    {
+        if (pPlayer == apPlayer || !m_world.GetWorldStoreService().IsInWorld(pPlayer))
+            continue;
+        pPlayer->Send(teleport);
+        if (cCell.IsInRange(pPlayer->GetCellComponent(), false))
+            SendOnceMore(pPlayer, aEntity);
+        else
+            pPlayer->Send(remove);
+    }
 }
 
 void CharacterService::GiveFollower(Player* apPlayer, const entt::entity aEntity) const noexcept

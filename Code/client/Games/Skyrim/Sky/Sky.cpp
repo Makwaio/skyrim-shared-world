@@ -27,6 +27,14 @@ void Sky::ForceWeather(TESWeather* apWeather) noexcept
     TiltedPhoques::ThisCall(RealForceWeather, this, apWeather, true);
 }
 
+void Sky::ChangeWeather(TESWeather* apWeather, bool aHolds, bool aAtOnce) noexcept
+{
+    if (aAtOnce)
+        TiltedPhoques::ThisCall(RealForceWeather, this, apWeather, aHolds);
+    else
+        TiltedPhoques::ThisCall(RealSetWeather, this, apWeather, aHolds, false);
+}
+
 void Sky::ReleaseWeatherOverride() noexcept
 {
     TP_THIS_FUNCTION(TReleaseWeatherOverride, void, Sky);

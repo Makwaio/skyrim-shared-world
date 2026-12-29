@@ -18,6 +18,7 @@ namespace
 static RenderSystemD3D11* g_sRs = nullptr;
 static WNDPROC RealWndProc = nullptr;
 static RendererWindow* g_RenderWindow = nullptr;
+static Renderer* g_renderer = nullptr;
 
 static constexpr char kTogetherWindowName[]{"Skyrim Together"};
 
@@ -25,6 +26,11 @@ static constexpr char kTogetherWindowName[]{"Skyrim Together"};
 RendererWindow* GetMainWindow()
 {
     return g_RenderWindow;
+}
+
+Renderer* GetRenderer()
+{
+    return g_renderer;
 }
 
 bool RendererWindow::IsForeground()
@@ -59,6 +65,7 @@ void Hook_Renderer_Init(Renderer* self, BSGraphics::RendererInitOSData* aOSData,
     g_sRs = &World::Get().ctx().at<RenderSystemD3D11>();
     // This how the game does it too
     g_RenderWindow = &self->Data.RenderWindowA[0];
+    g_renderer = self;
 
     const BSGraphics::RendererData& renderer = self->Data;
 

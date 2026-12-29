@@ -12,6 +12,8 @@
 #include <cctype>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <sstream>
 #include <string_view>
 #include <vector>
@@ -183,6 +185,36 @@ void WorldStoreService::Give(const std::string& acLine) noexcept
         count = std::strtoll(words.back().c_str(), nullptr, 10);
         words.pop_back();
     }
+    // A thing of any plugin: "TogetherRuneDragon.esp|802 Rune Scimitar". Whoever isn't here gets it as soon as they come.
+    if (const auto cBar = words[1].find('|'); cBar != std::string::npos && cBar)
+    {
+        const std::string cId = words[1].substr(cBar + 1);
+        if (cId.size() > 6 || !IsAll(cId, &isxdigit) || count < 1 || count > kMostItems)
+        {
+            out->warn("For example: /give playername TogetherRuneDragon.esp|802 Rune Scimitar");
+            return;
+        }
+        std::string name;
+        for (size_t i = 2; i < words.size(); ++i)
+            name += (i > 2 ? " " : "") + words[i];
+        const std::string cOwner = AccountKey(String(words[0].c_str()));
+        std::error_code ec;
+        if (!std::filesystem::exists(PlayersDir() / (cOwner + ".account"), ec))
+        {
+            out->warn("There is no account \"{}\"", words[0]);
+            return;
+        }
+        std::ofstream(PlayersDir().parent_path() / "waiting-gifts.txt", std::ios::app | std::ios::binary) << cOwner << '\t' << words[1] << '\t' << count << '\t' << (name.empty() ? "gift" : name) << '\n';
+        out->info("{} {} for {}", count, name, cOwner);
+        for (Player* pPlayer : m_world.GetPlayerManager())
+        {
+            const auto it = m_accounts.find(pPlayer->GetConnectionId());
+            if (it != m_accounts.end() && AccountKey(it->second.Name) == cOwner)
+                SendGifts(pPlayer);
+        }
+        return;
+    }
+
     std::string text = words[1];
     for (size_t i = 2; i < words.size(); ++i)
         text += " " + words[i];
@@ -251,7 +283,7 @@ void WorldStoreService::Give(const std::string& acLine) noexcept
     }
 }
 
-void WorldStoreService::GiveOne(Player* apPlayer, const GameId& acForm, const std::string& acName, int32_t aCount) noexcept
+void WorldStoreService::GiveOne(Player* apPlayer, const GameId& acForm, const std::string& acName, int32_t aCount, uint8_t aKind) noexcept
 {
     const auto it = m_accounts.find(apPlayer->GetConnectionId());
     if (it == m_accounts.end() || !it->second.LoggedIn || !it->second.InWorld)
@@ -264,8 +296,11 @@ void WorldStoreService::GiveOne(Player* apPlayer, const GameId& acForm, const st
     gift.Form = acForm;
     gift.Count = aCount;
     gift.Name = acName;
+    gift.Kind = aKind;
+    if (aKind && aKind != QuestReward::kFine && std::any_of(m_gifts.begin(), m_gifts.end(), [&gift](const Gift& acGift) { return acGift.Owner == gift.Owner && acGift.Form == gift.Form && acGift.Kind == gift.Kind; }))
+        return; // on its way already
     m_gifts.push_back(gift);
-    LogWorldEvent(apPlayer, "give", gift.Form, std::to_string(aCount) + " " + acName);
+    LogWorldEvent(apPlayer, aKind == QuestReward::kUnlearn ? "unlearn" : aKind == QuestReward::kTakeBack ? "takeback" : aKind == QuestReward::kSpell ? "teach" : aKind == QuestReward::kImbue ? "imbue" : aKind == QuestReward::kFine ? "fine" : "give", gift.Form, std::to_string(aCount) + " " + acName);
     SendGifts(apPlayer);
 }
 
@@ -278,6 +313,51 @@ void WorldStoreService::SendGifts(Player* apPlayer) noexcept
     Account& account = it.value();
     const std::string cOwner = AccountKey(account.Name);
 
+    // What has been waiting for them
+    if (const auto cFile = PlayersDir().parent_path() / "waiting-gifts.txt"; std::filesystem::exists(cFile))
+    {
+        std::ifstream in(cFile, std::ios::binary);
+        std::string rest;
+        bool found = false;
+        for (std::string line; std::getline(in, line);)
+        {
+            if (!line.empty() && line.back() == '\r')
+                line.pop_back();
+            std::vector<std::string> parts;
+            std::istringstream split(line);
+            for (std::string part; std::getline(split, part, '\t');)
+                parts.push_back(std::move(part));
+            const auto cBar = parts.size() == 4 ? parts[1].find('|') : std::string::npos;
+            uint32_t modId = 0;
+            if (cBar == std::string::npos || parts[0] != cOwner || !WorldFiles::ModNameToId(m_world, parts[1].substr(0, cBar), modId))
+            {
+                if (!line.empty())
+                    rest += line + "\n";
+                continue;
+            }
+            if (!m_nextGiftId)
+                m_nextGiftId = kGiftBit | static_cast<uint32_t>(std::time(nullptr) & 0x7FFFFFFF);
+            Gift gift{};
+            gift.Id = m_nextGiftId++;
+            gift.Owner = cOwner;
+            gift.Form = GameId(modId, static_cast<uint32_t>(std::strtoul(parts[1].c_str() + cBar + 1, nullptr, 16)));
+            gift.Count = std::max(1, std::atoi(parts[2].c_str()));
+            gift.Name = parts[3];
+            // "/give <player> <plugin>|<id> teach" or "unlearn", for spells
+            if (gift.Name == "teach")
+                gift.Kind = QuestReward::kSpell;
+            else if (gift.Name == "unlearn")
+                gift.Kind = QuestReward::kUnlearn;
+            m_gifts.push_back(gift);
+            LogWorldEvent(apPlayer, "give", gift.Form, parts[2] + " " + parts[3]);
+            spdlog::get("ConOut")->info("Sending {} {} ({}) to {}", gift.Count, gift.Name, parts[1], cOwner);
+            found = true;
+        }
+        in.close();
+        if (found)
+            std::ofstream(cFile, std::ios::binary | std::ios::trunc) << rest;
+    }
+
     NotifyQuestRewards notify{};
     for (const auto& gift : m_gifts)
     {
@@ -285,7 +365,7 @@ void WorldStoreService::SendGifts(Player* apPlayer) noexcept
             continue;
         QuestReward reward{};
         reward.Id = gift.Id;
-        reward.RewardKind = QuestReward::kItem;
+        reward.RewardKind = gift.Kind;
         reward.Form = gift.Form;
         reward.Count = gift.Count;
         reward.QuestName = String(("gift: " + std::to_string(gift.Count) + " " + gift.Name).c_str());

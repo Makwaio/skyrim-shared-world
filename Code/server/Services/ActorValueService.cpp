@@ -5,11 +5,26 @@
 #include <Messages/RequestDeathStateChange.h>
 #include <Services/ActorValueService.h>
 #include <World.h>
+#include <Services/BattleService.h>
 #include <GameServer.h>
 #include <Messages/NotifyActorValueChanges.h>
 #include <Messages/NotifyActorMaxValueChanges.h>
 #include <Messages/NotifyHealthChangeBroadcast.h>
 #include <Messages/NotifyDeathStateChange.h>
+#include <Messages/NotifySpawnEnemies.h>
+
+namespace
+{
+// Whoever runs them may be too far away to see them, and still has to hear of it
+template <class T> void AlsoTellOwner(World& aWorld, const entt::entity aEntity, const T& acMessage, const Player* apSender) noexcept
+{
+    const auto* pOwner = aWorld.try_get<OwnerComponent>(aEntity);
+    const auto* pCell = aWorld.try_get<CellIdComponent>(aEntity);
+    Player* const pPlayer = pOwner ? pOwner->GetOwner() : nullptr;
+    if (pPlayer && pCell && pPlayer != apSender && !pCell->IsInRange(pPlayer->GetCellComponent(), false))
+        pPlayer->Send(acMessage);
+}
+} // namespace
 
 ActorValueService::ActorValueService(World& aWorld, entt::dispatcher& aDispatcher) noexcept
     : m_world(aWorld)
@@ -91,11 +106,16 @@ void ActorValueService::OnHealthChangeBroadcast(const PacketEvent<RequestHealthC
         actorValuesComponent.CurrentActorValues.ActorValuesList[24] = currentHealth > 0.f ? std::max(currentHealth + message.DeltaHealth, 1.f) : currentHealth; // Dying is told by the owner
     }
 
+    if (message.DeltaHealth < 0.f) // the Dragonborn hears of it when it's one of his
+        m_world.ctx().at<BattleService>().Hurt(static_cast<entt::entity>(message.Id));
+
     NotifyHealthChangeBroadcast notify;
     notify.Id = message.Id;
     notify.DeltaHealth = message.DeltaHealth;
 
     const entt::entity cEntity = static_cast<entt::entity>(message.Id);
+    if (m_world.valid(cEntity))
+        AlsoTellOwner(m_world, cEntity, notify, acMessage.pPlayer);
     if (!GameServer::Get()->SendToPlayersInRange(notify, cEntity, acMessage.pPlayer))
         spdlog::error("{}: SendToPlayersInRange failed", __FUNCTION__);
 }
@@ -108,10 +128,17 @@ void ActorValueService::OnDeathStateChange(const PacketEvent<RequestDeathStateCh
 
     const auto it = characterView.find(static_cast<entt::entity>(message.Id));
 
-    if (it == characterView.end() || !characterView.get<OwnerComponent>(*it).IsCurrentOwner(acMessage.pPlayer, message.OwnershipEpoch))
+    if (it == characterView.end())
         return;
 
+    const auto& ownerComponent = characterView.get<OwnerComponent>(*it);
     auto& characterComponent = characterView.get<CharacterComponent>(*it);
+    // Whoever kills a soldier of a battle is believed: the game that runs them may only find out much later. And nobody of them gets up
+    const bool cIsSoldier = characterComponent.SpawnTag.ModId == NotifySpawnEnemies::kBattleTag;
+    if (!ownerComponent.IsCurrentOwner(acMessage.pPlayer, message.OwnershipEpoch) && !(cIsSoldier && message.IsDead && !characterComponent.IsDead()))
+        return;
+    if (cIsSoldier && !message.IsDead)
+        return;
     // Up again. The next game to load it would otherwise get the health of the body, and have it fall over once more.
     if (!message.IsDead && characterComponent.IsDead())
     {
@@ -128,11 +155,12 @@ void ActorValueService::OnDeathStateChange(const PacketEvent<RequestDeathStateCh
     spdlog::debug("Updating death state {:x}:{}", message.Id, message.IsDead);
 
     NotifyDeathStateChange notify;
-    notify.OwnershipEpoch = message.OwnershipEpoch;
+    notify.OwnershipEpoch = ownerComponent.OwnershipEpoch;
     notify.Id = message.Id;
     notify.IsDead = message.IsDead;
 
     const entt::entity cEntity = static_cast<entt::entity>(message.Id);
+    AlsoTellOwner(m_world, cEntity, notify, acMessage.pPlayer);
     if (!GameServer::Get()->SendToPlayersInRange(notify, cEntity, acMessage.pPlayer))
         spdlog::error("{}: SendToPlayersInRange failed", __FUNCTION__);
 }

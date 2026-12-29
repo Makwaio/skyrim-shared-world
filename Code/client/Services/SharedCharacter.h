@@ -147,5 +147,11 @@ void ListQuestItems(Vector<QuestItem>& aOut) noexcept;
 [[nodiscard]] int32_t CountItem(uint32_t aFormId) noexcept;
 // Kind as QuestReward::Kind: 0 item, 1 spell, 2 shout
 bool GiveReward(uint8_t aKind, uint32_t aFormId, int32_t aCount) noexcept;
+// The Dragonborn enchants one such piece in the player's bag, see QuestReward::kImbue. Returns what to tell them.
+std::string Imbue(uint32_t aFormId, const std::string& acHow) noexcept;
+// Spells on their way out of the player's head, every update
+void UpdateUnlearning() noexcept;
+// Something is taken back from the player: everybody at this screen sees it
+void ShowTaken() noexcept;
 [[nodiscard]] bool IsMenuOpen(const char* acpName) noexcept;
 } // namespace SharedCharacter

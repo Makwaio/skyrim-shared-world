@@ -23,6 +23,7 @@
 #include <Forms/TESWorldSpace.h>
 #include <Forms/ActorValueInfo.h>
 #include <Forms/SpellItem.h>
+#include <Forms/EffectSetting.h>
 #include <Components/TESTexture.h>
 #include <Components.h>
 #include <Systems/FaceGenSystem.h>
@@ -32,7 +33,11 @@
 #include <Structs/GridCellCoords.h>
 
 #include <map>
+#include <mutex>
+#include <sstream>
 #include <unordered_set>
+
+void QueueMainLoopTask(std::function<void()> aTask) noexcept;
 
 namespace SharedCharacter
 {
@@ -1345,7 +1350,7 @@ void ApplyFollowers(const Data& acData) noexcept
                 pCurrent->SetPlayerTeammate(false);
                 if (slot == 0)
                 {
-                    CallNativeVoid("Actor", "AddToFaction", pCurrent, pDismissed);
+                    pCurrent->SetFactionRank(Cast<TESFaction>(pDismissed), 0);
                     CallNativeVoid("Actor", "RemoveFromFaction", pCurrent, pHireling);
                 }
                 CallNativeVoid("Actor", "EvaluatePackage", pCurrent);
@@ -1677,6 +1682,60 @@ int32_t CountItem(uint32_t aFormId) noexcept
     return count;
 }
 
+struct Unlearning
+{
+    uint32_t Form{};
+    int Tries{};
+    std::chrono::steady_clock::time_point Next{};
+};
+static std::vector<Unlearning> s_unlearning;
+static std::mutex s_unlearningLock; // the main thread puts them back
+
+void UpdateUnlearning() noexcept
+{
+    if (!CanCapture())
+        return;
+    const auto cNow = std::chrono::steady_clock::now();
+    std::vector<Unlearning> due;
+    {
+        std::lock_guard _(s_unlearningLock);
+        std::erase_if(s_unlearning, [&](const Unlearning& acOne) { return acOne.Next <= cNow && (due.push_back(acOne), true); });
+    }
+    for (auto& one : due)
+    {
+        ++one.Tries;
+        one.Next = cNow + std::chrono::seconds(1);
+        // Taking a spell away that is in a hand or being cast isn't safe next to the game's own update of the player
+        QueueMainLoopTask(
+            [one]()
+            {
+                Actor* pPlayer = PlayerCharacter::Get();
+                TESForm* pForm = TESForm::GetById(one.Form);
+                if (!pPlayer || !pForm)
+                    return;
+                bool isHeld = false;
+                for (int32_t hand : {0, 1})
+                {
+                    if (CallNative<TESForm*>("Actor", "GetEquippedSpell", nullptr, pPlayer, hand) != pForm)
+                        continue;
+                    if (!isHeld)
+                        CallNativeVoid("ObjectReference", "InterruptCast", static_cast<TESObjectREFR*>(pPlayer));
+                    isHeld = true;
+                    CallNativeVoid("Actor", "UnequipSpell", pPlayer, pForm, hand);
+                }
+                // The hand has to be free of it for a second before the spell itself goes
+                if (isHeld && one.Tries < 10)
+                {
+                    spdlog::info("Shared world: {:X} is still in a hand, it goes in a moment", one.Form);
+                    std::lock_guard _(s_unlearningLock);
+                    s_unlearning.push_back(one);
+                    return;
+                }
+                CallNative<bool>("Actor", "RemoveSpell", false, pPlayer, pForm);
+            });
+    }
+}
+
 bool GiveReward(uint8_t aKind, uint32_t aFormId, int32_t aCount) noexcept
 {
     PlayerCharacter* pPlayer = PlayerCharacter::Get();
@@ -1704,8 +1763,141 @@ bool GiveReward(uint8_t aKind, uint32_t aFormId, int32_t aCount) noexcept
             return true;
         CallNative<bool>("Actor", "AddShout", false, static_cast<Actor*>(pPlayer), pForm);
         return true;
+    case 4: // QuestReward::kUnlearn, the Dragonborn takes it out of their head
+    {
+        std::lock_guard _(s_unlearningLock);
+        s_unlearning.push_back({aFormId, 0, {}});
+        return true;
+    }
+    case 5: // QuestReward::kTakeBack, and what is his out of their bag
+        CallNativeVoid("ObjectReference", "RemoveItem", static_cast<TESObjectREFR*>(pPlayer), pForm, std::max(1, aCount), true, static_cast<TESObjectREFR*>(nullptr));
+        return true;
+    case 7: // QuestReward::kFine, a piece of theirs with its smithing still on it
+    {
+        Inventory::Entry piece{};
+        if (!World::Get().GetModSystem().GetServerModId(aFormId, piece.BaseId))
+            return false;
+        piece.Count = 1;
+        piece.ExtraHealth = static_cast<float>(std::clamp(aCount, 101, 2000)) / 100.f;
+        pPlayer->AddOrRemoveItem(piece);
+        return true;
+    }
     default: return false;
     }
+}
+
+std::string Imbue(uint32_t aFormId, const std::string& acHow) noexcept
+{
+    PlayerCharacter* pPlayer = PlayerCharacter::Get();
+    TESBoundObject* pObject = Cast<TESBoundObject>(TESForm::GetById(aFormId));
+    if (!pPlayer || !pObject || (pObject->formType != FormType::Armor && pObject->formType != FormType::Weapon))
+        return {};
+    const auto cSplit = [](const std::string& acText, char aBy)
+    {
+        std::vector<std::string> parts;
+        std::istringstream in(acText);
+        for (std::string part; std::getline(in, part, aBy);)
+            parts.push_back(part);
+        return parts;
+    };
+    const auto cBar = acHow.find('|');
+    const std::string cWords = cBar == std::string::npos ? std::string() : acHow.substr(cBar + 1);
+    const auto cPart = cSplit(acHow.substr(0, cBar), ';');
+    if (cPart.size() < 4)
+        return {};
+
+    ModSystem& modSystem = World::Get().GetModSystem();
+    Inventory::EnchantmentData enchantment{};
+    enchantment.IsWeapon = pObject->formType == FormType::Weapon;
+    if (enchantment.IsWeapon != (cPart[0] == "W"))
+        return {};
+    for (size_t i = 3; i < cPart.size() && enchantment.Effects.size() < 4; ++i)
+    {
+        const auto cValue = cSplit(cPart[i], ':');
+        const uint32_t cEffect = cValue.size() == 5 ? static_cast<uint32_t>(std::strtoul(cValue[0].c_str(), nullptr, 16)) : 0;
+        if (!cEffect || !Cast<EffectSetting>(TESForm::GetById(cEffect)))
+            return {};
+        Inventory::EffectItem effect{};
+        effect.Magnitude = std::strtof(cValue[1].c_str(), nullptr);
+        effect.Duration = std::atoi(cValue[2].c_str());
+        effect.Area = std::atoi(cValue[3].c_str());
+        effect.RawCost = std::strtof(cValue[4].c_str(), nullptr);
+        modSystem.GetServerModId(cEffect, effect.EffectId);
+        enchantment.Effects.push_back(effect);
+    }
+
+    // The best one of its kind that has nothing in it yet, the one they wear before the one in the bag
+    const Inventory cInventory = pPlayer->GetInventory([aFormId](TESForm& aForm) { return aForm.formID == aFormId; });
+    const Inventory::Entry* pBest = nullptr;
+    for (const auto& entry : cInventory.Entries)
+    {
+        if (entry.Count <= 0 || entry.ExtraEnchantId || entry.IsQuestItem)
+            continue;
+        if (!pBest || entry.ExtraHealth > pBest->ExtraHealth || (entry.ExtraHealth == pBest->ExtraHealth && entry.IsWorn() && !pBest->IsWorn()))
+            pBest = &entry;
+    }
+    if (!pBest)
+        return "The Dragonborn wanted to enchant something for you, but you don't have it with you any more.";
+
+    std::vector<std::pair<TESForm*, int32_t>> costs;
+    TESBoundObject* pGem = nullptr;
+    Inventory::Entry gem{};
+    for (const auto& cOne : cSplit(cPart[2], ','))
+    {
+        const auto cColon = cOne.find(':');
+        if (cColon == std::string::npos)
+            continue;
+        const uint32_t cForm = static_cast<uint32_t>(std::strtoul(cOne.c_str(), nullptr, 16));
+        const int32_t cCount = std::max(1, std::atoi(cOne.c_str() + cColon + 1));
+        TESForm* pCost = TESForm::GetById(cForm);
+        if (pCost && cForm == 0x2E4FF && CountItem(cForm) < cCount) // a grand soul gem somebody filled in a fight is still an empty one, with a soul in it
+        {
+            const Inventory cGems = pPlayer->GetInventory([](TESForm& aForm) { return aForm.formID == 0x2E4FC; });
+            const auto cFull = std::find_if(cGems.Entries.begin(), cGems.Entries.end(), [](const Inventory::Entry& acGem) { return acGem.Count > 0 && acGem.ExtraSoulLevel == 5; });
+            if (cCount == 1 && cFull != cGems.Entries.end())
+            {
+                pGem = Cast<TESBoundObject>(TESForm::GetById(0x2E4FC));
+                gem = *cFull;
+                continue;
+            }
+        }
+        if (!pCost || cForm == aFormId || CountItem(cForm) < cCount)
+            return "The Dragonborn can't enchant it yet: you don't have with you what you agreed on.";
+        costs.emplace_back(pCost, cCount);
+    }
+
+    Inventory::Entry piece = *pBest;
+    piece.Count = 1;
+    ExtraDataList* pExtra = piece.ContainsExtraData() ? pPlayer->FindExtraData(pObject, piece) : nullptr;
+    if (piece.ContainsExtraData() && !pExtra)
+        return {};
+    for (const auto& [pCost, cCount] : costs)
+        CallNativeVoid("ObjectReference", "RemoveItem", static_cast<TESObjectREFR*>(pPlayer), pCost, cCount, false, static_cast<TESObjectREFR*>(nullptr));
+    if (pGem)
+        pPlayer->RemoveItem(pGem, 1, ITEM_REMOVE_REASON::kRemove, pPlayer->FindExtraData(pGem, gem), nullptr);
+    pPlayer->RemoveItem(pObject, 1, ITEM_REMOVE_REASON::kRemove, pExtra, nullptr);
+    piece.ExtraEnchantId = GameId(0xFFFFFFFF, 1); // made here, out of what's in EnchantData
+    piece.EnchantData = enchantment;
+    if (enchantment.IsWeapon)
+    {
+        piece.ExtraEnchantCharge = static_cast<uint16_t>(std::clamp(std::atoi(cPart[1].c_str()), 1, 10000));
+        piece.ExtraCharge = piece.ExtraEnchantCharge;
+    }
+    pPlayer->AddOrRemoveItem(piece);
+    spdlog::info("Shared world: the Dragonborn enchanted {:X} ({})", aFormId, acHow);
+    return cWords;
+}
+
+// The light that goes out of a slain dragon, this time out of the player
+void ShowTaken() noexcept
+{
+    PlayerCharacter* pPlayer = PlayerCharacter::Get();
+    TESForm* pShader = TESForm::GetById(0x91870);
+    TESForm* pFlash = TESForm::GetById(0x280BE);
+    if (pPlayer && pShader)
+        CallNativeVoid("EffectShader", "Play", pShader, static_cast<TESObjectREFR*>(pPlayer), 6.f);
+    if (pFlash)
+        CallNativeVoid("ImageSpaceModifier", "Apply", pFlash, 1.f);
 }
 
 bool IsMenuOpen(const char* acpName) noexcept

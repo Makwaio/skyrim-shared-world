@@ -1,5 +1,6 @@
 #include <TiltedOnlinePCH.h>
 
+#include <Services/BattleBoard.h>
 #include <Services/ImguiService.h>
 #include <Systems/RenderSystemD3D11.h>
 #include <d3d11.h>
@@ -36,6 +37,11 @@ void ImguiService::Create(RenderSystemD3D11* apRenderSystem, HWND aHwnd)
     std::error_code ec;
     if (constexpr auto cpFile = "C:\\Windows\\Fonts\\georgia.ttf"; std::filesystem::exists(cpFile, ec))
         pFonts->AddFontFromFileTTF(cpFile, 32.f, nullptr, s_letters);
+    else
+        pFonts->AddFontDefault(); // everybody takes the second one for text in the world
+    RECT window{};
+    GetClientRect(aHwnd, &window);
+    BattleBoard::AddFonts(*pFonts, static_cast<float>(window.bottom - window.top));
 }
 
 void ImguiService::Render() const

@@ -1,3 +1,4 @@
+#include <Services/BattleService.h>
 #include <Services/DragonbornService.h>
 #include <Services/WorldStoreService.h>
 
@@ -252,6 +253,11 @@ bool WorldStoreService::IsLoggedIn(const Player* apPlayer) const noexcept
         return false;
     auto it = m_accounts.find(apPlayer->GetConnectionId());
     return it != m_accounts.end() && it->second.LoggedIn;
+}
+
+std::string WorldStoreService::AccountOf(const Player* apPlayer) const noexcept
+{
+    return IsLoggedIn(apPlayer) ? AccountKey(m_accounts.find(apPlayer->GetConnectionId())->second.Name) : std::string{};
 }
 
 bool WorldStoreService::IsQuickCaster(const Player* apPlayer) const noexcept
@@ -511,6 +517,16 @@ bool WorldStoreService::HandleChatCommand(Player* apPlayer, const String& acMess
     if (accountIt == m_accounts.end())
         return false;
     Account& account = accountIt.value();
+
+    // The War Table speaks this way, what it says is for nobody's chat
+    if (command == "!war")
+    {
+        if (account.LoggedIn)
+            m_world.ctx().at<BattleService>().Table(apPlayer, std::string(AccountKey(account.Name).c_str()), rest);
+        else
+            Reply(apPlayer, "Log in first, then open the War Table again.");
+        return true;
+    }
 
     if (command == "!register" || command == "!login")
     {
@@ -1632,11 +1648,17 @@ void WorldStoreService::OnQuestUpdate(const PacketEvent<RequestQuestUpdate>& acM
 bool WorldStoreService::ReachStage(const std::string& acPlugin, uint32_t aId, uint8_t aType, uint16_t aStage) noexcept
 {
     uint32_t modId = 0;
-    if (!IsEnabled() || aType == 0 || !ModNameToId(m_world, acPlugin, modId))
+    if (!IsEnabled() || aType == 0 || acPlugin.empty())
         return false;
+    // Plugins get their numbers from whoever joins first. Until then there's nobody to tell either, and the record goes by name
+    const bool cIsKnown = ModNameToId(m_world, acPlugin, modId);
     const GameId cId(modId, aId);
-    std::string modName;
-    QuestRecord* it = FindQuestRecord(cId, modName);
+    std::string modName = acPlugin;
+    QuestRecord* it = nullptr;
+    if (cIsKnown)
+        it = FindQuestRecord(cId, modName);
+    else if (const auto cFound = std::find_if(m_quests.begin(), m_quests.end(), [&](const QuestRecord& acRecord) { return acRecord.BaseId == aId && _stricmp(acRecord.Mod.c_str(), acPlugin.c_str()) == 0; }); cFound != m_quests.end())
+        it = &*cFound;
     if (modName.empty() || (it && !it->Running && !it->Stages.empty()))
         return false;
     if (!it)
@@ -1653,6 +1675,11 @@ bool WorldStoreService::ReachStage(const std::string& acPlugin, uint32_t aId, ui
         return true;
     it->Stages.push_back(aStage);
     m_questsDirty = true;
+    if (!cIsKnown)
+    {
+        spdlog::info("Shared world: quest {}:{:06X} got to stage {} with nobody here", modName, aId, aStage);
+        return true;
+    }
 
     NotifyQuestUpdate notify{};
     notify.Id = cId;
@@ -1720,6 +1747,14 @@ void WorldStoreService::SendQuestRecord(Player* apPlayer) noexcept
         }
     }
     spdlog::info("Shared world: sent {} the quest record ({} quests, {} updates)", apPlayer->GetUsername().c_str(), m_quests.size(), sent);
+}
+
+bool WorldStoreService::Reload(Player* apPlayer) noexcept
+{
+    if (!IsInWorld(apPlayer) || GetHolder() == apPlayer || !HasWorld())
+        return false;
+    Resync(apPlayer);
+    return true;
 }
 
 void WorldStoreService::Resync(Player* apPlayer) noexcept

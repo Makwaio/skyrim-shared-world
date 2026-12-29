@@ -154,8 +154,11 @@ OverlayService::~OverlayService() noexcept
 {
 }
 
+void InstallWarTable() noexcept; // WarTableFiles.cpp
+
 void OverlayService::Create(RenderSystemD3D11* apRenderSystem) noexcept
 {
+    InstallWarTable(); // before the screen is loaded
     m_pProvider = TiltedPhoques::MakeUnique<D3D11RenderProvider>(apRenderSystem);
     m_pOverlay = new CpuRenderedOverlayApp(m_pProvider.get(), new ::OverlayClient(m_transport, m_pProvider->Create()));
 
@@ -350,8 +353,25 @@ void OverlayService::OnPlayerComponentRemoved(entt::registry& aRegistry, entt::e
     m_pOverlay->ExecuteAsync("setPlayer3dUnloaded", pArguments);
 }
 
+void WarnRestart(uint32_t aSeconds) noexcept; // UpdateService.cpp
+
 void OverlayService::OnChatMessageReceived(const NotifyChatMessageBroadcast& acMessage) noexcept
 {
+    // The War Table: the server's word about the war goes to that screen, not into the chat
+    if (acMessage.MessageType == kSystemMessage && std::string_view(acMessage.PlayerName.c_str()) == "WarTable")
+    {
+        if (m_pOverlay)
+        {
+            auto pState = CefListValue::Create();
+            pState->SetString(0, acMessage.ChatMessage.c_str());
+            m_pOverlay->ExecuteAsync("warTableState", pState);
+        }
+        return;
+    }
+
+    if (acMessage.MessageType == kSystemMessage && std::string_view(acMessage.ChatMessage.c_str()).find("restarts in one minute") != std::string_view::npos)
+        WarnRestart(60);
+
     if (!m_pOverlay)
         return;
 

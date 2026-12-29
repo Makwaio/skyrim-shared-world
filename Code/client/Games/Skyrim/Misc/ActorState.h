@@ -25,6 +25,8 @@ struct ActorState : IMovementState
     // Sits or sleeps, or is about to. Also enemies who wait in a coffin or under the ceiling
     bool IsInFurniture() const noexcept { return (flags1 >> 14 & 0xF) != 0; }
 
+    bool IsSwimming() const noexcept { return flags1 >> 10 & 1; }
+
     // Thrown to the ground and not up again yet
     bool IsKnockedDown() const noexcept { return (flags1 >> 25 & 7) != 0; }
 

@@ -4,6 +4,8 @@
 
 struct NiRTTI;
 struct NiTriBasedGeom;
+struct NiNode;
+struct NiAVObject;
 
 struct NiObject : NiRefObject
 {
@@ -11,11 +13,11 @@ struct NiObject : NiRefObject
 
     virtual NiRTTI* GetRTTI();
 
-    virtual void sub_3();
+    virtual NiNode* AsNode();
     virtual void sub_4();
     virtual void sub_5();
     virtual void sub_6();
-    virtual void sub_7();
+    virtual NiAVObject* AsGeometry(); // a BSGeometry
     virtual void sub_8();
     virtual NiTriBasedGeom* CastToNiTriBasedGeom();
     virtual void sub_A();

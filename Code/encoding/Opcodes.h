@@ -74,6 +74,9 @@ enum ClientOpcode : unsigned char
     kRequestBattle,
     kRequestGamePause,
     kRequestDodge,
+    kRequestSpecial,
+    kRequestAround,
+    kRequestHands,
     kClientOpcodeMax
 };
 
@@ -162,6 +165,10 @@ enum ServerOpcode : unsigned char
     kNotifyBlessing,
     kNotifyBattle,
     kNotifyDodge,
+    kNotifySpecial,
     kNotifyHome,
+    kNotifyStep,
+    kNotifyAround,
+    kNotifyHands,
     kServerOpcodeMax
 };

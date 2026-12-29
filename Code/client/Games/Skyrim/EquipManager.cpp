@@ -3,6 +3,7 @@
 #include <EquipManager.h>
 #include <Games/References.h>
 #include <Games/Overrides.h>
+#include <Games/MemoryGuard.h>
 
 #include <Events/EquipmentChangeEvent.h>
 
@@ -28,7 +29,7 @@ struct EquipData
     bool bForceEquip;
     bool bPlaySound;
     bool bApplyNow;
-    bool bUnk1;
+    bool bIsExtraDataGone; // the answer: taking it off deleted its extra data
 };
 static_assert(sizeof(EquipData) == 0x28);
 
@@ -207,7 +208,14 @@ void* TP_MAKE_THISCALL(UnEquipHook, EquipManager, Actor* apActor, TESForm* apIte
     spdlog::debug("UnEquipHook, actor: {:X}", apActor->formID);
 
     const BelongingsAtOnce cAtOnce(apActor, apItem, "taking off");
-    return TiltedPhoques::ThisCall(RealUnEquip, apThis, apActor, apItem, apData);
+
+    // Skyrim forgets to say so when a conjured weapon goes away while it's taken off, and whoever asked then uses the extra data
+    const ExtraDataList* pExtraData = apData->pExtraDataList;
+    const bool cWasThere = pExtraData && !MemoryGuard::WasFreed(pExtraData);
+    void* pResult = TiltedPhoques::ThisCall(RealUnEquip, apThis, apActor, apItem, apData);
+    if (cWasThere && MemoryGuard::WasFreed(pExtraData))
+        apData->bIsExtraDataGone = true;
+    return pResult;
 }
 
 void* TP_MAKE_THISCALL(EquipSpellHook, EquipManager, Actor* apActor, TESForm* apSpell, MagicEquipData* apData)

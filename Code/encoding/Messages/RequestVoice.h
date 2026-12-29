@@ -4,7 +4,7 @@
 
 using TiltedPhoques::String;
 
-// What a player said while holding the talk key, in pieces, to be written out (VoiceCodec.h)
+// What a player says while holding the talk key, in pieces that are sent while they speak (VoiceCodec.h, each by itself)
 struct RequestVoice final : ClientMessage
 {
     static constexpr ClientOpcode Opcode = kRequestVoice;
@@ -21,7 +21,7 @@ struct RequestVoice final : ClientMessage
 
     uint32_t Id{};
     uint32_t Index{};
-    uint32_t Count{};
+    uint32_t Count{}; // 0 while they still speak, with the last piece how many there were
     String Data{};
     String Names{}; // who and what is around, so those names are written right
 };

@@ -295,7 +295,8 @@ bool OwnCrimesService::IsOnlyMyFight(Actor* apActor, float aDistance) const noex
     if (!cIsAfterMe && apActor->GetActorValue(ActorValueInfo::kAggression) <= 0.f)
     {
         const bool cWaits = (apActor->actorState.flags1 >> 14 & 0xF) != 0; // in a coffin, under the ceiling, asleep
-        if (!cWaits || Ask<bool, TESForm*>("HasKeyword", true, apActor, TESForm::GetById(kIsPerson)))
+        const void* pHasKeyword = Find({"Form"}, "HasKeyword");
+        if (!cWaits || !pHasKeyword || PapyrusFunction<bool, TESForm, TESForm*>(pHasKeyword)(apActor, TESForm::GetById(kIsPerson)))
             return false;
     }
     for (const auto view = m_world.view<FormIdComponent, PlayerComponent>(); const auto entity : view)

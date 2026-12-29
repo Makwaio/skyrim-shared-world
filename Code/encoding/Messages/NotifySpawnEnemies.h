@@ -11,6 +11,9 @@ struct NotifySpawnEnemies final : ServerMessage
 {
     static constexpr ServerOpcode Opcode = kNotifySpawnEnemies;
     static constexpr uint32_t kBattleTag = 0xFFFFFFF1; // Tag.ModId of those who fight for a city, Tag.BaseId is their side
+    static constexpr uint32_t kCaptiveTag = 0xFFFFFFF2; // and of a captive, Tag.BaseId is their number
+    // Those only have a body while the server needs them there
+    [[nodiscard]] static bool IsOurs(const GameId& acTag) noexcept { return acTag.ModId == kBattleTag || acTag.ModId == kCaptiveTag; }
 
     struct Member
     {
@@ -33,7 +36,7 @@ struct NotifySpawnEnemies final : ServerMessage
 
     GameId Tag{};          // comes back in AssignCharacterRequest::SpawnTag
     GameId NearId{};       // next to this NPC, or
-    GameId WorldSpaceId{}; // at this spot outdoors
+    GameId WorldSpaceId{}; // at this spot outdoors, or in this room
     Vector3_NetQuantize Position{};
     bool WaitForCombat{}; // it's asleep in a coffin or a wall: only once it got up and fights
     TiltedPhoques::Vector<Member> Members{};

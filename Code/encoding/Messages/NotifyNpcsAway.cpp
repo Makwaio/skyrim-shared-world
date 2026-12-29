@@ -15,6 +15,14 @@ void NotifyNpcsAway::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const 
     {
         npc.Id.Serialize(aWriter);
         Serialization::WriteBool(aWriter, npc.IsAway);
+        Serialization::WriteBool(aWriter, npc.IsVisit);
+        if (npc.IsVisit)
+        {
+            npc.Cell.Serialize(aWriter);
+            npc.World.Serialize(aWriter);
+            npc.Position.Serialize(aWriter);
+            Serialization::WriteVarInt(aWriter, npc.Turn);
+        }
     }
 }
 
@@ -32,6 +40,14 @@ void NotifyNpcsAway::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noex
         Entry entry{};
         entry.Id.Deserialize(aReader);
         entry.IsAway = Serialization::ReadBool(aReader);
+        entry.IsVisit = Serialization::ReadBool(aReader);
+        if (entry.IsVisit)
+        {
+            entry.Cell.Deserialize(aReader);
+            entry.World.Deserialize(aReader);
+            entry.Position.Deserialize(aReader);
+            entry.Turn = static_cast<uint16_t>(Serialization::ReadVarInt(aReader) % 360);
+        }
         Npcs.push_back(entry);
     }
 }

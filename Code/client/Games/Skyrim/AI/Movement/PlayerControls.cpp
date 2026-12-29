@@ -5,6 +5,9 @@
 
 struct InputEvent;
 
+#include <Misc/BSFixedString.h>
+#include <atomic>
+
 PlayerControls* PlayerControls::GetInstance()
 {
     POINTER_SKYRIMSE(PlayerControls*, s_instance, 400864);
@@ -48,15 +51,56 @@ void BSInputEnableManager::EnableOtherEvent(int32_t aFlags, bool aEnable, bool a
 TP_THIS_FUNCTION(TProcessInputEvent, uint32_t, PlayerControls, InputEvent* const* apEvents, void* apSource);
 static TProcessInputEvent* RealProcessInputEvent = nullptr;
 
+// A button as the game's input gets to know it
+struct Button
+{
+    void* pVtable;
+    uint32_t Device, Type; // 0: a button
+    Button* pNext;
+    BSFixedString Name;
+    uint32_t IdCode;
+    uint32_t Pad;
+    float Value, HeldFor;
+};
+static_assert(offsetof(Button, Value) == 0x28);
+
+// The attack buttons as the game last heard of them: 1 right, 2 left. See CombatMovesService
+std::atomic<uint32_t> g_attackButtons{0};
+
+static void NoteAttackButtons(const InputEvent* apFirst) noexcept
+{
+    for (auto* pButton = reinterpret_cast<const Button*>(apFirst); pButton; pButton = pButton->pNext)
+    {
+        const char* cpName = pButton->Type == 0 ? pButton->Name.AsAscii() : nullptr;
+        if (!cpName)
+            continue;
+        const uint32_t cBit = !std::strcmp(cpName, "Right Attack/Block") ? 1 : !std::strcmp(cpName, "Left Attack/Block") ? 2 : 0;
+        if (pButton->Value != 0.f)
+            g_attackButtons |= cBit;
+        else
+            g_attackButtons &= ~cBit;
+    }
+}
+// Keys a test holds, see TestCommands.cpp. Gives back the first event, with the test's after the real ones
+InputEvent* (*g_testKeys)(InputEvent*) = nullptr;
 static uint32_t TP_MAKE_THISCALL(HookProcessInputEvent, PlayerControls, InputEvent* const* apEvents, void* apSource)
 {
     UI* pUI = UI::Get();
     if (pUI && UI::ShouldUnpauseMenus() && pUI->IsUnpausedMenuOpen())
     {
+        g_attackButtons = 0;
         InputEvent* pNoEvents = nullptr;
         return TiltedPhoques::ThisCall(RealProcessInputEvent, apThis, &pNoEvents, apSource);
     }
 
+    if (g_testKeys)
+    {
+        InputEvent* pFirst = g_testKeys(apEvents ? *apEvents : nullptr);
+        NoteAttackButtons(pFirst);
+        return TiltedPhoques::ThisCall(RealProcessInputEvent, apThis, &pFirst, apSource);
+    }
+
+    NoteAttackButtons(apEvents ? *apEvents : nullptr);
     return TiltedPhoques::ThisCall(RealProcessInputEvent, apThis, apEvents, apSource);
 }
 

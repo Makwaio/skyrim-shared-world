@@ -26,6 +26,7 @@ struct ActorExtension
     void SetPlayer(bool aSet) noexcept;
 
     ActionEvent LatestAnimation{};
+    ActionEvent PoseAnimation{}; // how they sat or lay down, empty on their feet
     size_t GraphDescriptorHash = 0;
     uint64_t GraphDescriptorProjectKey = 0;
 

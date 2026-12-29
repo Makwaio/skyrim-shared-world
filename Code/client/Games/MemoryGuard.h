@@ -24,6 +24,11 @@ void Init() noexcept;
 // False when it isn't from here
 [[nodiscard]] bool Free(void* apData, const void* apCaller) noexcept;
 
+// Somebody still points to this, but it was already given back. Never true for something in use.
+[[nodiscard]] bool WasFreed(const void* apData) noexcept;
+// Writes down who wanted to use such a thing. For the report, apWhat has to stay (a text in the code).
+void NoteUse(void* apData, const char* apWhat) noexcept;
+
 // The game is on its way out: from now on nothing is given back any more
 void Close() noexcept;
 

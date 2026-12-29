@@ -12,13 +12,17 @@
 #include <Services/CommandService.h>
 #include <Services/StringCacheService.h>
 #include <Services/CombatService.h>
+#include <Services/SpecialAttackService.h>
+#include <Services/RelicService.h>
 #include <Services/WeatherService.h>
 #include <Services/ScriptService.h>
 #include <Services/MapService.h>
 #include <Services/WorldStoreService.h>
 #include <Services/WorldMemoryService.h>
 #include <Services/DragonbornService.h>
+#include <Services/HandsService.h>
 #include <Services/NpcTalkService.h>
+#include <Services/AroundService.h>
 #include <Services/BattleService.h>
 
 #include <es_loader/ESLoader.h>
@@ -40,13 +44,17 @@ World::World()
     ctx().emplace<CommandService>(*this, m_dispatcher);
     ctx().emplace<StringCacheService>(*this, m_dispatcher);
     ctx().emplace<CombatService>(*this, m_dispatcher);
+    ctx().emplace<SpecialAttackService>(*this, m_dispatcher);
+    ctx().emplace<RelicService>(*this, m_dispatcher);
     ctx().emplace<WeatherService>(*this, m_dispatcher);
     ctx().emplace<MapService>(*this, m_dispatcher);
     ctx().emplace<WorldStoreService>(*this, m_dispatcher);
     ctx().emplace<WorldMemoryService>(*this, m_dispatcher);
+    ctx().emplace<HandsService>(*this, m_dispatcher);
     ctx().emplace<NpcTalkService>(*this, m_dispatcher);
     ctx().emplace<DragonbornService>(*this, m_dispatcher);
     ctx().emplace<BattleService>(*this, m_dispatcher);
+    ctx().emplace<AroundService>(*this, m_dispatcher);
 
     ESLoader::ESLoader loader;
     // emplace loaded mods into modscomponent.

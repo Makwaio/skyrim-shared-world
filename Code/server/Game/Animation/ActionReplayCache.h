@@ -27,7 +27,12 @@ public:
 
     void Clear() noexcept;
 
+    // How somebody sits or lies, from the moment they sat down until they get up
+    bool HasPose() const noexcept { return m_pose.has_value(); }
+    void ForgetPose() noexcept { m_pose.reset(); }
+
 private:
+    void FollowPose(const ActionEvent& acAction) noexcept;
     // Returns true if clients should reset the animation graph of the Actor before replaying
     bool RefineReplayCache() noexcept;
     static bool IsExitAction(const ActionEvent& acAction) noexcept;
@@ -35,4 +40,5 @@ private:
     static std::optional<std::string_view> FindInstantCounterpartForAction(std::string_view aAction) noexcept;
 
     Vector<ActionEvent> m_actions{};
+    std::optional<ActionEvent> m_pose{};
 };

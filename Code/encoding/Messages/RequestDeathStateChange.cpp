@@ -6,6 +6,7 @@ void RequestDeathStateChange::SerializeRaw(TiltedPhoques::Buffer::Writer& aWrite
     Serialization::WriteVarInt(aWriter, OwnershipEpoch);
     Serialization::WriteBool(aWriter, IsDead);
     Serialization::WriteVarInt(aWriter, KillerId);
+    Serialization::WriteBool(aWriter, IsBeast);
 }
 
 void RequestDeathStateChange::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
@@ -16,4 +17,5 @@ void RequestDeathStateChange::DeserializeRaw(TiltedPhoques::Buffer::Reader& aRea
     OwnershipEpoch = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
     IsDead = Serialization::ReadBool(aReader);
     KillerId = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
+    IsBeast = Serialization::ReadBool(aReader);
 }

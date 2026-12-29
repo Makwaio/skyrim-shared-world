@@ -3,6 +3,7 @@
 #include <Services/ActorValueService.h>
 #include <World.h>
 #include <Forms/ActorValueInfo.h>
+#include <Services/BattleService.h>
 #include <Services/PapyrusService.h>
 #include <Games/References.h>
 #include <Components.h>
@@ -383,6 +384,9 @@ void ActorValueService::RunDeathStateUpdates() noexcept
         auto& localComponent = localView.get<LocalComponent>(entity);
 
         bool isDead = pActor->IsDead();
+        // The server doesn't let a soldier of a battle get up any more
+        if (!isDead && localComponent.IsDead && !SharedDeath::s_orders.contains(pActor->formID) && m_world.ctx().at<BattleService>().IsSoldier(pActor))
+            SharedDeath::Expect(pActor->formID);
         if (!isDead && localComponent.IsDead && StillHasToDie(pActor))
             continue;
         if (isDead != localComponent.IsDead)
@@ -395,6 +399,7 @@ void ActorValueService::RunDeathStateUpdates() noexcept
             requestChange.Id = localComponent.Id;
             requestChange.OwnershipEpoch = localComponent.OwnershipEpoch;
             requestChange.IsDead = isDead;
+        requestChange.IsBeast = isDead && pActor->IsBeast();
             PAPYRUS_FUNCTION(Actor*, Actor, GetKiller);
             if (const Actor* pKiller = isDead ? s_pGetKiller(pActor) : nullptr)
             {
@@ -440,6 +445,21 @@ void ActorValueService::MatchOwnersDeaths() noexcept
         const bool cIsDead = pActor->IsDead();
         if (cIsDead == remote.IsDead)
             continue;
+
+        // For a soldier of a battle the server takes our word, and the game that runs them hears it from there. In the first raid that
+        // game answered 4 to 29 seconds late, and eight of them had been put on their feet again by then (13:37, 28/12)
+        if (cIsDead && m_world.ctx().at<BattleService>().IsSoldier(pActor))
+        {
+            RequestDeathStateChange request;
+            request.Id = remote.Id;
+            request.OwnershipEpoch = remote.OwnershipEpoch;
+            request.IsDead = true;
+            request.IsBeast = pActor->IsBeast();
+            m_transport.Send(request);
+            view.get<RemoteComponent>(entity).IsDead = true;
+            spdlog::info("{:X} was killed here and is run by another game, telling the server ({:X})", pActor->formID, remote.Id);
+            continue;
+        }
 
         odd.insert(remote.Id);
         auto& death = m_oddDeaths.try_emplace(remote.Id, OddDeath{cNow}).first->second;
@@ -599,6 +619,29 @@ void ActorValueService::OnActorMaxValueChanges(const NotifyActorMaxValueChanges&
 
 void ActorValueService::OnDeathStateChange(const NotifyDeathStateChange& acMessage) const noexcept
 {
+    // One this game runs, killed in another one: a soldier of a battle, for nobody else the server believes that
+    if (acMessage.IsDead)
+    {
+        const auto cOwn = m_world.view<FormIdComponent, LocalComponent>();
+        for (const auto cEntity : cOwn)
+        {
+            auto& local = cOwn.get<LocalComponent>(cEntity);
+            if (local.Id != acMessage.Id)
+                continue;
+            Actor* pOwn = Cast<Actor>(TESForm::GetById(cOwn.get<FormIdComponent>(cEntity).Id));
+            if (!pOwn || local.IsDead || pOwn == PlayerCharacter::Get() || pOwn->GetExtension()->IsPlayer())
+                return;
+            spdlog::info("{:X} was killed in another game, server id: {:X}", pOwn->formID, acMessage.Id);
+            local.IsDead = true;
+            if (!pOwn->IsDead())
+            {
+                SharedDeath::Expect(pOwn->formID); // until it's true here
+                pOwn->Kill();
+            }
+            return;
+        }
+    }
+
     const auto entity = OwnershipSystem::AcceptRemoteUpdate(m_world, acMessage.Id, acMessage.OwnershipEpoch);
     if (entity)
     {

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Flagpole.h"
+
 #include <Structs/BattleGround.h>
 
 #include <cstdint>
@@ -32,13 +34,6 @@ struct Battle
         kAttacker,
         kDefender,
     };
-    enum class Kind : uint8_t // of fighter
-    {
-        kSword,
-        kArcher,
-        kMage,
-        kCaptain,
-    };
     enum class Fate : uint8_t // of those who live there
     {
         kHome,
@@ -46,37 +41,43 @@ struct Battle
         kSaved,
         kDead,
         kAway, // not part of it: dead before, or out with a player
-    };
-
-    struct Rules
-    {
-        uint32_t Attackers{250}, AttackersAtOnce{100};
-        uint32_t Defenders{30}, DefendersAtOnce{16};
-        uint32_t PerGroup{5};
-        double Pause{1.};    // between two groups: 25 every 5 seconds
-        uint32_t Movable{118}; // the game leaves everybody after the 128th standing in the air
-        double Call{30.};      // seconds until the first ones come
-        double Patience{180.}; // for players to come back
-        double Travel{1500.};  // for them to get to the city they attack
-        double Longest{3600.};
-        bool AreWeAttacking{}; // the players are with the attackers, and nobody hunts the people
-        bool IsFromAllAround{}; // the attackers. Otherwise they all come from one side
-        uint32_t SmallGroups{}; // this many come in groups of three, they need more room
-        uint32_t Storm{8};      // attackers it takes to hold the top of the city
-        double Hold{120.};      // and for how long, until it's theirs
-        [[nodiscard]] Side GetEnemy() const noexcept { return AreWeAttacking ? Side::kDefender : Side::kAttacker; }
+        kFights, // took up arms
     };
 
     struct Spot
     {
         float X{}, Y{}, Z{};
     };
+    struct Rules
+    {
+        uint32_t Attackers{50}, AttackersAtOnce{60};
+        uint32_t Defenders{20}, DefendersAtOnce{20};
+        uint32_t PerGroup{5};
+        double Pause{1.};      // between two groups
+        uint32_t Movable{118}; // the game leaves everybody after the 128th standing in the air. The dead are among them
+        double Call{30.};      // seconds until the first ones come
+        double Patience{180.}; // for players to come back
+        double Longest{3600.};
+        bool AreWeAttacking{}; // the players are with the attackers, and nobody hunts the people
+        uint32_t SmallGroups{}; // this many come in groups of three, they need more room
+        uint32_t Storm{8};      // attackers it takes to hold the top of the city
+        double Hold{120.};      // and for how long, until it's theirs
+        std::optional<Spot> From; // the end of the road they came on. Without it any side
+        bool IsSplit{};           // two commanders or more: they split up and come from two sides
+        std::vector<Spot> Flags;  // of the place, the main one last. Without any it's whoever holds the top
+        std::vector<Flagpole> Poles; // what flies on them as it begins
+        uint8_t Attacks{}, Owns{};   // the two sides, as the flags know them
+        Flagpole::Rules Flag;
+        [[nodiscard]] Side GetEnemy() const noexcept { return AreWeAttacking ? Side::kDefender : Side::kAttacker; }
+    };
+
     struct Player
     {
         uint32_t Id{};
         Spot At;
         bool IsOutdoors{};
         bool IsInCity{}; // in the city's own world, while it's closed
+        bool Answers{true}; // the game isn't hanging or in a menu that stops it
     };
     struct Fighter
     {
@@ -99,7 +100,7 @@ struct Battle
         std::vector<Player> Players;
         std::vector<Fighter> Fighters;
         std::vector<Dweller> People;
-        uint32_t Others{}; // alive around the city, besides these
+        uint32_t Others{}; // around the city besides these, dead or alive
         bool IsCityOpen{};
     };
 
@@ -108,8 +109,8 @@ struct Battle
         uint32_t PlayerId{}; // whose game brings them in
         Side Which{};
         Spot At;
-        bool IsInCity{};                   // in the city's own world
-        std::vector<Kind> Fighters;
+        bool IsInCity{}; // in the city's own world
+        std::vector<uint32_t> Fighters; // a random number for each, BattleSide::KindOf makes somebody of it
     };
 
     void Start(const BattleGround& acGround, const Rules& acRules, uint32_t aSeed, double aNow, const View& acView) noexcept;
@@ -129,11 +130,18 @@ struct Battle
     [[nodiscard]] float GetShare() const noexcept { return m_share; }
     // How far the attackers are with taking the city, 1 is all of it
     [[nodiscard]] double GetHold() const noexcept { return m_hold; }
+    [[nodiscard]] const std::vector<Flagpole>& GetPoles() const noexcept { return m_poles; }
     [[nodiscard]] const Spot& GetFrom() const noexcept { return m_from; }
+    // More of them have come
+    void Join(Side aSide, uint32_t aCount) noexcept;
+    // One of the people doesn't run any more
+    void Arm(size_t aPerson) noexcept;
     // No battle, but somebody holds the city: the next ones to stand guard. Not on the same Battle that is fought
     [[nodiscard]] std::optional<Order> Garrison(const BattleGround& acGround, uint32_t aMost, double aNow, const View& acView) noexcept;
     // To be killed
     [[nodiscard]] uint32_t GetLeft(Side aSide) const noexcept;
+    // More than there can be of them, the furthest away from the players: a game that hung for a while has brought in some twice
+    [[nodiscard]] std::vector<uint32_t> GetTooMany(const View& acView) const noexcept;
     [[nodiscard]] uint32_t GetStanding(Side aSide) const noexcept { return m_sides[static_cast<size_t>(aSide)].Standing; }
     [[nodiscard]] const std::vector<Fate>& GetPeople() const noexcept { return m_fates; }
     [[nodiscard]] uint32_t Count(Fate aFate) const noexcept;
@@ -169,10 +177,10 @@ struct Battle
     void ChooseSide() noexcept;
     void FitToFrames(double aNow) noexcept;
     void WatchTop(double aNow, const View& acView) noexcept;
+    void WatchFlags(double aStep, const View& acView) noexcept;
     [[nodiscard]] uint32_t Shared(uint32_t aMost) const noexcept;
     std::optional<Order> Reinforce(Side aSide, double aNow, const View& acView) noexcept;
     [[nodiscard]] std::optional<Order> FindPlace(Side aSide, const View& acView) noexcept;
-    [[nodiscard]] Kind PickKind(Side aSide, uint32_t aNumber) noexcept;
 
     State m_state{State::kIdle};
     const BattleGround* m_pGround{};
@@ -180,14 +188,16 @@ struct Battle
     double m_since{};
     double m_lastPlayer{}, m_lastDeath{};
     uint32_t m_deaths{}; // of enemies, when it was looked last
-    bool m_isAwaited{};  // nobody got to the city yet
     std::map<uint32_t, Frames> m_frames; // by player
     float m_share{1.f};                  // of what may fight at once
     double m_nextFit{};
     double m_hold{}, m_watched{};
+    std::vector<Flagpole> m_poles;
     Spot m_from; // the side the attackers come from
+    Spot m_flank; // and the other one, when they split up
     Army m_sides[2];
     std::vector<Fate> m_fates;
     std::vector<double> m_leaves; // when they run out of their house
+    std::vector<std::pair<Spot, double>> m_stood; // where they were last on the way, and since when
     std::mt19937 m_random;
 };

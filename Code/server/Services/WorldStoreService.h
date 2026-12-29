@@ -55,6 +55,8 @@ struct WorldStoreService
 
     [[nodiscard]] bool IsEnabled() const noexcept;
     [[nodiscard]] bool IsLoggedIn(const Player* apPlayer) const noexcept;
+    // The name they log in with, the way it's kept. Empty: they aren't logged in
+    [[nodiscard]] std::string AccountOf(const Player* apPlayer) const noexcept;
     // Their favorites hotkeys cast spells at once (Gameplay:sQuickCast)
     [[nodiscard]] bool IsQuickCaster(const Player* apPlayer) const noexcept;
     [[nodiscard]] bool IsNoConsole(const Player* apPlayer) const noexcept;
@@ -66,9 +68,12 @@ struct WorldStoreService
     // Who and what a quest that just started is about, for the other games. The first one to start it decides.
     [[nodiscard]] Vector<QuestState::Role> AgreeOnRoles(const Player* apPlayer, const RequestQuestUpdate& acUpdate) noexcept;
     [[nodiscard]] std::filesystem::path WorldDir() const noexcept;
+    // A game that is wrong in too many places gets the world anew, like with !resync. False for the one whose game is the world
+    bool Reload(Player* apPlayer) noexcept;
 
     // Something for one player, the way /give does it
-    void GiveOne(Player* apPlayer, const GameId& acForm, const std::string& acName, int32_t aCount = 1) noexcept;
+    // aKind as QuestReward::Kind: an item, a spell to learn, a spell to forget, a thing to take away
+    void GiveOne(Player* apPlayer, const GameId& acForm, const std::string& acName, int32_t aCount = 1, uint8_t aKind = 0) noexcept;
     // Someone fills a role in a quest that is in the journal now, with something left to do
     [[nodiscard]] bool IsInQuest(const GameId& acId) const noexcept;
     // Somebody who isn't a player got a quest this far (the Dragonborn). It counts for everybody, like a stage of a player.
@@ -237,6 +242,7 @@ struct WorldStoreService
         GameId Form{};
         int32_t Count{1};
         std::string Name;
+        uint8_t Kind{};
     };
     Vector<Gift> m_gifts;
     uint32_t m_nextGiftId{};

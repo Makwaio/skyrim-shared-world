@@ -49,6 +49,36 @@ float* GetGreetDistance() noexcept
 
 namespace GameplayFormulas
 {
+static std::atomic<uint32_t> s_dealtPercent{}, s_takenPercent{};
+
+void SetDamagePercent(uint32_t aDealt, uint32_t aTaken) noexcept
+{
+    const uint32_t cDealt = s_dealtPercent.exchange(aDealt), cTaken = s_takenPercent.exchange(aTaken); // both, always
+    if (cDealt != aDealt || cTaken != aTaken)
+        spdlog::info("Difficulty: players deal {}% and take {}% (0 is the game's own)", aDealt, aTaken);
+}
+
+using TDifficultyMultiplier = float(int32_t, int32_t, bool);
+static TDifficultyMultiplier* RealDifficultyMultiplier = nullptr;
+
+// The game asks this for every blow between the player and somebody else, and so does CalculateRealDamage
+static float HookDifficultyMultiplier(int32_t aDifficulty, int32_t aActorValue, bool aIsPlayer)
+{
+    if (aActorValue == ActorValueInfo::kHealth)
+    {
+        if (const uint32_t cPercent = aIsPlayer ? s_takenPercent : s_dealtPercent)
+            return static_cast<float>(cPercent) / 100.f;
+    }
+    return RealDifficultyMultiplier(aDifficulty, aActorValue, aIsPlayer);
+}
+
+static TiltedPhoques::Initializer s_difficultyHook(
+    []()
+    {
+        POINTER_SKYRIMSE(TDifficultyMultiplier, s_multiplier, 26503);
+        RealDifficultyMultiplier = s_multiplier.Get();
+        TP_HOOK(&RealDifficultyMultiplier, HookDifficultyMultiplier);
+    });
 
 float CalculateRealDamage(Actor* apHittee, float aDamage, bool aKillMove) noexcept
 {

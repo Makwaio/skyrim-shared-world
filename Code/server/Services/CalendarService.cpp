@@ -227,6 +227,14 @@ void CalendarService::UpdateTimeSkip() noexcept
     SendTimeResync();
 }
 
+void CalendarService::SendTime(const Player* apPlayer) const noexcept
+{
+    ServerTimeSettings timeMsg;
+    timeMsg.timeModel = m_dateTime.m_timeModel;
+    timeMsg.DaysPassed = static_cast<float>(m_daysPassed);
+    apPlayer->Send(timeMsg);
+}
+
 void CalendarService::SendTimeResync() noexcept
 {
     ServerTimeSettings timeMsg;

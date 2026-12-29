@@ -292,9 +292,16 @@ uint32_t NumberIn(const fs::path& acPack) noexcept
     return number;
 }
 
+// Short, a game sends the server one for every file it has
 std::string KeyOf(const File& acFile)
 {
-    return acFile.Hash.substr(0, 32) + Lower(acFile.Path);
+    uint64_t sum = 14695981039346656037ull;
+    for (const char c : Lower(acFile.Path) + '\n' + acFile.Hash)
+        sum = (sum ^ static_cast<unsigned char>(c)) * 1099511628211ull;
+    std::string key(16, '0');
+    for (size_t i = 0; i < key.size(); ++i)
+        key[i] = "0123456789abcdef"[sum >> (60 - 4 * i) & 0xF];
+    return key;
 }
 
 std::vector<File> Present(const List& acList) noexcept

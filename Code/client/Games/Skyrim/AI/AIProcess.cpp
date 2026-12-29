@@ -284,3 +284,44 @@ static TiltedPhoques::Initializer s_detectionHooks(
         TP_HOOK(&RealRemoveListener, HookRemoveListener);
         TP_HOOK(&RealAskListeners, HookAskListeners);
     });
+
+// Whoever looks for a way in a fight and finds none all along it can take the one that ends closest. The game then puts the exact spot
+// of the goal in place of the last step, but nobody was reached, so no goal is picked (number -1) and it reads in front of their
+// list (0x85D6E3, 14 people on horseback, 29/12). In that case the last step stays the way it was found.
+static TiltedPhoques::Initializer s_closestWayHook(
+    []()
+    {
+        VersionDbPtr<uint8_t> search(47061);
+        uint8_t* const pLoc = search.Get();
+
+        // test rax, rax; je; mov ecx, [rax+6C]; mov rax, [rax+30]; shl rcx, 5
+        constexpr uint8_t cExpected[] = {0x48, 0x85, 0xC0, 0x74, 0x20, 0x8B, 0x48, 0x6C, 0x48, 0x8B, 0x40, 0x30, 0x48, 0xC1, 0xE1, 0x05};
+        if (std::memcmp(pLoc + 0xC3, cExpected, sizeof(cExpected)) != 0)
+        {
+            spdlog::error("Ways: the search isn't where it should be, left alone");
+            return;
+        }
+
+        struct C : TiltedPhoques::CodeGenerator
+        {
+            C(uint8_t* apLoc)
+            {
+                test(rax, rax);
+                jz("single");
+                mov(ecx, dword[rax + 0x6C]);
+                test(ecx, ecx);
+                js("none");
+                mov(rax, ptr[rax + 0x30]);
+                shl(rcx, 5);
+                jmp_S(apLoc + 0xD3);
+
+                L("single");
+                jmp_S(apLoc + 0xE8);
+
+                L("none");
+                jmp_S(apLoc + 0x1A6);
+            }
+        } gen(pLoc);
+
+        TiltedPhoques::Jump(pLoc + 0xC3, gen.getCode());
+    });

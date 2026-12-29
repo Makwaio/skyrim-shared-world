@@ -86,6 +86,9 @@ constexpr auto kRejoinFirst = 3s;          // a lost connection: the first try t
 constexpr auto kRejoinPause = 8s;          // between tries
 constexpr auto kRejoinAttempt = 25s;       // one try, when nothing is heard of it
 constexpr auto kRejoinFor = 180s;          // then it's up to the player
+// The line broke while the world was still on its way: the next try to join from the start
+std::optional<std::chrono::steady_clock::time_point> s_joinAgainAt;
+std::chrono::steady_clock::time_point s_joinAgainUntil{};
 
 // Quest rewards: an item or spell counts when a quest stage was set shortly before it (the stage's script hands it out
 // on the Papyrus VM) or right after it (a script that pays and then sets the stage)
@@ -359,6 +362,19 @@ void SharedWorldService::OnDisconnected(const DisconnectedEvent& acEvent) noexce
         return;
     }
 
+    // Still joining: from the start again, by itself. The code logs in (TryTicket).
+    if (acEvent.Lost && m_loggedIn && !s_foreignSave && !m_expectingWorldLoad)
+    {
+        spdlog::info("Shared world: lost the connection while joining, trying again");
+        m_world.GetOverlayService().SendSystemMessage("Lost the connection to the server while joining. Trying again...");
+        s_joinAgainAt = cNow + kRejoinFirst;
+        s_joinAgainUntil = cNow + kRejoinFor;
+    }
+    else if (acEvent.Lost && s_joinAgainAt)
+        s_joinAgainAt = cNow + kRejoinPause; // a try that didn't get through
+    else
+        s_joinAgainAt.reset();
+
     // The code to log in with stays, also when the player left on purpose: whoever presses Disconnect and Connect wants to be
     // back in the shared world. Only !logout ends it.
     m_warnAt.reset();
@@ -415,6 +431,8 @@ void SharedWorldService::OnAccountStatus(const NotifyAccountStatus& acMessage) n
     if (!m_loggedIn)
         m_warnAt = std::chrono::steady_clock::now() + kWarnFirst;
     else
+        s_joinAgainAt.reset();
+    if (m_loggedIn)
         SendCrashReport();
 
     if (m_awaitingResume)
@@ -548,6 +566,24 @@ void SharedWorldService::WarnNotLoggedIn() noexcept
     m_world.GetOverlayService().SendSystemMessage("You are NOT in the shared world yet and nothing you do is saved. Type: !login name password");
 }
 
+// The start save of 25/12 is older than the open cities and still has four doors of Solitude in the closed one, which stands empty behind it.
+// The mod pack brings the same save with everything in its place, as .txt because a pack may not hold an .ess. Only that one file is replaced, nobody's own save.
+void RenewStartSave(const fs::path& acSave) noexcept
+{
+    constexpr uintmax_t kOldSize = 2642072;
+    std::error_code ec;
+    const fs::path cNew = fs::path("Data") / "TogetherStart.txt";
+    const uintmax_t cSize = fs::file_size(acSave, ec);
+    if (ec || cSize != kOldSize || !fs::exists(cNew, ec) || fs::file_size(cNew, ec) == kOldSize)
+        return;
+    fs::path half = acSave;
+    half += ".new";
+    fs::copy_file(cNew, half, fs::copy_options::overwrite_existing, ec);
+    if (!ec)
+        fs::rename(half, acSave, ec);
+    spdlog::info("Shared world: the start save is {}", ec ? "still the old one, " + ec.message() : std::string("renewed for the open cities"));
+}
+
 // Started from the desktop icon: STR_AUTOLOAD=<save> loads that save at the main menu, so nobody has to press Continue.
 // World::Update doesn't run there yet.
 void UpdateAutoLoad() noexcept
@@ -563,6 +599,8 @@ void UpdateAutoLoad() noexcept
         s_done = true;
         return;
     }
+    static const bool s_isRenewed = cSave == "STR_Start" ? (RenewStartSave(GetSavesDir() / (cSave + ".ess")), true) : false;
+    (void)s_isRenewed;
     const auto cNow = std::chrono::steady_clock::now();
     if (!SharedCharacter::IsMenuOpen("Main Menu"))
     {
@@ -1383,8 +1421,12 @@ static void RefreshView() noexcept
     QueueMainLoopTask([]() { PlayerCamera::Get()->ForceFirstPerson(); });
 }
 
+void ShowCharacterWait(bool aIsWaiting) noexcept; // UpdateService.cpp
+
 void SharedWorldService::OnUpdate(const UpdateEvent&) noexcept
 {
+    // Somebody making a new character is in the race menu, there's nothing to wait for
+    ShowCharacterWait((m_loggedIn || m_offline) && m_characterState != CharacterState::Create && !IsPlaying());
     if (m_pendingUpload)
         PollUpload();
 
@@ -1395,10 +1437,31 @@ void SharedWorldService::OnUpdate(const UpdateEvent&) noexcept
                 pPlayer->DropStaleHands();
         });
     UpdateRejoin();
+    if (const auto cNow = std::chrono::steady_clock::now(); s_joinAgainAt && !m_offline && !m_transport.IsOnline() && cNow >= *s_joinAgainAt)
+    {
+        if (cNow > s_joinAgainUntil)
+        {
+            s_joinAgainAt.reset();
+            spdlog::warn("Shared world: couldn't join again");
+            m_world.GetOverlayService().SendSystemMessage("Couldn't get through. Connect again, you'll be logged in by itself.");
+        }
+        else
+        {
+            s_joinAgainAt = cNow + kRejoinAttempt;
+            // The server sends a newer version: connecting again would only break that off
+            if (!m_world.ctx().at<UpdateService>().IsBusy())
+            {
+                spdlog::info("Shared world: joining again");
+                if (!m_transport.Reconnect())
+                    s_joinAgainAt.reset();
+            }
+        }
+    }
     WarnNotLoggedIn();
     UpdateCharacter();
     OwnNature::OnUpdate();
     UpdateRewards();
+    SharedCharacter::UpdateUnlearning();
     UpdateTestCommands();
     UnstickCamera();
     RefreshView();
@@ -1611,7 +1674,7 @@ void SharedWorldService::UpdateRewards() noexcept
     {
         uint32_t given = 0;
         std::vector<std::string> quests;
-        uint32_t questItemsGiven = 0;
+        uint32_t questItemsGiven = 0, spellsTaken = 0, thingsTaken = 0;
         std::vector<std::string> questItemQuests;
         std::map<uint32_t, int32_t> held; // quest items, so a batch counts what it just added itself
         s_givingRewards = true;
@@ -1625,6 +1688,20 @@ void SharedWorldService::UpdateRewards() noexcept
                 GiveQuestItem(reward, cFormId, held, questItemsGiven, questItemQuests);
                 if (cFormId)
                     m_recentlyGiven.emplace_back(cFormId, cNow);
+            }
+            else if (reward.RewardKind == QuestReward::kImbue)
+            {
+                const std::string cWords = cFormId ? SharedCharacter::Imbue(cFormId, reward.QuestName.c_str()) : std::string();
+                if (!cWords.empty())
+                    m_world.GetOverlayService().SendSystemMessage(cWords.c_str());
+                else
+                    spdlog::warn("Shared world: couldn't enchant {:X} ({})", cFormId, reward.QuestName.c_str());
+            }
+            else if (cFormId && (reward.RewardKind == QuestReward::kUnlearn || reward.RewardKind == QuestReward::kTakeBack))
+            {
+                SharedCharacter::GiveReward(reward.RewardKind, cFormId, reward.Count);
+                ++(reward.RewardKind == QuestReward::kUnlearn ? spellsTaken : thingsTaken);
+                spdlog::info("Shared world: the Dragonborn takes {:X} back", cFormId);
             }
             else if (cFormId && SharedCharacter::GiveReward(reward.RewardKind, cFormId, reward.Count))
             {
@@ -1645,6 +1722,13 @@ void SharedWorldService::UpdateRewards() noexcept
             m_rewardAcks.push_back(reward.Id);
         }
         s_givingRewards = false;
+        if (spellsTaken || thingsTaken)
+        {
+            SharedCharacter::ShowTaken();
+            const std::string cSpells = spellsTaken ? fmt::format("{} {} you learned from his books", spellsTaken, spellsTaken == 1 ? "spell" : "spells") : std::string();
+            const std::string cThings = thingsTaken ? fmt::format("{} {} of his", thingsTaken, thingsTaken == 1 ? "thing" : "things") : std::string();
+            m_world.GetOverlayService().SendSystemMessage(fmt::format("The Dragonborn took back {}{}{}.", cSpells, spellsTaken && thingsTaken ? " and " : "", cThings));
+        }
         if (given)
         {
             std::string from;

@@ -2,6 +2,7 @@
 
 #include <Games/References.h>
 #include <Games/Overrides.h>
+#include <Games/MemoryGuard.h>
 
 #include <Services/WorldActorsService.h>
 #include <Services/WorldMarksService.h>
@@ -1334,6 +1335,18 @@ TP_MAKE_THISCALL(HookTakeOut, ExtraContainerChanges::Data, BSPointerHandle<TESOb
         apExtraList = nullptr;
     const RemovalRuns cRuns;
 
+    // Extra data that was deleted before. Skyrim would see that there's nothing in it, take it off the item's list, delete it once
+    // more ("freed twice: 32 bytes", 28/12 12:41) and go on as if it had been given none.
+    ExtraDataList* const pGone = MemoryGuard::WasFreed(apExtraList) ? apExtraList : nullptr;
+    if (pGone)
+    {
+        MemoryGuard::NoteUse(pGone, "taking out");
+        static std::atomic<uint32_t> s_count{0};
+        if (const uint32_t cCount = ++s_count; cCount <= 10 || cCount % 100 == 0)
+            spdlog::info("Taking {} of {:X} out of {:X} (reason {}): its extra data was gone already ({} so far)", aCount, apItem ? apItem->formID : 0, apOwner ? apOwner->formID : 0, static_cast<int>(aReason), cCount);
+        apExtraList = nullptr;
+    }
+
     if (apThis->entries)
     {
         for (auto* pGameEntry : *apThis->entries)
@@ -1344,6 +1357,15 @@ TP_MAKE_THISCALL(HookTakeOut, ExtraContainerChanges::Data, BSPointerHandle<TESOb
             // The empty ones aren't freed: sixteen bytes, and somebody else may be looking at them
             auto& first = pGameEntry->dataList->entry;
             uint32_t empty = 0, nodes = 0;
+            if (pGone)
+            {
+                uint32_t looked = 0;
+                for (auto* pNode = &first; pNode && ++looked < kMostNodes; pNode = pNode->next)
+                {
+                    if (pNode->data == pGone)
+                        pNode->data = nullptr; // goes with the empty ones
+                }
+            }
             for (auto* pNode = &first; pNode->next;)
             {
                 if (++nodes > kMostNodes)

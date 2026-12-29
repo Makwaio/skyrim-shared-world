@@ -58,6 +58,12 @@ struct CharacterService
     TP_NOCOPYMOVE(CharacterService);
 
     static void DeleteTempActor(const uint32_t aFormId) noexcept;
+    // For AroundService. False when they have to stay as they are for now
+    bool PutThere(Actor* apActor, const GameId& acWorldSpaceId, const GameId& acCellId, const Vector3_NetQuantize& acPosition) const noexcept;
+    bool BuildAnew(Actor* apActor) const noexcept;
+    void StandUp(Actor* apActor) const noexcept;
+    bool SayPose(Actor* apActor) const noexcept;
+    void SayPoses() const noexcept;
 
     bool RequestOwnership(uint32_t aFormId, uint32_t aServerId, entt::entity aEntity) const noexcept;
 
@@ -112,6 +118,7 @@ private:
     void ProcessLeftCopies() noexcept;
     Map<uint32_t, std::chrono::steady_clock::time_point> m_playerCopies;
     void ProcessMissingSpawns() noexcept;
+    void ProcessUnseenPlayers() const noexcept;
     void RemoveStandIn(uint32_t aFormId) noexcept;
     void CheckRemoteInventories() noexcept;
 

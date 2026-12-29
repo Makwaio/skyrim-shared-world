@@ -74,7 +74,7 @@ struct TESForm : BaseFormComponent
     virtual void sub_20();
     virtual void sub_21();
     virtual void sub_22();
-    virtual void sub_23();
+    virtual void SetDelete(bool aSet);
     virtual void sub_24();
     virtual void sub_25();
     virtual void sub_26();

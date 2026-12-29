@@ -81,6 +81,13 @@ bool SelectInstall(bool aForceSelect)
     auto titlePath = Registry::ReadString<wchar_t>(HKEY_CURRENT_USER, kTiltedRegistryPath, L"TitlePath");
     auto exePath = Registry::ReadString<wchar_t>(HKEY_CURRENT_USER, kTiltedRegistryPath, L"TitleExe");
 
+    if (wchar_t own[MAX_PATH]{}; GetEnvironmentVariableW(L"STR_GAMEFOLDER", own, MAX_PATH) - 1 < MAX_PATH - 1)
+    {
+        // A test game in a folder of its own. Nothing goes into the registry
+        titlePath = own;
+        exePath = titlePath + L"\\SkyrimSE.exe";
+        aForceSelect = false;
+    }
     bool result = true;
     if (!std::filesystem::exists(titlePath) || !std::filesystem::exists(exePath) || aForceSelect)
     {

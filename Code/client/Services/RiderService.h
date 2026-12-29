@@ -12,6 +12,7 @@ struct UpdateEvent;
 struct DisconnectedEvent;
 struct ActorRemovedEvent;
 struct Actor;
+struct NiPoint3;
 
 /**
  * @brief Soldiers who come on a horse and fight from the saddle.
@@ -48,16 +49,34 @@ struct RiderService
     [[nodiscard]] static bool IsGettingOn(const Actor* apActor) noexcept;
     // Up there, and nobody else should tell them to fight
     [[nodiscard]] static bool IsRidingPast(uint32_t aFormId) noexcept;
+    // Rides around somebody and shoots at them, so nobody else should send them anywhere
+    [[nodiscard]] static bool IsCircling(uint32_t aFormId) noexcept;
+    // Where an arrow of theirs has to go from there, so that it meets whoever they shoot at. False: it's nobody's of ours
+    static bool Aim(const Actor* apRider, const NiPoint3& acFrom, float& arHeading, float& arPitch) noexcept;
+    // A blow from close by at the horse of an enemy: the one in the saddle, whom it hits instead. Nullptr: the horse has it
+    static Actor* StruckInstead(Actor* apHorse, void* apHit) noexcept;
 
 private:
     struct Rider
     {
         uint32_t HorseId{};
-        Clock::time_point Since{}, NextTry{}, NextTold{}, NextSwing{}, NextDraw{}, NextHunt{}, SwungAt{}, MovedAt{};
+        Clock::time_point Since{}, NextTry{}, NextTold{}, NextSwing{}, NextDraw{}, NextHunt{}, SwungAt{}, MovedAt{}, NextShot{}, LetsGoAt{};
         float LastX{}, LastY{};
         bool IsUp{};
+        bool IsLoose{}; // up there without the walk, and not tied to the horse yet
+        Clock::time_point NextSit{}, DrawsSince{}, TornSince{};
+        uint32_t Sits{}; // how often they stood on the horse
         uint32_t PreyId{};
-        uint32_t Tries{}, Swings{};
+        bool IsCircling{}, GoesLeft{};
+        float BodyTurn{}, BodyTilt{}; // against the horse, to the left and up
+        Clock::time_point NextCircle{}, NextSide{}, NextPlace{}, DrawsBy{};
+        float PlaceX{}, PlaceY{}; // the next one on the way around
+        bool IsCharging{}, WasClose{}; // past the enemy with the sword
+        float ChargeBest{}; // the closest they came in this charge
+        Clock::time_point NextCharge{}, ChargeEnds{};
+        uint32_t BowId{}; // back into the hand afterwards
+        size_t Spot{};            // of the two each of them has in turns, see BattleService::LeadTo
+        uint32_t Tries{}, Swings{}, Shots{};
     };
 
     void OnUpdate(const UpdateEvent&) noexcept;
@@ -66,8 +85,16 @@ private:
     void OnDisconnected(const DisconnectedEvent&) noexcept;
 
     // Why they should get off, nullptr when all is well
+    [[nodiscard]] static bool IsTorn(Rider& aRider, Actor* apRider, Actor* apHorse, Clock::time_point aNow) noexcept;
     [[nodiscard]] const char* Ride(Rider& aRider, Actor* apRider, Actor* apHorse, bool aIsOwn, Clock::time_point aNow) noexcept;
     void Fight(Rider& aRider, Actor* apRider, Clock::time_point aNow) noexcept;
+    [[nodiscard]] bool Circles(Rider& aRider, Actor* apRider, Clock::time_point aNow) noexcept;
+    void SetCircling(Rider& aRider, Actor* apRider, const Actor* apTarget, Clock::time_point aNow) noexcept; // no target: not any more
+    void RideAround(Rider& aRider, Actor* apRider, Actor* apTarget, Clock::time_point aNow) noexcept;
+    [[nodiscard]] bool Charge(Rider& aRider, Actor* apRider, Actor* apTarget, Clock::time_point aNow) noexcept; // false: on around them
+    void EndCharge(Rider& aRider, Actor* apRider, Clock::time_point aNow) noexcept;
+    void TurnBodies(float aSeconds) noexcept;
+    void Shoot(Rider& aRider, Actor* apRider, Actor* apTarget, Clock::time_point aNow) noexcept;
     void Tell(uint32_t aRiderId, uint32_t aHorseId, uint8_t aKind) noexcept;
     void ClearHorses(Clock::time_point aNow) noexcept;
     void Remember() noexcept;

@@ -6,6 +6,8 @@
 namespace GameplayFormulas
 {
 float CalculateRealDamage(Actor* apHittee, float aDamage, bool aKillMove) noexcept;
+// What players deal and take in percent, 0 for the game's own table
+void SetDamagePercent(uint32_t aDealt, uint32_t aTaken) noexcept;
 }
 
 namespace Settings

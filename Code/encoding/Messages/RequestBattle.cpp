@@ -6,9 +6,8 @@ using TiltedPhoques::Serialization;
 
 void RequestBattle::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
 {
-    Serialization::WriteVarInt(aWriter, What);
     Serialization::WriteVarInt(aWriter, City);
-    Serialization::WriteVarInt(aWriter, Kind);
+    Serialization::WriteVarInt(aWriter, Frames);
     CityWorld.Serialize(aWriter);
 }
 
@@ -16,8 +15,7 @@ void RequestBattle::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexc
 {
     ClientMessage::DeserializeRaw(aReader);
 
-    What = Serialization::ReadVarInt(aReader) & 0xFF;
     City = Serialization::ReadVarInt(aReader) & 0xFF;
-    Kind = Serialization::ReadVarInt(aReader) & 0xFF;
+    Frames = Serialization::ReadVarInt(aReader) & 0xFF;
     CityWorld.Deserialize(aReader);
 }

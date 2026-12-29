@@ -24,6 +24,7 @@
 #include <Messages/PlayerLevelRequest.h>
 
 #include <Structs/ServerSettings.h>
+#include <Games/Skyrim/MovingLimit.h>
 
 #include <PlayerCharacter.h>
 #include <Forms/TESObjectCELL.h>
@@ -31,6 +32,7 @@
 #include <Games/Overrides.h>
 #include <Games/References.h>
 #include <AI/AIProcess.h>
+#include <AI/Movement/PlayerControls.h>
 #include <EquipManager.h>
 #include <Forms/TESRace.h>
 
@@ -75,6 +77,8 @@ void PlayerService::OnDisconnected(const DisconnectedEvent& acEvent) noexcept
 {
     PlayerCharacter::Get()->SetDifficulty(m_previousDifficulty);
     m_serverDifficulty = m_previousDifficulty = 6;
+    GameplayFormulas::SetDamagePercent(0, 0);
+    MovingLimit::Set(0);
 
     ToggleDeathSystem(false);
 
@@ -94,6 +98,8 @@ void PlayerService::OnServerSettingsReceived(const ServerSettings& acSettings) n
     m_previousDifficulty = *Settings::GetDifficulty();
     PlayerCharacter::Get()->SetDifficulty(acSettings.Difficulty);
     m_serverDifficulty = acSettings.Difficulty;
+    GameplayFormulas::SetDamagePercent(acSettings.DamageDealtPercent, acSettings.DamageTakenPercent);
+    MovingLimit::Set(acSettings.MovingCharacters);
 
     if (!acSettings.GreetingsEnabled)
     {
@@ -198,6 +204,8 @@ void PlayerService::OnPartyLeftEvent(const PartyLeftEvent& acEvent) noexcept
     }
 }
 
+static std::chrono::steady_clock::time_point s_diedAt{};
+
 void PlayerService::RunRespawnUpdates() noexcept
 {
     if (!m_isDeathSystemEnabled)
@@ -211,6 +219,7 @@ void PlayerService::RunRespawnUpdates() noexcept
         m_cachedMainSpellId = pPlayer->magicItems[0] ? pPlayer->magicItems[0]->formID : 0;
         m_cachedSecondarySpellId = pPlayer->magicItems[1] ? pPlayer->magicItems[1]->formID : 0;
         m_cachedPowerId = pPlayer->equippedShout ? pPlayer->equippedShout->formID : 0;
+        pPlayer->NoteWhereOutdoors();
 
         s_startTimer = false;
         return;
@@ -221,6 +230,7 @@ void PlayerService::RunRespawnUpdates() noexcept
         s_startTimer = true;
         m_respawnDeadline = std::chrono::steady_clock::now() + 5s;
         FadeOutGame(true, true, 3.0f, true, 2.0f);
+        spdlog::info("This player died at {:.0f} {:.0f} {:.0f}", pPlayer->position.x, pPlayer->position.y, pPlayer->position.z);
 
         // If a player dies not by its health reaching 0, getting it up from its bleedout state isn't possible
         // just by setting its health back to max. Therefore, put it to 0.
@@ -236,6 +246,8 @@ void PlayerService::RunRespawnUpdates() noexcept
         pPlayer->RespawnPlayer();
 
         m_transport.Send(PlayerRespawnRequest());
+        s_diedAt = std::chrono::steady_clock::now();
+        spdlog::info("This player is back after a death, at {:.0f} {:.0f} {:.0f}", pPlayer->position.x, pPlayer->position.y, pPlayer->position.z);
 
         s_startTimer = false;
 
@@ -312,6 +324,50 @@ static void BringBodiesBack() noexcept
     }
 }
 
+// Somebody who holds a walking key and doesn't move a step: an animation can keep them, after a death above all (14:02, 28/12: standing, all
+// controls on, not one step for minutes). First the animation is let go, then a fall. Without a death shortly before it takes longer and there is no
+// fall, since they may just walk against a wall.
+static void FreeTheStuck() noexcept
+{
+    static std::chrono::steady_clock::time_point s_since{};
+    static NiPoint3 s_place{};
+    static int s_tries = 0;
+    const auto cNow = std::chrono::steady_clock::now();
+    PlayerCharacter* pMe = PlayerCharacter::Get();
+    const auto* pControls = PlayerControls::GetInstance();
+    UI* pUI = UI::Get();
+    constexpr uint32_t cParalysis = 53;
+    const auto* pWalks = pControls ? reinterpret_cast<const float*>(&pControls->Data) : nullptr; // sideways and forward
+    const bool cAble = pMe && pWalks && pMe->GetNiNode() && pMe->currentProcess && !pMe->IsDead() && !pMe->actorState.IsBleedingOut() && !pMe->actorState.IsKnockedDown() &&
+                       !pMe->actorState.IsInFurniture() && !(pMe->GetActorValue(cParalysis) > 0.f) && !(pUI && pUI->GetMenuOpen(BSFixedString("Loading Menu")));
+    if (!cAble || std::abs(pWalks[0]) + std::abs(pWalks[1]) < 0.3f)
+    {
+        s_since = cNow;
+        if (pMe)
+            s_place = pMe->position;
+        return;
+    }
+    if (std::hypot(pMe->position.x - s_place.x, pMe->position.y - s_place.y, pMe->position.z - s_place.z) > 4.f)
+    {
+        s_since = cNow;
+        s_place = pMe->position;
+        s_tries = 0;
+        return;
+    }
+    const bool cDied = s_diedAt.time_since_epoch().count() && cNow - s_diedAt < 10min;
+    if (cNow - s_since < (cDied ? 2s : 6s) || s_tries >= (cDied ? 4 : 1))
+        return;
+    s_since = cNow;
+    ++s_tries;
+    static BSFixedString s_stand("IdleForceDefaultState");
+    const bool cStands = pMe->SendAnimationEvent(&s_stand);
+    const bool cFalls = cDied && s_tries > 1;
+    if (cFalls)
+        pMe->currentProcess->KnockExplosion(pMe, &pMe->position, 0.f);
+    spdlog::warn("This player holds a walking key and doesn't move (try {}, died lately {}, state {:X} {:X}, controls on {}): animation let go {}, falls {}", s_tries, cDied, pMe->actorState.flags1, pMe->actorState.flags2,
+                 BSInputEnableManager::IsMovementControlsEnabled(), cStands, cFalls);
+}
+
 // Doesn't seem to respawn quite yet
 void PlayerService::RunPostDeathUpdates() noexcept
 {
@@ -329,6 +385,13 @@ void PlayerService::RunPostDeathUpdates() noexcept
     // This code ragdolls the player again upon respawning.
     // It also makes the player invincible for 10 seconds.
     const auto cNow = std::chrono::steady_clock::now();
+    // A far town loads for a while: they are only thrown down and get up once it's there
+    if (m_knockdownStart)
+    {
+        UI* pLoading = UI::Get();
+        if (pLoading && pLoading->GetMenuOpen(BSFixedString("Loading Menu")))
+            m_knockdownDeadline = cNow + 1500ms;
+    }
     if (m_knockdownStart && cNow >= m_knockdownDeadline)
     {
         PlayerCharacter* pPlayer = PlayerCharacter::Get();
@@ -383,6 +446,7 @@ void PlayerService::RunPostDeathUpdates() noexcept
         pMe->currentProcess->KnockExplosion(pMe, &pMe->position, 0.f);
     }
     BringBodiesBack();
+    FreeTheStuck();
 }
 
 void PlayerService::RunDifficultyUpdates() const noexcept

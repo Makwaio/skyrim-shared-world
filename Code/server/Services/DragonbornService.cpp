@@ -1,4 +1,6 @@
+#include <Services/BattleService.h>
 #include <Services/DragonbornService.h>
+#include <Services/HandsService.h>
 #include <Services/NpcTalkService.h>
 #include <Services/WorldMemoryService.h>
 #include <Services/WorldStoreService.h>
@@ -11,18 +13,23 @@
 #include <Events/UpdateEvent.h>
 #include <Messages/LockChangeRequest.h>
 #include <Messages/NotifyBlessing.h>
+#include <Messages/NotifyHealthChangeBroadcast.h>
+#include <Messages/NotifySpawnEnemies.h>
 #include <Messages/NotifyInventoryChanges.h>
 #include <Messages/NotifyLetter.h>
 #include <Messages/NotifyLockChange.h>
 #include <Messages/NotifyMapUpdate.h>
 #include <Messages/NotifyNpcTalk.h>
+#include <Messages/NotifyStep.h>
 #include <Messages/PlayerRespawnRequest.h>
 #include <Messages/RequestActionEvents.h>
 #include <Messages/RequestDeathStateChange.h>
 #include <Messages/RequestEquipmentChanges.h>
 #include <Messages/RequestInventoryChanges.h>
+#include <Messages/RequestQuestRewards.h>
 #include <Messages/RequestSoul.h>
 #include <Messages/SpellCastRequest.h>
+#include <Messages/TeleportCommandResponse.h>
 #include <Setting.h>
 
 #include <algorithm>
@@ -34,6 +41,7 @@
 
 namespace
 {
+Console::Setting bTripwires{"TalkingNpcs:bTripwires", "NPCs who hate somebody string cords over their way. Whoever walks into one falls", true};
 Console::Setting bDragonborn{"TalkingNpcs:bDragonborn", "The Dragonborn lives in the world by himself, with his own mind", false};
 Console::StringSetting sBuilder{"TalkingNpcs:sDragonbornBuilder", "The character he sends his ideas to", ""};
 
@@ -53,14 +61,21 @@ uint32_t BookOf(uint32_t aLetter) noexcept
 }
 const std::string kHome = "TogetherDragonbornHome.esp";
 constexpr uint32_t kOnShelf = 0x840, kCopies = 0x860, kBooks = 24; // what he wrote himself: the book in his hall, and the same one to give away
-constexpr uint32_t kLibraryDoor = 0x804, kLibraryKey = 0x80F, kChest = 0xD10;
-constexpr uint8_t kHardest = 100, kHard = 75;
+constexpr uint32_t kTradeChest = 0x5031; // whoever wants to trade lays their goods in there
+constexpr uint32_t kLibraryDoor = 0x2022, kLibraryKey = 0x2030, kLootDoor = 0x2024, kChest = 0xD10; // the key to the loot room, 2031, stays with him
+constexpr uint8_t kHardest = 255, kHard = 75; // 255: no pick opens it, only the key
 constexpr auto kOpenFor = std::chrono::seconds(30), kChestOpenFor = std::chrono::seconds(120);
 constexpr size_t kMostMoved = 500;
 constexpr uint32_t kMadeInGame = 0xFFFFFFFF; // home-made potions, they are something else in every game
 constexpr size_t kNews = 60, kLongest = 300; // of what he sees and hears between two questions
 constexpr float kAround = 9000.f;            // whom he looks at when he hunts
 constexpr size_t kMostAround = 40;
+constexpr float kSees = 2800.f; // 40 metres
+constexpr size_t kMostSeen = 16;
+constexpr float kFellsWithin = 1500.f;
+// What he has with him besides what he wears, and how many of each. Said by the helper every time, it only counts in the moment he dies
+std::vector<std::pair<GameId, int32_t>> s_carries;
+constexpr size_t kMostRaiders = 8;
 constexpr uint64_t kToldAway = ~0ull;
 constexpr auto kSlainFor = std::chrono::minutes(30);
 
@@ -116,7 +131,7 @@ bool DragonbornService::IsHim(const std::string& acPlugin, uint32_t aBaseId) noe
 
 bool DragonbornService::IsHisDoor(const std::string& acPlugin, uint32_t aBaseId) noexcept
 {
-    return (aBaseId == kLibraryDoor || aBaseId == kChest) && Lower(acPlugin) == Lower(kHome);
+    return (aBaseId == kLibraryDoor || aBaseId == kLootDoor || aBaseId == kChest) && Lower(acPlugin) == Lower(kHome);
 }
 
 std::string DragonbornService::TextOf(const GameId& acId) const noexcept
@@ -157,6 +172,34 @@ Player* DragonbornService::FindPlayer(const std::string& acName) const noexcept
     return nullptr;
 }
 
+// All of it lies with him, in every game
+static void LayOut(World& aWorld, entt::entity aBody) noexcept
+{
+    if (!aWorld.all_of<InventoryComponent, OwnerComponent>(aBody))
+        return;
+    auto& content = aWorld.get<InventoryComponent>(aBody).Content;
+    for (const auto& [cItem, cCount] : s_carries)
+    {
+        int32_t has = 0;
+        for (const auto& entry : content.Entries)
+            has += entry.BaseId == cItem ? entry.Count : 0;
+        if (!cItem || has >= cCount)
+            continue;
+        Inventory::Entry entry{};
+        entry.BaseId = cItem;
+        entry.Count = cCount - has;
+        content.AddOrRemoveEntry(entry);
+        NotifyInventoryChanges notify{};
+        notify.ServerId = World::ToInteger(aBody);
+        notify.OwnershipEpoch = aWorld.get<OwnerComponent>(aBody).OwnershipEpoch;
+        notify.Item = entry;
+        if (!GameServer::Get()->SendToPlayersInRange(notify, aBody))
+            spdlog::error("{}: SendToPlayersInRange failed", __FUNCTION__);
+    }
+    spdlog::info("The Dragonborn fell, {} kinds of things lie with him", s_carries.size());
+    s_carries.clear();
+}
+
 void DragonbornService::OnDeath(const PacketEvent<RequestDeathStateChange>& acMessage) noexcept
 {
     const auto& packet = acMessage.Packet;
@@ -174,7 +217,7 @@ void DragonbornService::OnDeath(const PacketEvent<RequestDeathStateChange>& acMe
             if (!pPlayer->GetCharacter() || World::ToInteger(*pPlayer->GetCharacter()) != packet.KillerId)
                 continue;
             m_slain[packet.Id] = std::chrono::steady_clock::now();
-            See("slew", pPlayer, WhoIs(cDead));
+            See("slew", pPlayer, WhoIs(cDead) + ArmyOf(cDead));
         }
         return;
     }
@@ -186,6 +229,7 @@ void DragonbornService::OnDeath(const PacketEvent<RequestDeathStateChange>& acMe
         if (packet.KillerId && pPlayer->GetCharacter() && World::ToInteger(*pPlayer->GetCharacter()) == packet.KillerId)
             m_killer = NameOf(pPlayer);
     }
+    LayOut(m_world, *cBody);
 }
 
 // With the death system a player who dies only falls down and never counts as dead, this is what comes after it
@@ -252,16 +296,43 @@ std::string DragonbornService::WhoIs(entt::entity aEntity) const noexcept
     return fmt::format("{}\t{}\t{}\t{:.0f}\t{:.0f}\t{:.0f}\t{:.0f}\t{:.0f}", World::ToInteger(aEntity), pForm ? TextOf(pForm->Id) : std::string(), base, cPosition.x, cPosition.y, cPosition.z, health, most);
 }
 
+// Behind who somebody is: what they were made from and on which side they are, when they came for a battle about a city (BattleService). Nothing for anybody else
+std::string DragonbornService::ArmyOf(entt::entity aEntity) const noexcept
+{
+    const auto* pCharacter = m_world.try_get<CharacterComponent>(aEntity);
+    return pCharacter && pCharacter->SpawnTag.ModId == NotifySpawnEnemies::kBattleTag ? fmt::format("\t{}\t{}", TextOf(pCharacter->BaseId.Id), BattleService::IsDefender(pCharacter->SpawnTag) ? 1 : 0) : std::string();
+}
+
 void DragonbornService::OnSoul(const PacketEvent<RequestSoul>& acMessage) noexcept
 {
     const auto& packet = acMessage.Packet;
     m_natures[acMessage.pPlayer->GetConnectionId()] = packet.Nature;
-    static constexpr const char* s_kinds[] = {"", "stole", "pocketed", "struck", "spared", "yielded"};
-    if (packet.What == RequestSoul::kNature || packet.What >= std::size(s_kinds))
+    if (packet.What == RequestSoul::kServed)
+    {
+        std::string town(packet.Told.c_str(), std::min<size_t>(packet.Told.size(), 60));
+        std::replace_if(town.begin(), town.end(), [](unsigned char c) { return c < 32; }, ' ');
+        spdlog::info("{} served their sentence, {}", NameOf(acMessage.pPlayer), town);
+        See("served", acMessage.pPlayer, town);
+        return;
+    }
+    static constexpr const char* s_kinds[] = {"", "stole", "pocketed", "struck", "spared", "yielded", "cornered"};
+    if (packet.What == RequestSoul::kNature || (packet.What >= std::size(s_kinds) && packet.What != RequestSoul::kStepped))
         return;
     const auto cWho = static_cast<entt::entity>(packet.Who);
+    if (packet.What == RequestSoul::kStepped)
+    {
+        Stepped(acMessage.pPlayer, packet.Who, std::string(packet.Told.c_str(), std::min<size_t>(packet.Told.size(), 24)));
+        return;
+    }
     const bool cIsKnown = packet.Who && m_world.valid(cWho) && m_world.all_of<CharacterComponent>(cWho);
-    std::string line = std::string(s_kinds[packet.What]) + "\t" + (cIsKnown ? WhoIs(cWho) : std::string());
+    std::string line = std::string(s_kinds[packet.What]) + "\t" + (cIsKnown ? WhoIs(cWho) + (packet.What == RequestSoul::kStruck ? ArmyOf(cWho) : std::string()) : std::string());
+    if (packet.What == RequestSoul::kCornered) // two seconds are too long now
+    {
+        const auto cBody = FindBody();
+        if (!cBody || cWho != *cBody || m_world.get<OwnerComponent>(*cBody).GetOwner() != acMessage.pPlayer)
+            return;
+        m_next = {};
+    }
     if (packet.What == RequestSoul::kYielded)
     {
         std::string told(packet.Told.c_str(), std::min<size_t>(packet.Told.size(), 120));
@@ -271,6 +342,66 @@ void DragonbornService::OnSoul(const PacketEvent<RequestSoul>& acMessage) noexce
         line += "\t" + told;
     }
     See("did", acMessage.pPlayer, line);
+}
+
+// Somebody struck, and he was there before the blow. Every other game hears it at once, his mind with the next question
+void DragonbornService::Stepped(const Player* apMover, uint32_t aAgainst, const std::string& acTold) noexcept
+{
+    const auto cBody = FindBody();
+    const auto cPart = Split(acTold, '\t');
+    if (!cBody || cPart.size() < 2)
+        return;
+    Player* const pOwner = m_world.get<OwnerComponent>(*cBody).GetOwner();
+    const bool cIsBared = std::strtoul(cPart[1].c_str(), nullptr, 10) == NotifyStep::kBares;
+    if (!pOwner || cIsBared == (pOwner == apMover))
+        return;
+    NotifyStep notify{};
+    notify.Against = aAgainst;
+    notify.For = static_cast<uint32_t>(std::strtoul(cPart[0].c_str(), nullptr, 10));
+    notify.How = static_cast<uint8_t>(std::strtoul(cPart[1].c_str(), nullptr, 10));
+    const auto cIsSomebody = [this](uint32_t aId) { return m_world.valid(static_cast<entt::entity>(aId)) && m_world.all_of<CharacterComponent>(static_cast<entt::entity>(aId)); };
+    const bool cIsLulled = notify.How == NotifyStep::kLulls;
+    if (notify.How == NotifyStep::kDrill || (notify.How > NotifyStep::kRefused && !cIsLulled && !cIsBared && notify.How != NotifyStep::kCalled) || !cIsSomebody(aAgainst) || (notify.For && !cIsSomebody(notify.For)))
+        return;
+    if (cIsBared) // his own game doesn't move that animal
+    {
+        pOwner->Send(notify);
+        return;
+    }
+    if (cIsLulled)
+        notify.Lasts = NotifyStep::kSleeps;
+    if (!GameServer::Get()->SendToPlayersInRange(notify, *cBody, apMover))
+        spdlog::error("{}: SendToPlayersInRange failed", __FUNCTION__);
+    const auto cWho = [this](uint32_t aId)
+    {
+        for (const Player* pPlayer : m_world.GetPlayerManager())
+        {
+            if (pPlayer->GetCharacter() && World::ToInteger(*pPlayer->GetCharacter()) == aId)
+                return "player;" + NameOf(pPlayer);
+        }
+        std::string who = WhoIs(static_cast<entt::entity>(aId));
+        std::replace(who.begin(), who.end(), '\t', ';');
+        return who;
+    };
+    if (m_news.size() < kNews)
+        m_news.emplace_back("stepped", fmt::format("{}\t{}\t{}", notify.How, cWho(aAgainst), notify.For ? cWho(notify.For) : std::string()));
+}
+
+// Something the helper decided about him and an NPC near him or a player: they strike at him so that he learns by it, he holds out his hand to them, or they sit down at his table
+void DragonbornService::Drill(const std::string& acWith, uint8_t aLasts, uint8_t aHow) const noexcept
+{
+    const auto cBody = FindBody();
+    const Player* pPlayer = FindPlayer(acWith);
+    const auto cWith = pPlayer ? pPlayer->GetCharacter() : BodyOf(acWith);
+    if (!cBody || !cWith)
+        return;
+    NotifyStep notify{};
+    notify.Against = World::ToInteger(*cWith);
+    notify.How = aHow;
+    notify.Lasts = aLasts;
+    if (!GameServer::Get()->SendToPlayersInRange(notify, *cBody))
+        spdlog::error("{}: SendToPlayersInRange failed", __FUNCTION__);
+    spdlog::info("The Dragonborn {} {} for {} s", aHow == NotifyStep::kDrill ? "practises with" : aHow == NotifyStep::kSits ? "has at his table" : "holds out his empty hand to", acWith, aLasts);
 }
 
 // Anything off somebody whom a player killed, by whoever
@@ -372,6 +503,102 @@ void DragonbornService::FillChest() noexcept
     }
 }
 
+void DragonbornService::Arm(const std::string& acWhom, const std::string& acItem) noexcept
+{
+    const GameId cWhom = IdOf(acWhom), cItem = IdOf(acItem);
+    if (!cWhom || !cItem || m_news.size() >= kNews)
+        return;
+    for (const auto entity : m_world.view<FormIdComponent, CharacterComponent, InventoryComponent, OwnerComponent>())
+    {
+        const auto& character = m_world.get<CharacterComponent>(entity);
+        if (m_world.get<FormIdComponent>(entity).Id != cWhom || character.IsPlayer() || character.IsDead())
+            continue;
+        auto& content = m_world.get<InventoryComponent>(entity).Content;
+        const bool cHasIt = std::any_of(content.Entries.begin(), content.Entries.end(), [&](const Inventory::Entry& acEntry) { return acEntry.BaseId == cItem && acEntry.Count > 0; });
+        if (!cHasIt)
+        {
+            NotifyInventoryChanges notify{};
+            notify.ServerId = World::ToInteger(entity);
+            notify.OwnershipEpoch = m_world.get<OwnerComponent>(entity).OwnershipEpoch;
+            notify.Item.BaseId = cItem;
+            notify.Item.Count = 1;
+            notify.Item.ExtraWorn = true; // each game puts it on them
+            content.AddOrRemoveEntry(notify.Item);
+            if (!GameServer::Get()->SendToPlayersInRange(notify, entity))
+                spdlog::error("{}: SendToPlayersInRange failed", __FUNCTION__);
+        }
+        spdlog::info("The Dragonborn gives {} {}{}", acWhom, acItem, cHasIt ? ", they had one already" : "");
+        m_news.emplace_back("armed", acWhom + "\t" + acItem);
+        return;
+    }
+}
+
+// What is his comes back to him, out of the bag of whoever carries it, in every game. The helper keeps what he has
+void DragonbornService::TakeBack(uint32_t aServerId, const std::string& acItem, const std::string& acWhom) noexcept
+{
+    const GameId cItem = IdOf(acItem);
+    bool isTaken = false;
+    const auto cEntity = static_cast<entt::entity>(aServerId);
+    if (!cItem || cItem.ModId != m_state.Body.ModId) // nothing but what comes out of his own plugin
+        spdlog::warn("The Dragonborn can't take {}, it was never his", acItem);
+    else if (acWhom.rfind("drop ", 0) == 0) // somebody laid it down
+        isTaken = m_world.GetWorldMemoryService().TakeDrop(static_cast<uint32_t>(std::strtoul(acWhom.c_str() + 5, nullptr, 16)), acItem);
+    else if (acWhom.rfind("chest ", 0) == 0) // or hid it. His own chest has its own way
+    {
+        const auto cBar = acWhom.find('|');
+        const std::string cPlugin = cBar != std::string::npos ? Lower(acWhom.substr(6, cBar - 6)) : std::string();
+        isTaken = !cPlugin.empty() && cPlugin != Lower(kHome) && m_world.GetWorldMemoryService().TakeFromChest(cPlugin, static_cast<uint32_t>(std::strtoul(acWhom.c_str() + cBar + 1, nullptr, 16)), acItem);
+    }
+    else if (!aServerId) // no game has them
+    {
+        const auto cBar = acWhom.find('|');
+        isTaken = cBar != std::string::npos && m_world.GetWorldMemoryService().TakeFromFar(Lower(acWhom.substr(0, cBar)), static_cast<uint32_t>(std::strtoul(acWhom.c_str() + cBar + 1, nullptr, 16)), acItem);
+    }
+    else if (m_world.valid(cEntity) && m_world.all_of<CharacterComponent, InventoryComponent, OwnerComponent>(cEntity))
+    {
+        const auto* pForm = m_world.try_get<FormIdComponent>(cEntity);
+        auto& content = m_world.get<InventoryComponent>(cEntity).Content;
+        if (m_world.get<CharacterComponent>(cEntity).IsPlayer() || (pForm && Lower(TextOf(pForm->Id)) == Lower(acWhom))) // a number is given to somebody else later
+        {
+            const auto cEntries = content.Entries;
+            for (auto entry : cEntries)
+            {
+                if (entry.BaseId != cItem || entry.Count <= 0)
+                    continue;
+                entry.Count = -entry.Count;
+                content.AddOrRemoveEntry(entry);
+                NotifyInventoryChanges notify{};
+                notify.ServerId = aServerId;
+                notify.OwnershipEpoch = m_world.get<OwnerComponent>(cEntity).OwnershipEpoch;
+                notify.Item = entry;
+                notify.Item.ExtraWorn = notify.Item.ExtraWornLeft = false; // off with it, whether they wear it or not
+                if (!GameServer::Get()->SendToPlayersInRange(notify, cEntity))
+                    spdlog::error("{}: SendToPlayersInRange failed", __FUNCTION__);
+                isTaken = true;
+            }
+        }
+    }
+    spdlog::info("The Dragonborn takes {} back from {:X} {}: {}", acItem, aServerId, acWhom, isTaken ? "he has it" : "it isn't there");
+}
+
+// Whoever wouldn't give it back and lost the fight. Their own game says that they are dead, as after any other blow
+void DragonbornService::Fell(uint32_t aServerId) const noexcept
+{
+    const auto cEntity = static_cast<entt::entity>(aServerId);
+    const auto cBody = FindBody();
+    if (!cBody || cEntity == *cBody || !m_world.valid(cEntity) || !m_world.all_of<CharacterComponent, FormIdComponent, MovementComponent>(cEntity) || !m_world.all_of<MovementComponent>(*cBody))
+        return;
+    const auto& character = m_world.get<CharacterComponent>(cEntity);
+    const float cFar = glm::distance(static_cast<const glm::vec3&>(m_world.get<MovementComponent>(cEntity).Position), static_cast<const glm::vec3&>(m_world.get<MovementComponent>(*cBody).Position));
+    if (character.IsPlayer() || character.IsDead() || cFar > kFellsWithin || m_world.GetWorldStoreService().IsInQuest(m_world.get<FormIdComponent>(cEntity).Id))
+        return;
+    NotifyHealthChangeBroadcast notify{};
+    notify.Id = aServerId;
+    notify.DeltaHealth = -100000.f;
+    GameServer::Get()->SendToPlayersInRange(notify, cEntity);
+    spdlog::info("{:X} {} falls by the Dragonborn's hand", aServerId, TextOf(m_world.get<FormIdComponent>(cEntity).Id));
+}
+
 void DragonbornService::MarkOnMap(NotifyMapUpdate& aMap) const noexcept
 {
     if (!bDragonborn || !m_mark)
@@ -425,6 +652,7 @@ void DragonbornService::OnUpdate(const UpdateEvent&) noexcept
         Tell();
     }
 
+    TearWires();
     const auto cNow = std::chrono::steady_clock::now();
     if (cNow < m_next)
         return;
@@ -492,7 +720,7 @@ void DragonbornService::Send(uint16_t aPort) noexcept
     const auto& calendar = m_world.GetCalendarService();
     const auto [cDay, cMonth, cYear] = calendar.GetDate();
     const auto cWorld = store.WorldDir().u8string();
-    httplib::Params params{{"world", std::string(cWorld.begin(), cWorld.end())}, {"days", fmt::format("{:.4f}", calendar.GetDays())}, {"day", std::to_string(cDay)}, {"month", std::to_string(cMonth + 1)}, {"dated", calendar.HasDate() ? "1" : "0"}, {"mail", "1"}, {"eats", "1"}, {"builder", sBuilder.c_str()}, {"wings", bWingsEveryDeath ? "every" : "first"}, {"forgives", bForgivesInWrath ? "1" : "0"}, {"quests", bQuests ? "1" : "0"}};
+    httplib::Params params{{"world", std::string(cWorld.begin(), cWorld.end())}, {"days", fmt::format("{:.4f}", calendar.GetDays())}, {"day", std::to_string(cDay)}, {"month", std::to_string(cMonth + 1)}, {"dated", calendar.HasDate() ? "1" : "0"}, {"mail", "1"}, {"eats", "1"}, {"snaps", "1"}, {"builder", sBuilder.c_str()}, {"wings", bWingsEveryDeath ? "every" : "first"}, {"forgives", bForgivesInWrath ? "1" : "0"}, {"quests", bQuests ? "1" : "0"}};
     const auto where = [&](entt::entity aEntity)
     {
         const auto& cell = m_world.get<CellIdComponent>(aEntity);
@@ -554,6 +782,119 @@ void DragonbornService::Send(uint16_t aPort) noexcept
             }
         }
     }
+    if (const auto cEyes = FindBody(); cEyes && !m_world.get<CharacterComponent>(*cEyes).IsDead()) // what he sees when he looks up
+    {
+        const auto& place = m_world.get<CellIdComponent>(*cEyes);
+        const glm::vec3 cHere = m_world.get<MovementComponent>(*cEyes).Position;
+        std::vector<std::pair<float, entt::entity>> sees;
+        for (const auto entity : m_world.view<FormIdComponent, CharacterComponent, CellIdComponent, MovementComponent>())
+        {
+            const auto& cell = m_world.get<CellIdComponent>(entity);
+            if (entity == *cEyes || m_world.get<CharacterComponent>(entity).IsPlayer() || cell.WorldSpaceId != place.WorldSpaceId || (!cell.WorldSpaceId && cell.Cell != place.Cell))
+                continue;
+            if (const float cFar = glm::distance(static_cast<const glm::vec3&>(m_world.get<MovementComponent>(entity).Position), cHere); cFar < kSees)
+                sees.emplace_back(cFar, entity);
+        }
+        std::sort(sees.begin(), sees.end(), [](const auto& acLeft, const auto& acRight) { return acLeft.first < acRight.first; });
+        for (size_t i = 0; i < std::min(sees.size(), kMostSeen); ++i)
+        {
+            const auto& character = m_world.get<CharacterComponent>(sees[i].second);
+            params.emplace("near", WhoIs(sees[i].second) + "\t" + std::to_string((character.IsDead() ? 1 : 0) | (character.IsWeaponDrawn() ? 2 : 0)));
+        }
+    }
+    // Who carries something that comes out of his plugin: he knows by himself what of it he misses
+    params.emplace("claims", "2");
+    params.emplace("flee", "1"); // nearly dead he can run
+    params.emplace("imbues", "1"); // the games can put an enchantment into a piece somebody carries, and he can empty his chest for trade
+    params.emplace("hands", "1"); // spells taken back while they are cast do no harm any more
+    if (const auto cHim = FindBody())
+        params.emplace("holding", m_world.ctx().at<HandsService>().IsHolding(*cHim) ? "1" : "0");
+    params.emplace("small", "1"); // the empty hand, guests on chairs, things in rooms, and the new work for his hands
+    params.emplace("between", "1"); // the games know how he steps between a blow and whoever it's meant for
+    params.emplace("callback", "1"); // and how he calls back a blow of his own
+    params.emplace("arms", "1"); // he can give his friends armor
+    params.emplace("gifts", "2"); // he can hand somebody what he made for them, teach a spell and take one back
+    params.emplace("dyes", "1");  // and give a piece back as fine as it was, see QuestReward::kFine
+    for (const auto& taken : m_world.GetWorldMemoryService().GetTaken()) // what somebody takes out of his house
+    {
+        if (std::chrono::steady_clock::now() - taken.At < std::chrono::minutes(1))
+            params.emplace("robbed", fmt::format("{}\t{:06X}", taken.Player, taken.Id));
+    }
+    params.emplace("blows", "1"); // the games tell every blow against him, not only the first of a fight
+    if (const GameId cHis = IdOf(fmt::format("{}|{:X}", kPlugin, kBody)))
+    {
+        const auto cHim = FindBody();
+        for (const auto entity : m_world.view<CharacterComponent, InventoryComponent, CellIdComponent, MovementComponent>())
+        {
+            const auto& character = m_world.get<CharacterComponent>(entity);
+            if ((cHim && entity == *cHim) || character.IsPlayerSummon())
+                continue;
+            std::string things;
+            for (const auto& entry : m_world.get<InventoryComponent>(entity).Content.Entries)
+            {
+                if (entry.BaseId.ModId == cHis.ModId && entry.Count > 0)
+                    things += fmt::format("{}{}*{}", things.empty() ? "" : ",", TextOf(entry.BaseId), entry.Count);
+            }
+            if (things.empty())
+                continue;
+            std::string player;
+            if (character.IsPlayer())
+            {
+                for (const Player* pPlayer : m_world.GetPlayerManager())
+                {
+                    if (store.IsInWorld(pPlayer) && pPlayer->GetCharacter() == entity)
+                        player = NameOf(pPlayer);
+                }
+                if (player.empty())
+                    continue;
+            }
+            const auto& cell = m_world.get<CellIdComponent>(entity);
+            params.emplace("gear", fmt::format("{}\t{}\t{}\t{}\t{}\t{}", player, character.IsDead() ? 1 : 0, things, TextOf(cell.WorldSpaceId), TextOf(cell.Cell), WhoIs(entity)));
+        }
+    }
+    // Who storms a city or is on the way to one: how many, about where, and those next to him
+    if (const GameId cArmy = IdOf("TogetherBattles.esp|800"))
+    {
+        const auto cHim = FindBody();
+        const auto* pHim = cHim ? m_world.try_get<MovementComponent>(*cHim) : nullptr;
+        std::vector<std::pair<float, entt::entity>> raiders;
+        std::vector<glm::vec3> spots;
+        std::string world;
+        for (const auto entity : m_world.view<CharacterComponent, CellIdComponent, MovementComponent>())
+        {
+            const auto& character = m_world.get<CharacterComponent>(entity);
+            const GameId& base = character.BaseId.Id;
+            const auto cWho = character.SpawnTag.ModId == NotifySpawnEnemies::kBattleTag && base.ModId == cArmy.ModId ? BattleSide::WhoIs(base.BaseId) : std::nullopt;
+            if (!cWho || cWho->Is != BattleSide::kRaider || character.IsDead())
+                continue;
+            const auto& cell = m_world.get<CellIdComponent>(entity);
+            const glm::vec3 cPosition = static_cast<const glm::vec3&>(m_world.get<MovementComponent>(entity).Position);
+            if (cell.WorldSpaceId)
+            {
+                world = TextOf(cell.WorldSpaceId);
+                spots.push_back(cPosition);
+            }
+            if (pHim)
+            {
+                const auto& his = m_world.get<CellIdComponent>(*cHim);
+                const float cFar = glm::distance(cPosition, static_cast<const glm::vec3&>(pHim->Position));
+                if (cFar < kAround && (his.WorldSpaceId ? his.WorldSpaceId == cell.WorldSpaceId : his.Cell == cell.Cell))
+                    raiders.emplace_back(cFar, entity);
+            }
+        }
+        if (!spots.empty())
+        {
+            // The one in the middle of them: between two crowds there may be nobody
+            glm::vec3 middle{};
+            for (const auto& spot : spots)
+                middle += spot / static_cast<float>(spots.size());
+            const auto cAt = *std::min_element(spots.begin(), spots.end(), [&](const glm::vec3& a, const glm::vec3& b) { return glm::distance(a, middle) < glm::distance(b, middle); });
+            params.emplace("war", fmt::format("{}\t{}\t{:.0f}\t{:.0f}\t{:.0f}", spots.size(), world, cAt.x, cAt.y, cAt.z));
+        }
+        std::sort(raiders.begin(), raiders.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (size_t i = 0; i < std::min(raiders.size(), kMostRaiders); ++i)
+            params.emplace("raider", WhoIs(raiders[i].second));
+    }
     if (const GameId cMeet = m_meet.empty() ? GameId{} : IdOf(m_meet)) // whoever he wants to talk to, where they really are
     {
         for (const auto entity : m_world.view<FormIdComponent, CharacterComponent, CellIdComponent, MovementComponent>())
@@ -564,6 +905,8 @@ void DragonbornService::Send(uint16_t aPort) noexcept
             break;
         }
     }
+    m_world.ctx().at<BattleService>().Report(params);
+    params.emplace("tidies", "1");
     params.emplace("chested", fmt::format("{}:{}", m_run, m_lastMoved));
     for (const auto& moved : m_moved)
         params.emplace("chest", fmt::format("{}\t{}\t{}\t{}", moved.Number, moved.Player, moved.Item, moved.Count));
@@ -587,6 +930,12 @@ void DragonbornService::Send(uint16_t aPort) noexcept
     params.emplace("shelf", shelf);
     params.emplace("home", m_homeEdition.empty() ? "-" : m_homeEdition); // it hears with that that the games know how
     params.emplace("things", m_thingsEdition.empty() ? "-" : m_thingsEdition);
+    params.emplace("visits", NpcTalkService::CanVisit() ? "1" : "0");
+    params.emplace("acts", "1");
+    params.emplace("wires", bTripwires ? "1" : "0");
+    params.emplace("serves", "1");
+    params.emplace("leans", "1");
+    params.emplace("beds", "1");
     std::thread(&DragonbornService::Ask, m_inbox, aPort, httplib::detail::params_to_query_str(params)).detach();
 }
 
@@ -600,13 +949,15 @@ void DragonbornService::Read(const std::string& acAnswer) noexcept
     m_with.clear();
     m_mark.reset();
     bool hasChest = false;
-    std::string meet;
+    std::string meet, holds, held;
     for (const auto& line : Split(acAnswer, '\n'))
     {
         const auto cPart = Split(line, '\t');
         if (cPart.empty())
             continue;
         const std::string& what = cPart[0];
+        if (m_world.ctx().at<BattleService>().Hear(cPart))
+            continue;
         if ((what == "at" || what == "go") && cPart.size() >= 6)
         {
             const glm::vec3 cPosition{std::strtof(cPart[3].c_str(), nullptr), std::strtof(cPart[4].c_str(), nullptr), std::strtof(cPart[5].c_str(), nullptr)};
@@ -629,9 +980,11 @@ void DragonbornService::Read(const std::string& acAnswer) noexcept
                                                                 {"wheel", NotifyDragonborn::kWheel},         {"bench", NotifyDragonborn::kBench},     {"chop", NotifyDragonborn::kChop},       {"mine", NotifyDragonborn::kMine},
                                                                 {"enchanter", NotifyDragonborn::kEnchanter}, {"alchemy", NotifyDragonborn::kAlchemy}, {"cook", NotifyDragonborn::kCook},       {"hammer", NotifyDragonborn::kHammer},
                                                                 {"mill", NotifyDragonborn::kMill},           {"pray", NotifyDragonborn::kPray},       {"farm", NotifyDragonborn::kFarm},       {"sweep", NotifyDragonborn::kSweep},
-                                                                {"warm", NotifyDragonborn::kWarm},           {"look", NotifyDragonborn::kLook},       {"pick", NotifyDragonborn::kPick},
+                                                                {"warm", NotifyDragonborn::kWarm},           {"look", NotifyDragonborn::kLook},       {"pick", NotifyDragonborn::kPick}, {"shelve", NotifyDragonborn::kShelve},
                                                                 {"desk", NotifyDragonborn::kDesk},           {"eat", NotifyDragonborn::kEat},         {"drink", NotifyDragonborn::kDrink},
-                                                                {"bed", NotifyDragonborn::kBed}};
+                                                                {"bed", NotifyDragonborn::kBed},             {"offer", NotifyDragonborn::kOffer},     {"setdown", NotifyDragonborn::kSetDown}, {"knot", NotifyDragonborn::kKnot},
+                                                                {"dig", NotifyDragonborn::kDig},             {"kneel", NotifyDragonborn::kKneel},     {"lean", NotifyDragonborn::kLean},       {"serve", NotifyDragonborn::kServe},
+                                                                {"stool", NotifyDragonborn::kStool}};
             const auto cWork = s_works.find(cPart[1]);
             m_state.Thing = cWork != s_works.end() ? IdOf(cPart[2]) : GameId{};
             m_state.Task = m_state.Thing ? cWork->second : static_cast<uint8_t>(NotifyDragonborn::kNoWork);
@@ -639,17 +992,64 @@ void DragonbornService::Read(const std::string& acAnswer) noexcept
         else if (what == "strike" && cPart.size() >= 2)
             m_state.Strike = IdOf(cPart[1]);
         else if (what == "looks" && cPart.size() >= 2)
-            m_state.Looks = static_cast<uint8_t>(std::strtoul(cPart[1].c_str(), nullptr, 10));
+            m_state.Looks = static_cast<uint16_t>(std::strtoul(cPart[1].c_str(), nullptr, 10));
+        else if (what == "between" && cPart.size() >= 2) // how sure he is of it, then for whom he doesn't do it
+        {
+            m_state.Between = static_cast<uint8_t>(std::min(100ul, std::strtoul(cPart[1].c_str(), nullptr, 10)));
+            for (size_t i = 2; i < cPart.size() && m_state.NotFor.size() < 32; ++i)
+            {
+                const Player* pNot = FindPlayer(cPart[i]);
+                if (const auto cNot = pNot ? pNot->GetCharacter() : BodyOf(cPart[i]))
+                    m_state.NotFor.push_back(World::ToInteger(*cNot));
+            }
+        }
+        else if (what == "callback" && cPart.size() >= 2) // how surely he calls back a blow of his own
+            m_state.Calls = static_cast<uint8_t>(std::min(100ul, std::strtoul(cPart[1].c_str(), nullptr, 10)));
+        else if (what == "tries" && cPart.size() >= 2) // one blow at his post, to learn it
+        {
+            if (const auto cHim = FindBody())
+            {
+                NotifyStep notify{};
+                notify.Against = World::ToInteger(*cHim);
+                notify.How = NotifyStep::kTries;
+                notify.For = cPart.size() > 2 ? std::strtoul(cPart[2].c_str(), nullptr, 10) % 360 : 360;
+                notify.Lasts = static_cast<uint8_t>(std::min(2ul, std::strtoul(cPart[1].c_str(), nullptr, 10)));
+                if (!GameServer::Get()->SendToPlayersInRange(notify, *cHim))
+                    spdlog::error("{}: SendToPlayersInRange failed", __FUNCTION__);
+            }
+        }
+        else if (what == "drill" && cPart.size() >= 3)
+            Drill(cPart[1], static_cast<uint8_t>(std::min(120ul, std::strtoul(cPart[2].c_str(), nullptr, 10))), NotifyStep::kDrill);
+        else if (what == "open" && cPart.size() >= 3) // to a player
+            Drill(cPart[1], static_cast<uint8_t>(std::clamp(std::strtoul(cPart[2].c_str(), nullptr, 10), 2ul, 10ul)), NotifyStep::kOpenHand);
+        else if (what == "seat" && cPart.size() >= 2)
+            Drill(cPart[1], 0, NotifyStep::kSits);
+        else if (what == "hand" && cPart.size() >= 2)
+            m_state.Hand = cPart[1] == "1";
         else if (what == "high" && cPart.size() >= 2)
             m_state.Height = std::strtof(cPart[1].c_str(), nullptr);
         else if (what == "health" && cPart.size() >= 2)
             m_state.Health = std::strtof(cPart[1].c_str(), nullptr);
         else if (what == "might" && cPart.size() >= 4)
-            m_state.Might = {std::strtof(cPart[1].c_str(), nullptr), std::strtof(cPart[2].c_str(), nullptr), std::strtof(cPart[3].c_str(), nullptr), std::strtof(cPart[cPart.size() > 4 ? 4 : 2].c_str(), nullptr)};
+            m_state.Might = {std::strtof(cPart[1].c_str(), nullptr), std::strtof(cPart[2].c_str(), nullptr), std::strtof(cPart[3].c_str(), nullptr), std::strtof(cPart[cPart.size() > 4 ? 4 : 2].c_str(), nullptr), cPart.size() > 5 ? std::strtof(cPart[5].c_str(), nullptr) : 1.f};
         else if (what == "mark" && cPart.size() >= 4)
             m_mark = glm::vec3{std::strtof(cPart[1].c_str(), nullptr), std::strtof(cPart[2].c_str(), nullptr), std::strtof(cPart[3].c_str(), nullptr)};
         else if (what == "bless" && cPart.size() >= 3)
             Bless(cPart[1], static_cast<uint8_t>(std::strtoul(cPart[2].c_str(), nullptr, 10)), {});
+        else if (what == "whisk" && cPart.size() >= 7) // he snapped his fingers, and they are there
+        {
+            if (Player* pPlayer = FindPlayer(cPart[1]))
+            {
+                TeleportCommandResponse response{};
+                response.WorldSpaceId = IdOf(cPart[2]);
+                response.CellId = IdOf(cPart[3]);
+                response.Position.x = std::strtof(cPart[4].c_str(), nullptr);
+                response.Position.y = std::strtof(cPart[5].c_str(), nullptr);
+                response.Position.z = std::strtof(cPart[6].c_str(), nullptr);
+                pPlayer->Send(response);
+                spdlog::info("The Dragonborn snaps his fingers and moves {}", cPart[1]);
+            }
+        }
         else if (what == "weather" && cPart.size() >= 2)
             Bless({}, 0, IdOf(cPart[1]));
         else if (what == "slay" && cPart.size() >= 3) // far from every player
@@ -658,6 +1058,55 @@ void DragonbornService::Read(const std::string& acAnswer) noexcept
             const bool cIsDone = cBar != std::string::npos && m_world.GetWorldMemoryService().KillFar(Lower(cPart[1].substr(0, cBar)), static_cast<uint32_t>(std::strtoul(cPart[1].c_str() + cBar + 1, nullptr, 16)), cPart[2] == "1" || cPart[2] == "2", bQuests && cPart[2] == "2");
             if (m_news.size() < kNews)
                 m_news.emplace_back("slain", cPart[1] + (cIsDone ? "\t1" : "\t0"));
+        }
+        else if (what == "carries") // ids with *count behind them
+        {
+            s_carries.clear();
+            for (size_t i = 1; i < cPart.size() && s_carries.size() < 24; ++i)
+            {
+                const auto cStar = cPart[i].find('*');
+                if (const GameId cItem = IdOf(cPart[i].substr(0, cStar)))
+                    s_carries.emplace_back(cItem, cStar == std::string::npos ? 1 : std::clamp(std::atoi(cPart[i].c_str() + cStar + 1), 1, 300));
+            }
+        }
+        else if (what == "tidy" && cPart.size() >= 4) // back on the shelf
+        {
+            const auto cAt = Split(cPart[2], ' '), cTurn = Split(cPart[3], ' ');
+            const auto cNumber = [](const std::string& acText) { return std::strtof(acText.c_str(), nullptr); };
+            if (cAt.size() == 3 && cTurn.size() == 3 && m_world.GetWorldMemoryService().PutRight(kHome, static_cast<uint32_t>(std::strtoul(cPart[1].c_str(), nullptr, 16)), {cNumber(cAt[0]), cNumber(cAt[1]), cNumber(cAt[2])},
+                                                                                                 {cNumber(cTurn[0]), cNumber(cTurn[1]), cNumber(cTurn[2])}))
+                m_news.emplace_back("tidied", cPart[1]);
+        }
+        else if (what == "pick" && cPart.size() >= 2) // what somebody left lying in his house
+        {
+            int32_t count = 0;
+            if (const std::string cItem = m_world.GetWorldMemoryService().TakeLeft(static_cast<uint32_t>(std::strtoul(cPart[1].c_str(), nullptr, 16)), kHome, count); !cItem.empty())
+            {
+                spdlog::info("The Dragonborn tidies up {} x{}", cItem, count);
+                m_news.emplace_back("picked", cPart[1] + "\t" + cItem + "\t" + std::to_string(count));
+            }
+        }
+        else if (what == "take" && cPart.size() >= 4)
+            TakeBack(static_cast<uint32_t>(std::strtoul(cPart[1].c_str(), nullptr, 10)), cPart[2], cPart[3]);
+        else if (what == "arm" && cPart.size() >= 3)
+            Arm(cPart[1], cPart[2]);
+        else if (what == "fell" && cPart.size() >= 2)
+            Fell(static_cast<uint32_t>(std::strtoul(cPart[1].c_str(), nullptr, 10)));
+        else if (what == "lay" && cPart.size() >= 7) // somebody carried this body there: plugin|id, cell, world, spot
+        {
+            const auto cBar = cPart[1].find('|');
+            const auto cPlace = [](const std::string& acText) { return acText == "-" ? std::string() : acText; };
+            const bool cLies = cBar != std::string::npos && m_world.GetWorldMemoryService().LayBody(Lower(cPart[1].substr(0, cBar)), static_cast<uint32_t>(std::strtoul(cPart[1].c_str() + cBar + 1, nullptr, 16)), cPlace(cPart[2]), cPlace(cPart[3]), {std::strtof(cPart[4].c_str(), nullptr), std::strtof(cPart[5].c_str(), nullptr), std::strtof(cPart[6].c_str(), nullptr)});
+            if (m_news.size() < kNews)
+                m_news.emplace_back("laid", cPart[1] + (cLies ? "\t1" : "\t0"));
+        }
+        else if (what == "raise" && cPart.size() >= 2) // from the dead, wherever they are
+        {
+            const auto cBar = cPart[1].find('|');
+            const bool cIsUp = cBar != std::string::npos && m_world.GetWorldMemoryService().BringBack(Lower(cPart[1].substr(0, cBar)), static_cast<uint32_t>(std::strtoul(cPart[1].c_str() + cBar + 1, nullptr, 16)), true);
+            spdlog::info("The Dragonborn raises {}: {}", cPart[1], cIsUp ? "alive again" : "they weren't dead");
+            if (m_news.size() < kNews)
+                m_news.emplace_back("raised", cPart[1] + (cIsUp ? "\t1" : "\t0"));
         }
         else if (what == "quest" && cPart.size() >= 4 && bQuests)
         {
@@ -682,18 +1131,88 @@ void DragonbornService::Read(const std::string& acAnswer) noexcept
         }
         else if (what == "say" && cPart.size() >= 3)
             SayAloud(cPart[1], cPart[2]);
+        else if (what == "holds" && cPart.size() >= 3) // as long as he wants it, every time
+        {
+            holds = cPart[1];
+            held = cPart[2];
+        }
+        else if (what == "act" && cPart.size() >= 3) // a movement of anybody's: key, what (NpcTalkService, IsGesture), whom they turn to
+        {
+            const auto cWho = BodyOf(cPart[1]);
+            std::optional<entt::entity> to;
+            if (cPart.size() >= 4 && cPart[3].rfind('@', 0) == 0) // a player
+            {
+                const Player* pPlayer = FindPlayer(cPart[3].substr(1));
+                to = pPlayer ? pPlayer->GetCharacter() : std::nullopt;
+            }
+            else if (cPart.size() >= 4)
+                to = BodyOf(cPart[3]);
+            if (cWho && (to || cPart[2] != "fight"))
+                m_world.ctx().at<NpcTalkService>().Gesture(*cWho, cPart[2], to ? World::ToInteger(*to) : 0);
+        }
         else if (what == "letter" && cPart.size() >= 5)
             Deliver({static_cast<uint32_t>(std::strtoul(cPart[1].c_str(), nullptr, 10)), cPart[2], cPart[3], cPart[4]});
         else if (what == "book" && cPart.size() >= 5)
             Shelve({static_cast<uint32_t>(std::strtoul(cPart[1].c_str(), nullptr, 10)), cPart[2], cPart[3], cPart[4]});
         else if (what == "settle" && cPart.size() >= 3) // an outlaw who lives at his farm from now on
             m_world.ctx().at<NpcTalkService>().Settle(cPart[1], cPart[2], true);
+        else if (what == "visit" && cPart.size() >= 8) // a friend is at his farm: key, name, cell, world, spot, turn
+        {
+            const auto cPlace = [](const std::string& acText) { return acText == "-" ? std::string() : acText; };
+            const bool cGoes = m_world.ctx().at<NpcTalkService>().Visit(cPart[1], cPart[2], cPlace(cPart[3]), cPlace(cPart[4]), {std::strtof(cPart[5].c_str(), nullptr), std::strtof(cPart[6].c_str(), nullptr), std::strtof(cPart[7].c_str(), nullptr)}, cPart.size() >= 9 ? std::strtof(cPart[8].c_str(), nullptr) : 0.f);
+            if (!cGoes && m_news.size() < kNews)
+                m_news.emplace_back("stays", cPart[1]);
+        }
+        else if (what == "visited" && cPart.size() >= 2) // and home again
+            m_world.ctx().at<NpcTalkService>().EndVisit(cPart[1]);
         else if (what == "home" && cPart.size() >= 4)
             Furnish(cPart[1], cPart[2], cPart[3]);
         else if (what == "things" && cPart.size() >= 2)
             PutDown(cPart[1], cPart.size() >= 3 ? cPart[2] : "");
+        else if (what == "wire" && cPart.size() >= 4 && bTripwires) // name, from, to, and who knows of it
+        {
+            const auto cSpot = [](const std::string& acText)
+            {
+                glm::vec3 spot{};
+                static_cast<void>(std::sscanf(acText.c_str(), "%f,%f,%f", &spot.x, &spot.y, &spot.z));
+                return spot;
+            };
+            std::set<std::string> knows;
+            for (const auto& one : Split(cPart.size() >= 5 ? cPart[4] : "", ' '))
+                knows.insert(one);
+            std::set<std::string> falls;
+            for (const auto& one : Split(cPart.size() >= 6 ? cPart[5] : "", ' '))
+                falls.insert(one);
+            m_wires.Set(cPart[1], cSpot(cPart[2]), cSpot(cPart[3]), std::move(knows), std::move(falls));
+        }
+        else if (what == "unwire" && cPart.size() >= 2)
+            m_wires.Remove(cPart[1]);
         else if (what == "key" && cPart.size() >= 2)
             HandKey(cPart[1]);
+        else if (what == "gift" && cPart.size() >= 6 && std::atof(cPart[5].c_str()) > 1.0) // a piece of theirs, back as fine as it was
+            HandGift(cPart[1], cPart[2], cPart[3], std::clamp(static_cast<int>(std::lround(std::atof(cPart[5].c_str()) * 100.0)), 101, 2000), QuestReward::kFine);
+        else if (what == "gift" && cPart.size() >= 4) // something he made for them
+            HandGift(cPart[1], cPart[2], cPart[3], cPart.size() >= 5 ? std::clamp(std::atoi(cPart[4].c_str()), 1, 1000) : 1);
+        else if (what == "teach" && cPart.size() >= 4) // a spell he knows
+            HandGift(cPart[1], cPart[2], cPart[3], 1, QuestReward::kSpell);
+        else if (what == "takeback" && cPart.size() >= 5) // what they stole from him
+            HandGift(cPart[1], cPart[2], cPart[3], std::clamp(std::atoi(cPart[4].c_str()), 1, 1000), QuestReward::kTakeBack);
+        else if (what == "imbue" && cPart.size() >= 4) // an enchantment for a piece of theirs
+            HandGift(cPart[1], cPart[2], cPart[3], 1, QuestReward::kImbue);
+        else if (what == "trade" && cPart.size() >= 2) // goods in the chest for trade at his place: all of this kind
+        {
+            const bool cIsTaken = m_world.GetWorldMemoryService().TakeFromChest(Lower(kHome), kTradeChest, cPart[1]);
+            spdlog::info("The Dragonborn takes {} out of the chest for trade: {}", cPart[1], cIsTaken ? "he has it" : "it isn't there");
+        }
+        else if (what == "unlearn" && cPart.size() >= 3)
+            HandSpells(cPart[1], cPart[2]);
+        else if (what == "books" && cPart.size() >= 2) // they stand in his library again
+        {
+            std::vector<uint32_t> ids;
+            for (const auto& cId : Split(cPart[1], ' '))
+                ids.push_back(static_cast<uint32_t>(std::strtoul(cId.c_str(), nullptr, 16)));
+            m_world.GetWorldMemoryService().PutBack(kHome, ids);
+        }
         else if (what == "chest" && cPart.size() >= 2)
         {
             hasChest = true;
@@ -716,18 +1235,44 @@ void DragonbornService::Read(const std::string& acAnswer) noexcept
             HandOver(static_cast<uint32_t>(std::strtoul(cPart[1].c_str(), nullptr, 10)), cPart[2], static_cast<uint32_t>(std::strtoul(cPart[3].c_str(), nullptr, 10)));
     }
     m_meet = std::move(meet);
+    HoldHands(holds, held);
     if (!hasChest) // switched off, then it is a chest like any other
     {
         m_chest.reset();
         m_moved.clear();
     }
-    static const std::map<std::string, uint8_t> s_modes{{"stay", NotifyDragonborn::kStay}, {"walk", NotifyDragonborn::kWalk}, {"sleep", NotifyDragonborn::kSleep}, {"follow", NotifyDragonborn::kFollow}, {"hunt", NotifyDragonborn::kHunt}, {"fly", NotifyDragonborn::kFly}};
+    static const std::map<std::string, uint8_t> s_modes{{"stay", NotifyDragonborn::kStay}, {"walk", NotifyDragonborn::kWalk}, {"sleep", NotifyDragonborn::kSleep}, {"follow", NotifyDragonborn::kFollow}, {"hunt", NotifyDragonborn::kHunt}, {"fly", NotifyDragonborn::kFly},
+                                                        {"flee", 7}}; // kRunsAway in the client
     const auto cMode = s_modes.find(m_mode);
     m_state.Doing = cMode != s_modes.end() ? cMode->second : NotifyDragonborn::kAway;
     if (m_with.size() > 1 && m_with[0] == '#') // an NPC, by the server's own number
         m_state.PlayerServerId = static_cast<uint32_t>(std::strtoul(m_with.c_str() + 1, nullptr, 10));
     else if (const Player* pWith = m_with.empty() ? nullptr : FindPlayer(m_with); pWith && pWith->GetCharacter())
         m_state.PlayerServerId = World::ToInteger(*pWith->GetCharacter());
+}
+
+void DragonbornService::HoldHands(const std::string& acWho, const std::string& acWhom) noexcept
+{
+    auto& hands = m_world.ctx().at<HandsService>();
+    const auto cHim = FindBody();
+    if (acWho.empty() || acWhom.empty())
+    {
+        if (std::exchange(m_isHandInHand, false) && cHim)
+            hands.LetGo(*cHim);
+        return;
+    }
+    const auto cBodyOf = [&](const std::string& acName) -> std::optional<entt::entity>
+    {
+        if (acName == "-")
+            return cHim;
+        if (acName[0] != '@')
+            return BodyOf(acName);
+        const Player* pPlayer = FindPlayer(acName.substr(1));
+        return pPlayer && m_world.GetWorldStoreService().IsInWorld(pPlayer) ? pPlayer->GetCharacter() : std::nullopt;
+    };
+    const auto cWho = cBodyOf(acWho), cWhom = cBodyOf(acWhom);
+    if (cWho && cWhom && hands.Take(*cWho, *cWhom))
+        m_isHandInHand = true;
 }
 
 // The game that has his body moves him. When nobody has it, the first one he is near to brings him in, the others get him like every NPC.
@@ -764,16 +1309,43 @@ void DragonbornService::Tell() noexcept
         notify.Doing = cIsNear ? m_state.Doing : static_cast<uint8_t>(NotifyDragonborn::kAway);
         notify.IsMover = cIsNear && pPlayer == pMover;
         notify.Shout = notify.IsMover ? m_state.Shout : GameId{};
-        notify.Strike = notify.IsMover ? m_state.Strike : GameId{};
-        const uint64_t cTells = notify.Doing | notify.Looks << 8 | static_cast<uint64_t>(notify.Task) << 16 | static_cast<uint64_t>(notify.Thing.BaseId) << 24;
+        notify.Strike = notify.IsMover || notify.Doing == NotifyDragonborn::kFly ? m_state.Strike : GameId{}; // in the air the others see him gather it
+        const uint64_t cTells = notify.Doing | static_cast<uint64_t>(notify.Looks) << 8 | static_cast<uint64_t>(notify.Task) << 24 | static_cast<uint64_t>(notify.Thing.BaseId) << 32;
         auto& told = m_told[pPlayer->GetConnectionId()];
-        if (!notify.IsMover && told == cTells && notify.Doing != NotifyDragonborn::kAway)
+        if (!notify.IsMover && told == cTells && !notify.Strike && notify.Doing != NotifyDragonborn::kAway)
             continue;
         if (notify.Doing == NotifyDragonborn::kAway && told == kToldAway && !(leaves && pPlayer == pMover)) // whoever still has him hears it again
             continue;
         told = notify.Doing == NotifyDragonborn::kAway ? kToldAway : cTells;
         pPlayer->Send(notify);
     }
+}
+
+// acKey: skyrim_esm_1a66e or skyrim.esm_1a66e
+std::optional<entt::entity> DragonbornService::BodyOf(const std::string& acKey) const noexcept
+{
+    if (acKey.rfind("temp", 0) == 0 && acKey.find('_') == std::string::npos) // the key NpcTalkService gives somebody who only exists in the games
+    {
+        const auto cEntity = static_cast<entt::entity>(static_cast<uint32_t>(std::strtoul(acKey.c_str() + 4, nullptr, 16)));
+        return m_world.valid(cEntity) && m_world.all_of<CharacterComponent>(cEntity) ? std::optional(cEntity) : std::nullopt;
+    }
+    const auto cUnder = acKey.rfind('_');
+    if (cUnder == std::string::npos)
+        return std::nullopt;
+    std::string plugin = Lower(acKey.substr(0, cUnder)), mod;
+    std::replace(plugin.begin(), plugin.end(), '.', '_');
+    const auto cBase = std::strtoul(acKey.c_str() + cUnder + 1, nullptr, 16);
+    for (const auto entity : m_world.view<FormIdComponent, CharacterComponent>())
+    {
+        const GameId& id = m_world.get<FormIdComponent>(entity).Id;
+        if (id.BaseId != cBase || !WorldFiles::ModIdToName(m_world, id.ModId, mod))
+            continue;
+        mod = Lower(mod);
+        std::replace(mod.begin(), mod.end(), '.', '_');
+        if (mod == plugin)
+            return entity;
+    }
+    return std::nullopt;
 }
 
 // Him, or whoever he talks to. Only when their body is there, and only whoever is close hears it.
@@ -883,6 +1455,30 @@ void DragonbornService::Furnish(const std::string& acEdition, const std::string&
 }
 
 // All of them that stand there now, "plugin|id,x,y,z,degrees;..."
+// Somebody walked into a cord: every game sees them fall, and the helper hears of it with the next question, which comes at once
+void DragonbornService::TearWires() noexcept
+{
+    if (!bTripwires)
+        m_wires.Clear();
+    for (const auto& one : m_wires.Update(m_world))
+    {
+        NotifyNpcTalk fall{};
+        fall.ServerId = World::ToInteger(one.Who);
+        fall.Action = one.IsPlayer ? "fall 20 6" : "fall 20 5";
+        GameServer::Get()->SendToPlayersInRange(fall, one.Who);
+        std::string who, mod;
+        for (const Player* pPlayer : m_world.GetPlayerManager())
+            if (pPlayer->GetCharacter() && *pPlayer->GetCharacter() == one.Who)
+                who = "@" + NameOf(pPlayer);
+        if (const auto* pForm = m_world.try_get<FormIdComponent>(one.Who); who.empty() && pForm && WorldFiles::ModIdToName(m_world, pForm->Id.ModId, mod))
+            who = fmt::format("{}_{:x}", Lower(mod), pForm->Id.BaseId);
+        spdlog::info("{} walks into the cord {}", who, one.Wire);
+        if (m_news.size() < kNews)
+            m_news.emplace_back("tripped", one.Wire + "\t" + who);
+        m_next = {};
+    }
+}
+
 void DragonbornService::PutDown(const std::string& acEdition, const std::string& acThings) noexcept
 {
     m_home.Things.clear();
@@ -890,9 +1486,14 @@ void DragonbornService::PutDown(const std::string& acEdition, const std::string&
     for (const auto& one : Split(acThings, ';'))
     {
         const auto cPart = Split(one, ',');
-        if (cPart.size() != 5)
+        if (cPart.size() != 5 && cPart.size() != 6)
             continue;
         NotifyHome::Thing thing{};
+        if (cPart.size() == 6 && !(thing.Room = IdOf(cPart[5])))
+        {
+            known = false;
+            continue;
+        }
         thing.Base = IdOf(cPart[0]);
         if (!thing.Base)
         {
@@ -938,21 +1539,49 @@ void DragonbornService::HandKey(const std::string& acTo) const noexcept
     spdlog::info("The Dragonborn gives {} the key to his library", acTo);
 }
 
+// What he forged for somebody who brought him the metal for it. It is theirs like anything else they own
+void DragonbornService::HandGift(const std::string& acTo, const std::string& acWhat, const std::string& acName, int32_t aCount, uint8_t aKind) const noexcept
+{
+    Player* pPlayer = FindPlayer(acTo);
+    const GameId cId = IdOf(acWhat);
+    if (!pPlayer || !cId || !m_world.GetWorldStoreService().IsInWorld(pPlayer))
+        return spdlog::warn("The Dragonborn can't give {} his {} ({})", acTo, acName, acWhat);
+    m_world.GetWorldStoreService().GiveOne(pPlayer, cId, acName, aCount, aKind);
+    spdlog::info("The Dragonborn {} {}: {} x{}", aKind == QuestReward::kTakeBack ? "takes back from" : aKind == QuestReward::kSpell ? "teaches" : aKind == QuestReward::kImbue ? "enchants for" : "gives", acTo, acName, aCount);
+}
+
+// What somebody read in the books they stole from him: all of it leaves their head at once
+void DragonbornService::HandSpells(const std::string& acFrom, const std::string& acList) const noexcept
+{
+    Player* pPlayer = FindPlayer(acFrom);
+    if (!pPlayer || !m_world.GetWorldStoreService().IsInWorld(pPlayer))
+        return;
+    size_t count = 0;
+    for (const auto& cSpell : Split(acList, ','))
+    {
+        const GameId cId = IdOf(cSpell);
+        if (!cId || ++count > 300)
+            continue;
+        m_world.GetWorldStoreService().GiveOne(pPlayer, cId, "spell", 1, QuestReward::kUnlearn);
+    }
+    spdlog::info("The Dragonborn takes {} spells back from {}", count, acFrom);
+}
+
 // With his key or with a pick: the door doesn't stay open for the next one
 void DragonbornService::OnLock(const PacketEvent<LockChangeRequest>& acMessage) noexcept
 {
     std::string mod;
     const uint32_t cWhich = acMessage.Packet.Id.BaseId;
-    if ((cWhich != kLibraryDoor && cWhich != kChest) || acMessage.Packet.IsLocked || !WorldFiles::ModIdToName(m_world, acMessage.Packet.Id.ModId, mod) || !IsHisDoor(mod, cWhich))
+    if ((cWhich != kLibraryDoor && cWhich != kLootDoor && cWhich != kChest) || acMessage.Packet.IsLocked || !WorldFiles::ModIdToName(m_world, acMessage.Packet.Id.ModId, mod) || !IsHisDoor(mod, cWhich))
         return;
     m_lockAt[cWhich] = std::chrono::steady_clock::now() + (cWhich == kChest ? kChestOpenFor : kOpenFor);
-    spdlog::info("{} opened the Dragonborn's {}", NameOf(acMessage.pPlayer), cWhich == kChest ? "chest" : "library");
+    spdlog::info("{} opened the Dragonborn's {}", NameOf(acMessage.pPlayer), cWhich == kChest ? "chest" : cWhich == kLootDoor ? "loot room" : "library");
 }
 
 void DragonbornService::LockAgain() noexcept
 {
     const auto cNow = std::chrono::steady_clock::now();
-    for (const uint32_t cWhich : {kLibraryDoor, kChest})
+    for (const uint32_t cWhich : {kLibraryDoor, kLootDoor, kChest})
     {
         NotifyLockChange notify{};
         notify.Id = IdOf(fmt::format("{}|{:X}", kHome, cWhich));

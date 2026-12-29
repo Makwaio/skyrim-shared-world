@@ -309,7 +309,7 @@ bool UpdateService::IsBusy() const noexcept
 {
     const State cState = m_state;
     if (cState == State::Installing || cState == State::Installed || cState == State::Restarting)
-        Show("Everything is here, putting it in place. The game starts again by itself.");
+        Show("The update is ready. Press F7 to start again now, or close the game when you like.");
     else if (m_lastPiece != std::chrono::steady_clock::time_point{} && std::chrono::steady_clock::now() - m_lastPiece < 20s && m_transport.IsConnected())
         Show(m_left ? fmt::format("Still downloading the mods, {} MB to go. No need to connect again.", (uint64_t{m_left} * ModPack::kChunkSize >> 20) + 1) : std::string("Still downloading the update. No need to connect again."));
     else
@@ -453,6 +453,15 @@ void UpdateService::OnChunk(const NotifyUpdateChunk& acMessage) noexcept
     m_package = {};
 }
 
+static bool IsRestartKeyDown() noexcept
+{
+    if (!(GetAsyncKeyState(VK_F7) & 0x8000))
+        return false;
+    DWORD process = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &process);
+    return process == GetCurrentProcessId();
+}
+
 void UpdateService::OnUpdate(const UpdateEvent&) noexcept
 {
     if (m_close)
@@ -461,19 +470,76 @@ void UpdateService::OnUpdate(const UpdateEvent&) noexcept
         m_transport.Close();
     }
     const auto cNow = std::chrono::steady_clock::now();
+    // Never by itself (29/12): the update waits until the player closes the game and starts it again
     if (m_state == State::Installed)
     {
         m_state = State::Restarting;
-        m_restartAt = cNow + 4s;
-        Show(m_isModPack ? "Got the mods. The game starts again by itself." : "Update installed. The game starts again by itself.");
+        Show("The update is ready. Press F7 to start again now, or close the game when you like.");
     }
-    else if (m_state == State::Restarting && cNow >= m_restartAt)
+    // Only when the player asks for it. After a failed start not again for a day (Restart)
+    else if (m_state == State::Restarting && cNow >= m_restartAt && IsRestartKeyDown())
         Restart();
+}
+
+// The server restarts soon (GetTickCount64, 0 for no)
+static std::atomic<uint64_t> s_restartWarning{};
+
+void WarnRestart(uint32_t aSeconds) noexcept
+{
+    s_restartWarning = GetTickCount64() + aSeconds * 1000ull;
+}
+
+// Since when the player waits for their character (GetTickCount64, 0 for not at all)
+static std::atomic<uint64_t> s_characterWait{};
+
+void ShowCharacterWait(bool aIsWaiting) noexcept
+{
+    if (!aIsWaiting)
+        s_characterWait = 0;
+    else if (!s_characterWait)
+        s_characterWait = GetTickCount64();
+}
+
+static void DrawCharacterWait() noexcept
+{
+    const auto& io = ImGui::GetIO();
+    ImFont* pFont = io.Fonts->Fonts.Size > 1 ? io.Fonts->Fonts[1] : ImGui::GetFont();
+    const char* pText = "Loading your character, please wait";
+    const float cSize = std::max(20.f, io.DisplaySize.y / 24.f);
+    const ImVec2 cExtent = pFont->CalcTextSizeA(cSize, FLT_MAX, 0.f, pText);
+    const ImVec2 cAt((io.DisplaySize.x - cExtent.x) / 2.f, io.DisplaySize.y * 0.2f);
+    auto* pDrawList = ImGui::GetForegroundDrawList();
+    pDrawList->AddRectFilled(ImVec2(cAt.x - 18.f, cAt.y - 10.f), ImVec2(cAt.x + cExtent.x + 18.f, cAt.y + cExtent.y + 10.f), IM_COL32(0, 0, 0, 170), 6.f);
+    pDrawList->AddText(pFont, cSize, cAt, IM_COL32(240, 240, 240, 255), pText);
+}
+
+static void DrawRestart(const std::string& acBelow) noexcept
+{
+    const auto& io = ImGui::GetIO();
+    ImFont* pFont = io.Fonts->Fonts.Size > 1 ? io.Fonts->Fonts[1] : ImGui::GetFont();
+    auto* pDrawList = ImGui::GetForegroundDrawList();
+    const auto cLine = [&](const std::string& acText, float aSize, float aTop)
+    {
+        const ImVec2 cSize = pFont->CalcTextSizeA(aSize, FLT_MAX, 0.f, acText.c_str());
+        const ImVec2 cAt((io.DisplaySize.x - cSize.x) / 2.f, aTop);
+        for (const auto& [x, y] : std::initializer_list<ImVec2>{{-2.f, 0.f}, {2.f, 0.f}, {0.f, -2.f}, {0.f, 2.f}, {2.f, 2.f}, {-2.f, -2.f}})
+            pDrawList->AddText(pFont, aSize, ImVec2(cAt.x + x, cAt.y + y), IM_COL32(0, 0, 0, 230), acText.c_str());
+        pDrawList->AddText(pFont, aSize, cAt, IM_COL32(255, 30, 30, 255), acText.c_str());
+        return aTop + cSize.y;
+    };
+    const float cBig = std::max(28.f, io.DisplaySize.y / 13.f);
+    cLine(acBelow, cBig * 0.45f, cLine("GAME WILL RESTART", cBig, io.DisplaySize.y * 0.18f) + 6.f);
 }
 
 // How far the download is, also with the F2 window closed
 void UpdateService::OnDraw() noexcept
 {
+    if (const uint64_t cAt = s_restartWarning, cTime = GetTickCount64(); cAt && cTime < cAt + 20'000)
+        DrawRestart(cTime < cAt ? fmt::format("in {} seconds, for an update", (cAt - cTime + 999) / 1000) : std::string("now, for an update"));
+    // Not for good, should something never finish
+    else if (const uint64_t cSince = s_characterWait; cSince && cTime < cSince + 180'000)
+        DrawCharacterWait();
+
     const uint64_t cNow = GetTickCount64();
     const uint64_t cTotal = m_barTotal;
     const uint64_t cDone = std::min<uint64_t>(m_barDone, cTotal);
@@ -484,7 +550,7 @@ void UpdateService::OnDraw() noexcept
 
     std::string text;
     if (cIsInstalling)
-        text = "Putting it in place. The game starts again by itself.";
+        text = cState == State::Installing ? "Putting the update in place..." : "Update ready. Press F7 to start again now, or close the game when you like.";
     else
     {
         constexpr double cMegabyte = 1024. * 1024.;

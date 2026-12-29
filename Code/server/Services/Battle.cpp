@@ -12,16 +12,21 @@ constexpr float kLoaded = 13000.f;
 constexpr float kCell = 4096.f;
 constexpr float kTooDeep = 1750.f; // so far below or above a player the game lets nobody walk
 constexpr float kAtShelter = 700.f;
-constexpr double kArrives = 15.;     // seconds a game has to bring somebody in
+constexpr double kArrives = 22.;     // seconds a game has to bring somebody in, it can be busy with a loading screen
 constexpr double kFirstLeave = 10., kLastLeave = 180.; // people, after the call
 constexpr double kLost = 60.;        // no game knows this one
+constexpr double kGetsAway = 20.;    // stands where the map ends for everybody
+constexpr float kAStep = 150.f;
 constexpr uint32_t kFew = 8;
 constexpr double kFewFlee = 90.;     // the last ones run when nobody finds them
 constexpr float kFirstShare = 0.6f, kLeastShare = 0.3f; // of the most at once
 constexpr double kFit = 5., kFramesCount = 20.;
 constexpr uint32_t kSmooth = 60;     // nobody needs more frames than that
 constexpr float kAtTop = 1400.f, kSameHeight = 700.f;
+constexpr float kAtFlag = 900.f;
+constexpr uint32_t kSquad = 12;    // soldiers of one side who count at a flag, players on top of that
 constexpr double kLetsGo = 40.;      // to win back the top when the attackers are thrown out
+constexpr uint32_t kUpperHand = 3;   // that many times the others, when nobody is there to see the top
 
 float Flat(const Battle::Spot& acA, const Battle::Spot& acB) noexcept
 {
@@ -33,11 +38,17 @@ Battle::Spot ToSpot(const BattleGround::Point& acPoint) noexcept
     return {static_cast<float>(acPoint.X), static_cast<float>(acPoint.Y), static_cast<float>(acPoint.Z)};
 }
 
-// The game keeps two pieces of the map around the one a player is in
-bool IsLoaded(const Battle::Player& acPlayer, const Battle::Spot& acAt) noexcept
+// The game keeps two pieces of the map around the one a player is in. What stands in a city often hangs on the next piece, so
+// all of it is only there one piece away
+bool IsLoaded(const Battle::Player& acPlayer, const Battle::Spot& acAt, int aPieces = 2) noexcept
 {
     const auto cGrid = [](float aValue) { return static_cast<int>(std::floor(aValue / kCell)); };
-    return std::abs(cGrid(acPlayer.At.X) - cGrid(acAt.X)) <= 2 && std::abs(cGrid(acPlayer.At.Y) - cGrid(acAt.Y)) <= 2 && Flat(acPlayer.At, acAt) < kLoaded;
+    return std::abs(cGrid(acPlayer.At.X) - cGrid(acAt.X)) <= aPieces && std::abs(cGrid(acPlayer.At.Y) - cGrid(acAt.Y)) <= aPieces && Flat(acPlayer.At, acAt) < kLoaded;
+}
+
+bool IsThereForSomebody(const Battle::View& acView, const Battle::Spot& acAt) noexcept
+{
+    return std::any_of(acView.Players.begin(), acView.Players.end(), [&](const Battle::Player& acPlayer) { return acPlayer.IsOutdoors && IsLoaded(acPlayer, acAt, 1); });
 }
 
 // All of the way from there to the gate
@@ -66,17 +77,19 @@ void Battle::Start(const BattleGround& acGround, const Rules& acRules, uint32_t 
     m_sides[1].Total = acRules.Defenders;
     m_lastPlayer = m_lastDeath = aNow;
     m_deaths = 0;
-    m_isAwaited = acRules.AreWeAttacking;
     m_frames.clear();
     m_share = kFirstShare;
     m_nextFit = aNow + kFit;
     m_hold = 0.;
     m_watched = aNow;
+    m_poles = acRules.Poles;
+    m_poles.resize(acRules.Flags.size(), Flagpole{acRules.Owns});
     ChooseSide();
     Enter(State::kCalled, aNow);
 
     m_fates.assign(acGround.People.size(), Fate::kHome);
     m_leaves.clear();
+    m_stood.assign(m_fates.size(), {});
     std::uniform_real_distribution<double> leaves(kFirstLeave, kLastLeave);
     for (size_t i = 0; i < m_fates.size(); ++i)
     {
@@ -107,6 +120,15 @@ void Battle::ChooseSide() noexcept
     if (spots.empty())
         spots.push_back(ToSpot(m_pGround->Fields.empty() ? m_pGround->Middle : m_pGround->Fields.front()));
     m_from = spots[m_random() % spots.size()];
+    if (m_rules.From)
+        m_from = *std::min_element(spots.begin(), spots.end(), [&](const Spot& acA, const Spot& acB) { return Flat(acA, *m_rules.From) < Flat(acB, *m_rules.From); });
+    // The second commander leads his men around to the side that is most opposite, as seen from the middle
+    const Spot cMiddle = ToSpot(m_pGround->Middle);
+    const auto cAlike = [&](const Spot& acAt) {
+        const double cLength = std::hypot(acAt.X - cMiddle.X, acAt.Y - cMiddle.Y) * std::hypot(m_from.X - cMiddle.X, m_from.Y - cMiddle.Y);
+        return ((acAt.X - cMiddle.X) * (m_from.X - cMiddle.X) + (acAt.Y - cMiddle.Y) * (m_from.Y - cMiddle.Y)) / std::max(cLength, 1.);
+    };
+    m_flank = *std::min_element(spots.begin(), spots.end(), [&](const Spot& acA, const Spot& acB) { return cAlike(acA) < cAlike(acB); });
 }
 
 void Battle::OnFrames(uint32_t aPlayerId, uint32_t aFrames, double aNow) noexcept
@@ -150,7 +172,23 @@ void Battle::WatchTop(double aNow, const View& acView) noexcept
     const double cStep = std::clamp(aNow - std::exchange(m_watched, aNow), 0., 3.);
     if (m_state != State::kFight || m_pGround->Goals.empty())
         return;
+    if (!m_poles.empty())
+    {
+        WatchFlags(cStep, acView);
+        return;
+    }
     const Spot cTop = ToSpot(m_pGround->Goals.back());
+    if (!IsThereForSomebody(acView, cTop))
+    {
+        // The players are somewhere else in the city or outside of it, and nobody can walk up there. Whoever has the upper hand has it
+        const auto cStanding = static_cast<uint32_t>(std::count_if(acView.Fighters.begin(), acView.Fighters.end(), [](const Fighter& acFighter) { return !acFighter.IsDead && acFighter.Which == Side::kAttacker; }));
+        const uint32_t cDefenders = GetLeft(Side::kDefender);
+        if (cStanding >= m_rules.Storm && cDefenders * kUpperHand <= GetLeft(Side::kAttacker))
+            m_hold = std::min(1., m_hold + cStep / m_rules.Hold);
+        else
+            m_hold = std::max(0., m_hold - cStep / m_rules.Hold);
+        return;
+    }
     const auto cIsUpThere = [&](const Spot& acAt) { return Flat(acAt, cTop) < kAtTop && std::abs(acAt.Z - cTop.Z) < kSameHeight; };
     uint32_t attackers = 0, defenders = 0;
     for (const Fighter& fighter : acView.Fighters)
@@ -163,11 +201,53 @@ void Battle::WatchTop(double aNow, const View& acView) noexcept
 
     // An army of ours has to beat most of the others first, or it would only have to run
     const bool cMayTake = !m_rules.AreWeAttacking || GetLeft(Side::kDefender) * 5 <= m_rules.Defenders * 2;
-    const bool cIsTaking = cMayTake && (m_rules.AreWeAttacking && cPlayers ? attackers > 0 : attackers >= m_rules.Storm);
+    const bool cIsTaking = cMayTake && (m_rules.AreWeAttacking && cPlayers ? attackers > 0 : attackers >= std::min(m_rules.Storm, std::max(GetLeft(Side::kAttacker) / 4, 3u))); // a small army needs fewer
     if (cIsTaking && !defenders)
         m_hold = std::min(1., m_hold + cStep / m_rules.Hold);
     else if (!attackers)
         m_hold = std::max(0., m_hold - cStep / kLetsGo);
+}
+
+// Every flag goes by who stands at it. The main one can only be taken once the attackers have all the others, and the place
+// is theirs when theirs flies on every one of them
+void Battle::WatchFlags(double aStep, const View& acView) noexcept
+{
+    const Side cOurs = m_rules.AreWeAttacking ? Side::kAttacker : Side::kDefender; // the side of the players
+    const auto cStanding = static_cast<uint32_t>(std::count_if(acView.Fighters.begin(), acView.Fighters.end(), [](const Fighter& acFighter) { return !acFighter.IsDead && acFighter.Which == Side::kAttacker; }));
+    const bool cHasUpperHand = cStanding >= m_rules.Storm && GetLeft(Side::kDefender) * kUpperHand <= GetLeft(Side::kAttacker);
+    bool hasAllOthers = true;
+    double done = 0.;
+    size_t taken = 0;
+    for (size_t i = 0; i < m_poles.size(); ++i)
+    {
+        const Spot& at = m_rules.Flags[i];
+        uint32_t attackers = 0, defenders = 0;
+        if (IsThereForSomebody(acView, at))
+        {
+            const auto cIsAt = [&](const Spot& acWho) { return Flat(acWho, at) < kAtFlag && std::abs(acWho.Z - at.Z) < kSameHeight; };
+            for (const Fighter& fighter : acView.Fighters)
+            {
+                if (!fighter.IsDead && cIsAt(fighter.At))
+                    ++(fighter.Which == Side::kAttacker ? attackers : defenders);
+            }
+            attackers = std::min(attackers, kSquad);
+            defenders = std::min(defenders, kSquad);
+            (cOurs == Side::kAttacker ? attackers : defenders) += static_cast<uint32_t>(std::count_if(acView.Players.begin(), acView.Players.end(), [&](const Player& acPlayer) { return acPlayer.IsOutdoors && cIsAt(acPlayer.At); }));
+        }
+        else if (cHasUpperHand)
+            attackers = 3; // nobody sees it, whoever has the upper hand gets there
+        const bool cIsMain = i + 1 == m_poles.size();
+        if (cIsMain && !hasAllOthers)
+            attackers = 0;
+        const Flagpole::Crowd cCrowds[] = {{m_rules.Attacks, attackers}, {m_rules.Owns, defenders}};
+        Flagpole& pole = m_poles[i];
+        pole.Stand(m_rules.Flag, cCrowds, aStep);
+        const bool cIsTheirs = pole.Side == m_rules.Attacks;
+        hasAllOthers = hasAllOthers && (cIsMain || cIsTheirs);
+        taken += cIsTheirs;
+        done += cIsTheirs ? 1. : pole.Raises == m_rules.Attacks ? pole.Up : 0.;
+    }
+    m_hold = taken == m_poles.size() ? 1. : std::min(0.99, done / m_poles.size());
 }
 
 void Battle::Enter(State aState, double aNow) noexcept
@@ -194,6 +274,31 @@ uint32_t Battle::GetWaiting(Side aSide) const noexcept
     for (const Coming& coming : army.Waiting)
         busy += coming.Count;
     return GetLeft(aSide) - std::min(busy, GetLeft(aSide));
+}
+
+std::vector<uint32_t> Battle::GetTooMany(const View& acView) const noexcept
+{
+    std::vector<uint32_t> gone;
+    for (const Side cSide : {Side::kAttacker, Side::kDefender})
+    {
+        std::vector<std::pair<float, uint32_t>> alive;
+        for (const Fighter& fighter : acView.Fighters)
+        {
+            if (fighter.Which != cSide || fighter.IsDead)
+                continue;
+            float nearest = 1e9f;
+            for (const Player& player : acView.Players)
+                nearest = std::min(nearest, Flat(player.At, fighter.At));
+            alive.emplace_back(-nearest, fighter.Id);
+        }
+        const size_t cLeft = GetLeft(cSide);
+        if (!IsOn() || alive.size() <= cLeft)
+            continue;
+        std::sort(alive.begin(), alive.end());
+        for (size_t i = 0; i < alive.size() - cLeft; ++i)
+            gone.push_back(alive[i].second);
+    }
+    return gone;
 }
 
 void Battle::OnDeath(uint32_t aFighterId, Side aSide) noexcept
@@ -240,7 +345,7 @@ void Battle::WatchPeople(double aNow, const View& acView) noexcept
             continue;
         if (dweller.IsDead) // on the last steps to the door too
             fate = Fate::kDead;
-        else if (fate == Fate::kSaved)
+        else if (fate == Fate::kSaved || fate == Fate::kFights)
             continue;
         else if (dweller.IsInside || (dweller.IsHere && dweller.IsOutdoors && Flat(dweller.At, cShelter) < kAtShelter))
             fate = Fate::kSaved;
@@ -250,7 +355,15 @@ void Battle::WatchPeople(double aNow, const View& acView) noexcept
             m_leaves[i] = aNow;
         }
         else if (fate == Fate::kRunning && dweller.IsHere)
+        {
             m_leaves[i] = aNow;
+            // The way to safety goes on where no player's game has the map: nobody there to hold them up either
+            auto& [at, since] = m_stood[i];
+            if (since == 0. || Flat(at, dweller.At) > kAStep || IsThereForSomebody(acView, dweller.At))
+                m_stood[i] = {dweller.At, aNow};
+            else if (aNow - since > kGetsAway)
+                fate = Fate::kSaved;
+        }
         else if (fate == Fate::kRunning && aNow - m_leaves[i] > kLost)
             fate = Fate::kAway;
     }
@@ -265,19 +378,6 @@ std::vector<Battle::Order> Battle::Tick(double aNow, const View& acView) noexcep
     const bool cIsAnyone = std::any_of(acView.Players.begin(), acView.Players.end(), [&](const Player& acPlayer) { return acPlayer.IsOutdoors && IsNear(*m_pGround, acPlayer.At); });
     if (cIsAnyone)
         m_lastPlayer = aNow;
-    if (m_isAwaited)
-    {
-        // The army waits for the players at the other city, it's a long way
-        if (cIsAnyone)
-        {
-            m_isAwaited = false;
-            Enter(State::kCalled, aNow);
-        }
-        else if (aNow - m_since > m_rules.Travel)
-            Enter(State::kLeft, aNow);
-        return orders;
-    }
-
     // Most of them were told already, by OnDeath
     CountFighters(aNow, acView);
     if (const uint32_t cDeaths = m_sides[static_cast<size_t>(m_rules.GetEnemy())].Killed; std::exchange(m_deaths, cDeaths) != cDeaths)
@@ -311,7 +411,7 @@ std::vector<Battle::Order> Battle::Tick(double aNow, const View& acView) noexcep
     {
         for (Fate& fate : m_fates)
         {
-            if (m_state == State::kWon && (fate == Fate::kHome || fate == Fate::kRunning))
+            if (m_state == State::kWon && (fate == Fate::kHome || fate == Fate::kRunning || fate == Fate::kFights))
                 fate = Fate::kSaved;
         }
         return orders;
@@ -328,16 +428,16 @@ std::vector<Battle::Order> Battle::Tick(double aNow, const View& acView) noexcep
     return orders;
 }
 
-Battle::Kind Battle::PickKind(Side aSide, uint32_t aNumber) noexcept
+void Battle::Join(Side aSide, uint32_t aCount) noexcept
 {
-    // One who leads them in every quarter of the army. The players' own side has neither those nor mages
-    const bool cIsEnemy = aSide == m_rules.GetEnemy();
-    if (cIsEnemy && aNumber % 60 == 45)
-        return Kind::kCaptain;
-    const uint32_t cRoll = m_random() % 100;
-    if (cRoll < 25)
-        return Kind::kArcher;
-    return cIsEnemy && cRoll < 35 ? Kind::kMage : Kind::kSword;
+    m_sides[static_cast<size_t>(aSide)].Total += aCount;
+    (aSide == Side::kAttacker ? m_rules.Attackers : m_rules.Defenders) += aCount;
+}
+
+void Battle::Arm(size_t aPerson) noexcept
+{
+    if (aPerson < m_fates.size() && (m_fates[aPerson] == Fate::kHome || m_fates[aPerson] == Fate::kRunning))
+        m_fates[aPerson] = Fate::kFights;
 }
 
 std::optional<Battle::Order> Battle::Reinforce(Side aSide, double aNow, const View& acView) noexcept
@@ -348,11 +448,15 @@ std::optional<Battle::Order> Battle::Reinforce(Side aSide, double aNow, const Vi
         return std::nullopt;
 
     // The defenders are few and come first, whatever room is left is for the others
-    const uint32_t cDefenders = m_rules.AreWeAttacking ? Shared(m_rules.DefendersAtOnce) : m_rules.DefendersAtOnce;
+    const auto cBodies = static_cast<uint32_t>(std::count_if(acView.Fighters.begin(), acView.Fighters.end(), [](const Fighter& acFighter) { return acFighter.IsDead; }));
+    uint32_t defenders = m_rules.AreWeAttacking ? Shared(m_rules.DefendersAtOnce) : m_rules.DefendersAtOnce;
+    if (m_rules.AreWeAttacking) // army against army: the room the bodies take is missing on both sides
+        defenders -= std::min(cBodies, defenders) / 2;
+    const uint32_t cDefenders = defenders;
     uint32_t most = cDefenders;
     if (aSide == Side::kAttacker)
     {
-        const uint32_t cTaken = acView.Others + std::max(GetStanding(Side::kDefender), std::min(cDefenders, GetLeft(Side::kDefender)));
+        const uint32_t cTaken = acView.Others + cBodies + std::max(GetStanding(Side::kDefender), std::min(cDefenders, GetLeft(Side::kDefender)));
         most = std::min(Shared(m_rules.AttackersAtOnce), m_rules.Movable - std::min(cTaken, m_rules.Movable));
     }
     const uint32_t cGroup = aSide == Side::kAttacker && army.Ordered < m_rules.SmallGroups ? std::min(m_rules.PerGroup, 3u) : m_rules.PerGroup;
@@ -367,7 +471,8 @@ std::optional<Battle::Order> Battle::Reinforce(Side aSide, double aNow, const Vi
     if (!order)
         return std::nullopt;
     for (uint32_t i = 0; i < cCount; ++i)
-        order->Fighters.push_back(PickKind(aSide, army.Ordered++));
+        order->Fighters.push_back(static_cast<uint32_t>(m_random()));
+    army.Ordered += cCount;
     army.Waiting.push_back({aNow + kArrives, cCount});
     army.Next = aNow + m_rules.Pause;
     return order;
@@ -380,11 +485,9 @@ std::optional<Battle::Order> Battle::Garrison(const BattleGround& acGround, uint
     if (!m_pGround)
         m_random.seed(static_cast<uint32_t>(aNow * 1000.) + 1u);
     m_pGround = &acGround;
-    m_rules.AreWeAttacking = true; // so they're the enemy, with everybody an enemy has
     CountFighters(aNow, acView);
     Army& army = m_sides[static_cast<size_t>(Side::kDefender)];
-    // The dead count as well: nobody takes their place while a player is still there
-    uint32_t busy = static_cast<uint32_t>(std::count_if(acView.Fighters.begin(), acView.Fighters.end(), [](const Fighter& acFighter) { return acFighter.Which == Side::kDefender; }));
+    uint32_t busy = army.Standing;
     for (const Coming& coming : army.Waiting)
         busy += coming.Count;
     constexpr uint32_t cPair = 2;
@@ -394,7 +497,7 @@ std::optional<Battle::Order> Battle::Garrison(const BattleGround& acGround, uint
     if (!order)
         return std::nullopt;
     for (uint32_t i = 0; i < cPair; ++i)
-        order->Fighters.push_back(PickKind(Side::kDefender, army.Ordered++));
+        order->Fighters.push_back(static_cast<uint32_t>(m_random()));
     army.Waiting.push_back({aNow + kArrives, cPair});
     army.Next = aNow + m_rules.Pause;
     return order;
@@ -406,7 +509,7 @@ std::optional<Battle::Order> Battle::FindPlace(Side aSide, const View& acView) n
     std::vector<std::pair<uint32_t, const Player*>> hosts;
     for (const Player& player : acView.Players)
     {
-        if (!player.IsOutdoors || !IsNear(*m_pGround, player.At))
+        if (!player.IsOutdoors || !player.Answers || !IsNear(*m_pGround, player.At))
             continue;
         const auto cOwns = std::count_if(acView.Fighters.begin(), acView.Fighters.end(), [&](const Fighter& acFighter) { return !acFighter.IsDead && acFighter.OwnerId == player.Id; });
         hosts.emplace_back(static_cast<uint32_t>(cOwns), &player);
@@ -439,6 +542,9 @@ std::optional<Battle::Order> Battle::FindPlace(Side aSide, const View& acView) n
         else if (aSide == Side::kDefender && (cIsInCity || acView.IsCityOpen))
         {
             cAdd(m_pGround->Posts);
+            const auto cIsAtRim = [&](const Spot& acAt) { return !IsLoaded(*pHost, acAt, 1); }; // they'd fall under the street
+            if (!std::all_of(spots.begin(), spots.end(), cIsAtRim))
+                std::erase_if(spots, cIsAtRim);
             if (spots.empty())
                 cAdd({&m_pGround->Shelter, 1});
         }
@@ -447,8 +553,10 @@ std::optional<Battle::Order> Battle::FindPlace(Side aSide, const View& acView) n
         // A closed city is a world of its own: over the walls
         if (spots.empty() && aSide == Side::kAttacker && (cIsInCity || acView.IsCityOpen))
         {
-            cAdd(m_pGround->Goals.first(1));
-            cAdd(m_pGround->Walls);
+            // From the walls of an open city nobody gets down
+            cAdd(m_pGround->Goals.first(std::min<size_t>(acView.IsCityOpen ? 4 : 1, m_pGround->Goals.size())));
+            if (!acView.IsCityOpen)
+                cAdd(m_pGround->Walls);
         }
         if (spots.empty() && aSide == Side::kAttacker && !cIsInCity)
             cAdd(m_pGround->Fields); // better than nobody
@@ -463,9 +571,10 @@ std::optional<Battle::Order> Battle::FindPlace(Side aSide, const View& acView) n
         if (std::any_of(spots.begin(), spots.end(), cIsDistant))
             std::erase_if(spots, [&](const Spot& acAt) { return !cIsDistant(acAt); });
         std::shuffle(spots.begin(), spots.end(), m_random);
-        if (aSide == Side::kAttacker && !m_rules.IsFromAllAround)
+        if (aSide == Side::kAttacker)
         {
-            const Spot cFrom = cIsInCity ? ToSpot(m_pGround->Goals.front()) : m_from; // through the gate
+            const bool cFlanks = m_rules.IsSplit && m_sides[static_cast<size_t>(aSide)].Used.size() % 2;
+            const Spot cFrom = cIsInCity ? ToSpot(m_pGround->Goals.front()) : cFlanks ? m_flank : m_from; // through the gate
             const Spot cNearest = *std::min_element(spots.begin(), spots.end(), [&](const Spot& acA, const Spot& acB) { return Flat(acA, cFrom) < Flat(acB, cFrom); });
             spots.assign(1, cNearest);
         }

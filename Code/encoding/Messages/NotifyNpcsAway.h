@@ -2,6 +2,7 @@
 
 #include "Message.h"
 #include <Structs/GameId.h>
+#include <Structs/Vector3_NetQuantize.h>
 
 #include <TiltedCore/Stl.hpp>
 
@@ -14,8 +15,13 @@ struct NotifyNpcsAway final : ServerMessage
     {
         GameId Id{};
         bool IsAway{}; // or back again
+        bool IsVisit{};  // not hidden everywhere: they are at somebody's house, or have been
+        GameId Cell{};   // there, indoors
+        GameId World{};  // or outdoors. Neither: nobody can see them right now
+        Vector3_NetQuantize Position{};
+        uint16_t Turn{}; // degrees
 
-        bool operator==(const Entry& acRhs) const noexcept { return Id == acRhs.Id && IsAway == acRhs.IsAway; }
+        bool operator==(const Entry& acRhs) const noexcept { return Id == acRhs.Id && IsAway == acRhs.IsAway && IsVisit == acRhs.IsVisit && Cell == acRhs.Cell && World == acRhs.World && Position == acRhs.Position && Turn == acRhs.Turn; }
     };
 
     // What the server has switched on, so a part that causes trouble can go off without a new version
@@ -60,7 +66,11 @@ struct NotifyNpcsAway final : ServerMessage
     {
         kParley = 1, // whoever attacks a player hears them out once
         kHeard = 2,  // the helper learns what was said in the game's own dialogue
-        kStaysWith = 4 // an answer goes to whoever the player was just talking with
+        kStaysWith = 4, // an answer goes to whoever the player was just talking with
+        kWalksAlong = 8, // a companion who stays behind is steered to the player
+        kCarriesDead = 16, // the dead in town are carried to one place
+        kGestures = 32, // the hands and the head take part in a talk, and a player can talk over somebody
+        kOddThings = 64 // people notice what's wrong with somebody close by, and it's written down
     };
 
     NotifyNpcsAway()

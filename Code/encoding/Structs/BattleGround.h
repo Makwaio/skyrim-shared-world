@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <span>
+#include <string_view>
 
 /**
  * @brief The ground of a city battle: the way the attackers come, where the defenders stand, and who lives there.
@@ -34,7 +35,7 @@ struct BattleGround
     uint32_t WorldId{}; // of the city while it's closed
     Point Middle;
     float Reach{};          // a player this near is part of it
-    uint32_t LandmarkId{};  // always in the city, so its world tells whether that's open
+    uint32_t LandmarkId{};  // always in the city, so its world tells whether that's open. None in a town without walls
     std::span<const Point> Fields; // far out, where they come from
     std::span<const Point> Walls;  // where they come from in a closed city nobody can look out of
     std::span<const Point> Yard; // in front of the gate
@@ -46,11 +47,14 @@ struct BattleGround
     const char* cpTop{}; // what the attackers have to get up to
     // Only for a city that can be lost
     std::span<const uint32_t> Jarls;  // whoever of them it is at the time
-    Room Refuge;                      // where he goes then
-    const char* cpRefuge{};
     std::span<const uint32_t> Garrisons; // things that make the city's own guards appear and disappear: two for the Jarl it had first, two for the other one
     std::span<const uint32_t> Guards;    // who appears with the first two
     std::span<const Box> FieldWays; // what the way from each of the Fields to the gate goes through. None where it never leaves the land between them
+    uint32_t Folk{};                // grown-ups who live in it and in its villages
+    uint8_t Side{};                 // of BattleSide::All, whose city it is. They come to take it back
 
+    // The first one is Whiterun, everything that was saved before there were others means that one
     [[nodiscard]] static std::span<const BattleGround> All() noexcept;
+    // By its name, any case. All().size() when there's no such city
+    [[nodiscard]] static size_t Find(std::string_view aName) noexcept;
 };

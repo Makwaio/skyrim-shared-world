@@ -451,7 +451,8 @@ TEST_CASE("Packets", "[encoding.packets]")
 
         NotifyBattle sendMessage, recvMessage;
         sendMessage.State = 2;
-        sendMessage.Kind = NotifyBattle::kArgonians;
+        sendMessage.Side = 1;
+        sendMessage.AreWeAttacking = true;
         sendMessage.IsHost = true;
         sendMessage.CityWorld = GameId(0, 0x1A26F);
         sendMessage.Attackers = 500;
@@ -463,6 +464,22 @@ TEST_CASE("Packets", "[encoding.packets]")
         for (uint8_t i = 0; i < 37; ++i)
             sendMessage.People.push_back(i % 5);
         sendMessage.CanChildrenDie = true;
+        sendMessage.From = 7;
+        sendMessage.Hold = 100;
+        sendMessage.Volunteers.push_back({GameId(0, 0x1A67E), GameId(0, 0x13989)});
+        sendMessage.Armies.push_back({9, NotifyBattle::Army::kEnemies, 14, 0, 50, {}});
+        sendMessage.Armies.push_back({3, NotifyBattle::Army::kPatrolToo, 0, 4, 2, {17, 0x12345}});
+        sendMessage.Captives.push_back({0x12346, true});
+        sendMessage.Captives.push_back({18, false});
+        for (uint8_t i = 0; i < 9; ++i)
+            sendMessage.Owners.push_back(i % 4);
+        sendMessage.Contested = 0x81;
+        sendMessage.Threats.push_back({8, 12, 86400});
+        for (uint8_t i = 0; i < 78; ++i)
+            sendMessage.Relations.push_back(i % 3);
+        sendMessage.CityWorth.push_back({105, 7, 1260, 9, 20, 20});
+        sendMessage.SideWorth.push_back({250, 0, 3000, 24, 61, 90});
+        sendMessage.Treasury.push_back(1234567);
 
         Buffer::Writer writer(&buff);
         sendMessage.Serialize(writer);
@@ -549,7 +566,60 @@ TEST_CASE("Packets", "[encoding.packets]")
         Buffer buff(1000);
 
         RequestDodge sendMessage, recvMessage;
+        sendMessage.ActorId = 0x54321;
         sendMessage.Where = RequestDodge::kBack;
+
+        Buffer::Writer writer(&buff);
+        sendMessage.Serialize(writer);
+
+        Buffer::Reader reader(&buff);
+
+        uint64_t trash;
+        reader.ReadBits(trash, 8); // pop opcode
+
+        recvMessage.DeserializeRaw(reader);
+
+        REQUIRE(sendMessage == recvMessage);
+    }
+
+    SECTION("RequestSpecial")
+    {
+        Buffer buff(1000);
+
+        RequestSpecial sendMessage, recvMessage;
+        sendMessage.Kind = RequestSpecial::kLanded;
+        sendMessage.Move = 8;
+        sendMessage.Blow = 3;
+        sendMessage.ById = 77;
+        sendMessage.TargetId = 123456;
+        sendMessage.Amount = 640;
+
+        Buffer::Writer writer(&buff);
+        sendMessage.Serialize(writer);
+
+        Buffer::Reader reader(&buff);
+
+        uint64_t trash;
+        reader.ReadBits(trash, 8); // pop opcode
+
+        recvMessage.DeserializeRaw(reader);
+
+        REQUIRE(sendMessage == recvMessage);
+    }
+
+    SECTION("NotifySpecial")
+    {
+        Buffer buff(1000);
+
+        NotifySpecial sendMessage, recvMessage;
+        sendMessage.Kind = NotifySpecial::kFreeze;
+        sendMessage.Move = 3;
+        sendMessage.Blow = 1;
+        sendMessage.ById = 77;
+        sendMessage.TargetId = 123456;
+        sendMessage.Amount = 30;
+        sendMessage.More = 15;
+        sendMessage.Ms = 10000;
 
         Buffer::Writer writer(&buff);
         sendMessage.Serialize(writer);
@@ -592,6 +662,11 @@ TEST_CASE("Packets", "[encoding.packets]")
         NotifySettingsChange sendMessage, recvMessage;
         sendMessage.Settings.GoldDropMultiplier = 3;
         sendMessage.Settings.QuickCastEnabled = true;
+        sendMessage.Settings.NpcJumpAttackEnabled = true;
+        sendMessage.Settings.NpcArmsByDistanceEnabled = true;
+        sendMessage.Settings.DoubleJumpEnabled = true;
+        sendMessage.Settings.MovingCharacters = 256;
+        sendMessage.Settings.SpecialEnergyPerMinute = 20;
 
         Buffer::Writer writer(&buff);
         sendMessage.Serialize(writer);
@@ -606,15 +681,20 @@ TEST_CASE("Packets", "[encoding.packets]")
         REQUIRE(sendMessage.Settings == recvMessage.Settings);
         REQUIRE(recvMessage.Settings.QuickCastEnabled);
         REQUIRE(!recvMessage.Settings.DodgeEnabled);
+        REQUIRE(!recvMessage.Settings.NpcDodgeEnabled);
+        REQUIRE(recvMessage.Settings.NpcJumpAttackEnabled);
+        REQUIRE(recvMessage.Settings.NpcArmsByDistanceEnabled);
+        REQUIRE(recvMessage.Settings.DoubleJumpEnabled);
+        REQUIRE(recvMessage.Settings.MovingCharacters == 256);
+        REQUIRE(recvMessage.Settings.SpecialEnergyPerMinute == 20);
     }
     SECTION("RequestBattle")
     {
         Buffer buff(1000);
 
         RequestBattle sendMessage, recvMessage;
-        sendMessage.What = RequestBattle::kAttack;
         sendMessage.City = 3;
-        sendMessage.Kind = NotifyBattle::kArgonians;
+        sendMessage.Frames = 58;
         sendMessage.CityWorld = GameId(0, 0x3C);
 
         Buffer::Writer writer(&buff);
@@ -806,6 +886,16 @@ TEST_CASE("Packets", "[encoding.packets]")
         body.Body.Entries.push_back(gold);
         sendMessage.Actors.push_back(body);
         sendMessage.Actors.push_back({GameId(0, 0x1A0C3), false});
+        NotifyActorsKilled::Entry gone{GameId(0, 0x9CCDA), false};
+        gone.Alive = gone.IsGone = true;
+        sendMessage.Actors.push_back(gone);
+        NotifyActorsKilled::Entry carried{GameId(0, 0x1A66E), false};
+        carried.HasPlace = true;
+        carried.World = GameId(0, 0x3C);
+        carried.Position.x = 22100.f;
+        carried.Position.y = -2900.f;
+        carried.Position.z = -3400.f;
+        sendMessage.Actors.push_back(carried);
 
         Buffer::Writer writer(&buff);
         sendMessage.Serialize(writer);

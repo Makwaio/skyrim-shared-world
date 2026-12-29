@@ -69,7 +69,7 @@ TransportService::TransportService(World& aWorld, entt::dispatcher& aDispatcher)
 
 bool TransportService::Send(const ClientMessage& acMessage, const TiltedPhoques::EPacketFlags aPacketFlags) const noexcept
 {
-    static thread_local ScratchAllocator s_allocator(1 << 18);
+    static thread_local ScratchAllocator s_allocator(1 << 20);
 
     struct ScopedReset
     {
@@ -80,7 +80,8 @@ bool TransportService::Send(const ClientMessage& acMessage, const TiltedPhoques:
     {
         ScopedAllocator _{s_allocator};
 
-        Buffer buffer(1 << 16);
+        // The list of the mods a game has is far longer than any other message
+        Buffer buffer(acMessage.GetOpcode() == kRequestModPack ? 1 << 18 : 1 << 16);
         Buffer::Writer writer(&buffer);
         writer.WriteBits(0, 8); // Write first byte as packet needs it
 

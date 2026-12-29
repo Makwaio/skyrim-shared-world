@@ -116,6 +116,9 @@ struct PlayerCharacter : Actor
     float GetSkillExperience(Skills::Skill aSkill) const noexcept { return (*pSkills)->skills[aSkill].xp; }
 
     NiPoint3 RespawnPlayer() noexcept;
+    // Remembers where the player is while under the open sky, for the way back after a death
+    void NoteWhereOutdoors() noexcept;
+    bool MoveToSettlement() noexcept;
 
     void PayCrimeGoldToAllFactions() noexcept;
 

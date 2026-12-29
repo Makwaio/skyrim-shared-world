@@ -13,6 +13,9 @@
 #include <Misc/BSFixedString.h>
 
 #include <World.h>
+#include <PlayerCharacter.h>
+#include <Services/CombatMovesService.h>
+#include <Services/SpecialAttackService.h>
 
 TP_THIS_FUNCTION(TPerformAction, uint8_t, ActorMediator, TESActionData* apAction);
 static TPerformAction* RealPerformAction;
@@ -27,6 +30,13 @@ uint8_t TP_MAKE_THISCALL(HookPerformAction, ActorMediator, TESActionData* apActi
 
     if (!pExtension->IsRemote() || g_forceAnimation)
     {
+        if (!g_forceAnimation && apAction->action && SpecialAttackService::IsStiff(static_cast<Actor*>(pActor), apAction->action->formID))
+            return 0;
+        auto blow = CombatMovesService::Blow::kUsual;
+        if (!g_forceAnimation && apAction->action && pActor == PlayerCharacter::Get())
+            blow = World::Get().ctx().at<CombatMovesService>().OnAction(*apAction);
+        if (blow == CombatMovesService::Blow::kNone)
+            return 0;
         ActionEvent action;
         action.State1 = pActor->actorState.flags1;
         action.State2 = pActor->actorState.flags2;
@@ -38,7 +48,17 @@ uint8_t TP_MAKE_THISCALL(HookPerformAction, ActorMediator, TESActionData* apActi
 
         pActor->SaveAnimationVariables(action.Variables);
 
-        const auto res = TiltedPhoques::ThisCall(RealPerformAction, apThis, apAction);
+        uint8_t res = 0;
+        if (blow == CombatMovesService::Blow::kOutOfDash)
+        {
+            // The part that comes after the game has picked the movement
+            POINTER_SKYRIMSE(TPerformAction, s_applyAction, 38953);
+            res = TiltedPhoques::ThisCall(s_applyAction, apThis, apAction);
+            if (!res)
+                World::Get().ctx().at<CombatMovesService>().OnRefused(*apAction);
+        }
+        if (!res)
+            res = TiltedPhoques::ThisCall(RealPerformAction, apThis, apAction);
 
         // spdlog::debug("Action event name: {}, target name: {}", apAction->eventName.AsAscii(), apAction->targetEventName.AsAscii());
 
@@ -54,6 +74,14 @@ uint8_t TP_MAKE_THISCALL(HookPerformAction, ActorMediator, TESActionData* apActi
         if (res)
         {
             pExtension->LatestAnimation = action;
+            const uint32_t cSeat = action.State1 >> 14 & 0xF; // 1 to 3 sits down, 4 gets up, 5 to 8 the same for beds
+            if (cSeat == 0 || cSeat == 4 || cSeat >= 8)
+            {
+                if (!pExtension->PoseAnimation.EventName.empty())
+                    pExtension->PoseAnimation = {};
+            }
+            else if (action.IdleId && std::string_view(action.EventName.c_str()).find("Enter") != std::string_view::npos)
+                pExtension->PoseAnimation = action;
         }
 
         World::Get().GetRunner().Trigger(action);

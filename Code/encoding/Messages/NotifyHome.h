@@ -12,14 +12,15 @@ struct NotifyHome final : ServerMessage
 {
     static constexpr ServerOpcode Opcode = kNotifyHome;
 
-    // Something of his under the open sky of Skyrim that is in no mod: a campfire, a plant. The games put it there themselves
+    // Something of his that is in no mod: a campfire, a plant, a loaf on the table. The games put it there themselves
     struct Thing
     {
-        bool operator==(const Thing& acRhs) const noexcept { return Base == acRhs.Base && At == acRhs.At && Turn == acRhs.Turn; }
+        bool operator==(const Thing& acRhs) const noexcept { return Base == acRhs.Base && At == acRhs.At && Turn == acRhs.Turn && Room == acRhs.Room; }
 
         GameId Base{};
         Vector3_NetQuantize At{};
         uint16_t Turn{}; // degrees
+        GameId Room{};   // the cell, nothing: under the open sky of Skyrim
     };
 
     NotifyHome()

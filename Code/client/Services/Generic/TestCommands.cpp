@@ -14,7 +14,10 @@
 #include <Services/WorldDropsService.h>
 #include <Services/TransportService.h>
 #include <Services/NpcTalkService.h>
+#include <Services/NpcMovesService.h>
+#include <Services/SpecialAttackService.h>
 #include <Services/RiderService.h>
+#include <Services/TerritoryService.h>
 #include <Messages/NotifySpawnEnemies.h>
 #include <Structs/BattleGround.h>
 #include <Services/VoiceService.h>
@@ -30,8 +33,10 @@
 #include <Forms/TESRace.h>
 #include <Forms/TESWorldSpace.h>
 #include <Camera/PlayerCamera.h>
+#include <AI/Movement/PlayerControls.h>
 #include <Interface/IMenu.h>
 #include <Interface/UI.h>
+#include <Games/Misc/MenuTopicManager.h>
 #include <NetImmerse/NiNode.h>
 #include <PlayerCharacter.h>
 #include <Games/ActorExtension.h>
@@ -308,10 +313,84 @@ void WriteQuests() noexcept
 }
 } // namespace
 
+struct InputEvent;
+extern InputEvent* (*g_testKeys)(InputEvent*);
+
+// A key as the game's input gets to know it. Only the name says what it is for
+struct HeldKey
+{
+    virtual ~HeldKey() = default;
+    virtual bool HasIdCode() const { return true; }
+    virtual const BSFixedString& UserEvent() const { return Name; }
+
+    uint32_t Device = 0, Type = 0; // a button of the keyboard
+    HeldKey* pNext = nullptr;
+    BSFixedString Name{""};
+    uint32_t IdCode = 0;
+    uint32_t Pad = 0; // the game reads the value at 0x28
+    float Value = 1.f, HeldFor = 0.f; // 0 when it's let go
+};
+static_assert(sizeof(HeldKey) == 0x30 && offsetof(HeldKey, Value) == 0x28);
+
+struct Press
+{
+    HeldKey Key;
+    float Seconds;
+    std::chrono::steady_clock::time_point Since{};
+};
+static std::vector<std::unique_ptr<Press>> s_presses, s_letGo; // main thread only
+static uint32_t s_inputs = 0;
+
+static InputEvent* AddTestKeys(InputEvent* apFirst)
+{
+    ++s_inputs;
+    s_letGo.clear();
+    auto* pFirst = reinterpret_cast<HeldKey*>(apFirst);
+    HeldKey** ppLast = &pFirst;
+    while (*ppLast)
+        ppLast = &(*ppLast)->pNext;
+    const auto cNow = std::chrono::steady_clock::now();
+    for (auto it = s_presses.begin(); it != s_presses.end();)
+    {
+        Press& press = **it;
+        const bool cIsFirst = press.Since == std::chrono::steady_clock::time_point{};
+        if (cIsFirst)
+            press.Since = cNow;
+        press.Key.HeldFor = std::chrono::duration<float>(cNow - press.Since).count(); // exactly 0 when it goes down
+        press.Key.Value = press.Key.HeldFor < press.Seconds ? 1.f : 0.f;
+        press.Key.pNext = nullptr;
+        *ppLast = &press.Key;
+        ppLast = &press.Key.pNext;
+        if (cIsFirst || press.Key.Value == 0.f)
+            spdlog::info("Key {} {} after {:.2f} s, input {}", press.Key.Name.AsAscii(), cIsFirst ? "down" : "up", press.Key.HeldFor, s_inputs);
+        if (press.Key.Value != 0.f)
+            ++it;
+        else
+        {
+            s_letGo.push_back(std::move(*it)); // the game still reads it in this frame
+            it = s_presses.erase(it);
+        }
+    }
+    return reinterpret_cast<InputEvent*>(pFirst);
+}
 void UpdateTestCommands() noexcept
 {
     if (TestDir().empty())
         return;
+    // Without the window in front the game may read no keys. Then this gives it the test's
+    if (g_testKeys)
+        QueueMainLoopTask([]()
+        {
+            static uint32_t s_seen = 0;
+            if (s_seen == s_inputs && PlayerControls::GetInstance())
+            {
+                using TProcess = uint32_t(PlayerControls*, InputEvent* const*, void*);
+                POINTER_SKYRIMSE(TProcess, s_process, 42338);
+                InputEvent* pNone = nullptr;
+                s_process.Get()(PlayerControls::GetInstance(), &pNone, nullptr);
+            }
+            s_seen = s_inputs;
+        });
     static std::chrono::steady_clock::time_point s_next{}, s_last{}, s_countedSince = std::chrono::steady_clock::now();
     static uint32_t s_frames = 0, s_slow = 0;
     static std::chrono::duration<float, std::milli> s_longest{};
@@ -368,6 +447,23 @@ void UpdateTestCommands() noexcept
             });
         else if (line == "@quests")
             QueueMainLoopTask([]() { WriteQuests(); });
+        else if (line.rfind("@av ", 0) == 0) // @av <ref> <number> <number>...: somebody's values, one line for each
+            QueueMainLoopTask([line]()
+            {
+                char* pEnd = nullptr;
+                Actor* pActor = Cast<Actor>(TESForm::GetById(static_cast<uint32_t>(std::strtoul(line.c_str() + 4, &pEnd, 16))));
+                std::ofstream out(PathOf("av"), std::ios::trunc);
+                while (pActor)
+                {
+                    char* pNext = nullptr;
+                    const uint32_t cValue = static_cast<uint32_t>(std::strtoul(pEnd, &pNext, 10));
+                    if (pNext == pEnd)
+                        break;
+                    pEnd = pNext;
+                    out << cValue << " " << pActor->GetActorValue(cValue) << " of " << pActor->GetActorPermanentValue(cValue) << "\n";
+                }
+                out << "@end\n";
+            });
         else if (line == "@battle") // the frame rate since the last time, and everybody in the battle
         {
             const float cSeconds = std::max(0.001f, std::chrono::duration<float>(cNow - s_countedSince).count());
@@ -381,14 +477,6 @@ void UpdateTestCommands() noexcept
             s_longest = {};
             s_countedSince = cNow;
         }
-        else if (line.rfind("@line ", 0) == 0) // @line <881 Imperials, 882 Argonians, 885 Windhelm>: as if the Jarl was asked
-            QueueMainLoopTask([id = static_cast<uint32_t>(std::strtoul(line.c_str() + 6, nullptr, 16))]()
-            {
-                const Mod* pMod = ModManager::Get()->GetByName("TogetherBattles.esp");
-                spdlog::info("Test line {:X}, plugin loaded {}", id, pMod && pMod->IsLoaded());
-                if (pMod && pMod->IsLoaded())
-                    BattleService::OnLine(pMod->GetFormId(id));
-            });
         else if (line == "@refs")
             QueueMainLoopTask([]() { WriteRefs(); });
         else if (line.rfind("@take ", 0) == 0 || line.rfind("@put ", 0) == 0) // @take <container> <item> <count>, like the container menu does
@@ -596,6 +684,25 @@ void UpdateTestCommands() noexcept
                 POINTER_SKYRIMSE(TSprintKey, s_sprintKey, 42432);
                 s_sprintKey.Get()(nullptr, &press, move);
             });
+        else if (line == "@special" || line == "@specials" || line == "@specialfill") // the Y key; what there is, in the log; all the energy
+            QueueMainLoopTask([line]()
+            {
+                auto& special = World::Get().ctx().at<SpecialAttackService>();
+                line == "@special" ? special.OnKey() : line == "@specials" ? special.TestReport() : special.TestFill();
+            });
+        else if (line.rfind("@npcjump ", 0) == 0) // @npcjump <npc>: at whoever they fight, or at this player
+            QueueMainLoopTask([id = static_cast<uint32_t>(std::strtoul(line.c_str() + 9, nullptr, 16))]() { World::Get().ctx().at<NpcMovesService>().TestJump(id, false); });
+        else if (line.rfind("@npcflip ", 0) == 0) // the same with a second jump and a front flip
+            QueueMainLoopTask([id = static_cast<uint32_t>(std::strtoul(line.c_str() + 9, nullptr, 16))]() { World::Get().ctx().at<NpcMovesService>().TestJump(id, true); });
+        else if (line.rfind("@arms ", 0) == 0) // @arms <npc>: what they can fight with, in the log every second. 0 for nobody
+            NpcMovesService::TestArms(static_cast<uint32_t>(std::strtoul(line.c_str() + 6, nullptr, 16)));
+        else if (line.rfind("@npcdodge ", 0) == 0) // @npcdodge <npc> <0 left, 1 right, 2 back>
+            QueueMainLoopTask([line]()
+            {
+                unsigned npc = 0, way = 0;
+                if (sscanf_s(line.c_str() + 10, "%x %u", &npc, &way) == 2)
+                    World::Get().ctx().at<NpcMovesService>().TestDodge(npc, static_cast<uint8_t>(way));
+            });
         else if (line.rfind("@favorite ", 0) == 0) // @favorite <1 to 8> <spell>: learns it and puts it on that key
             QueueMainLoopTask([line]()
             {
@@ -656,6 +763,18 @@ void UpdateTestCommands() noexcept
                     riders.SetWay(static_cast<RiderService::Way>(line[8] - '0'));
                 spdlog::info("Riders: {}", riders.Report());
             });
+        else if (line.rfind("@press ", 0) == 0) // @press <seconds> <Right Attack/Block, Left Attack/Block, Strafe Left, Strafe Right, Forward, Back, Sprint, Jump, Shout, Ready Weapon>
+            QueueMainLoopTask([line]()
+            {
+                g_testKeys = &AddTestKeys;
+                const auto cSpace = line.find(' ', 7);
+                if (cSpace == std::string::npos)
+                    return;
+                auto pPress = std::make_unique<Press>();
+                pPress->Key.Name.Set(line.substr(cSpace + 1).c_str());
+                pPress->Seconds = std::strtof(line.c_str() + 7, nullptr);
+                s_presses.push_back(std::move(pPress));
+            });
         else if (line.rfind("@knocked ", 0) == 0) // @knocked <0 to 7>: this player counts as down, without a fall
             QueueMainLoopTask([state = std::strtoul(line.c_str() + 9, nullptr, 10)]() { PlayerCharacter::Get()->actorState.SetKnockState(state); });
         else if (line == "@view 1" || line == "@view 3") // first or third person
@@ -673,6 +792,26 @@ void UpdateTestCommands() noexcept
                         const TESForm* pItem = TESForm::GetById(cItem);
                         spdlog::info("Inventory of {:X}: {:X} type {} count {}{}{}", id, cItem, pItem ? static_cast<int>(pItem->formType) : -1, entry.Count, entry.ExtraWorn ? " worn" : "", entry.ExtraWornLeft ? " worn left" : "");
                     }
+                });
+        else if (line.rfind("@territory ", 0) == 0) // on, off, owners <side of each city>, relations <0 to 2 for every pair>, choose [side], city or side <number> <people> <captives> <gold> <new soldiers> <soldiers> <most> <treasury>, threat <city> <side> <seconds>, calm, probe
+            QueueMainLoopTask([line]() { World::Get().ctx().at<TerritoryService>().Test(line); });
+        else if (line.rfind("@pick ", 0) == 0) // @pick <number>: that line of the open dialogue. -1: only what there is, in the log
+            QueueMainLoopTask(
+                [index = std::atoi(line.c_str() + 6)]()
+                {
+                    auto* pManager = MenuTopicManager::Get();
+                    if (!pManager || !pManager->menuOpen || !pManager->pOptions)
+                    {
+                        spdlog::info("No dialogue is open");
+                        return;
+                    }
+                    int i = 0;
+                    for (auto* pOption : *pManager->pOptions)
+                        spdlog::info("Line {}: {}, new {}", i++, pOption && pOption->text ? pOption->text : "", pOption ? reinterpret_cast<const uint8_t*>(pOption)[0x10] : 0);
+                    using TPlay = bool(MenuTopicManager*, int32_t);
+                    POINTER_SKYRIMSE(TPlay, play, 35269);
+                    if (index >= 0)
+                        play.Get()(pManager, index);
                 });
         else if (line.rfind("@menu ", 0) == 0) // @menu <name> [close], for pictures of the map
             QueueMainLoopTask(

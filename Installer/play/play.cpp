@@ -631,6 +631,15 @@ int Play()
         return 1;
     PutStarterSave(place);
 
+    // The mods come as one file of about 750 MB and take 1.6 GB more once they're unpacked. Better said now than after the download
+    const bool cIsFirst = !Exists(place.Here / L"install" / L"mods.txt");
+    ULARGE_INTEGER free{};
+    if (cIsFirst && GetDiskFreeSpaceExW(place.Game.c_str(), &free, nullptr, nullptr) && free.QuadPart < (2600ull << 20))
+    {
+        Tell(L"The disk is almost full", L"The first time, the game downloads the mods of the server. For that you need about 3 GB of free space on the disk Skyrim is on:\n" + place.Game.wstring() + L"\n\nMake some space and start this again.");
+        return 1;
+    }
+
     // Otherwise the game asks where SkyrimSE.exe is
     WriteRegistry(kPathKey, L"TitlePath", place.Game.wstring());
     WriteRegistry(kPathKey, L"TitleExe", (place.Game / L"SkyrimSE.exe").wstring());
@@ -655,11 +664,10 @@ int Play()
     }
     AllowSetForegroundWindow(process.dwProcessId);
 
-    const bool cIsFirst = !Exists(place.Here / L"install" / L"mods.txt");
     const ULONGLONG cStart = GetTickCount64();
     bool isGone = false;
     WaitFor({L"Skyrim is starting...",
-        cIsFirst ? L"You get into the world by yourself, don't click anything. The first time the game downloads extra files, about 350 MB, and then closes and opens again. That's normal."
+        cIsFirst ? L"The first time the game downloads the mods, about 750 MB. The bar at the top shows how long that takes. \"Update ready\"? Press F7, or close Skyrim and open this again."
                  : L"It takes a minute or two, and you get into the world by yourself. You don't have to click anything.",
         [&]()
         {

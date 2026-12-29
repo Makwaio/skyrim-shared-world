@@ -3,6 +3,7 @@
 #include <Services/WorldMemoryService.h>
 #include <Services/WorldStoreService.h>
 #include <Services/WorldPeople.h>
+#include <Services/WorldStartDead.h>
 #include <Services/WorldTables.h>
 #include <Services/RoamTables.h>
 
@@ -16,7 +17,9 @@
 #include <Messages/ActivateRequest.h>
 #include <Messages/AssignObjectsResponse.h>
 #include <Messages/LockChangeRequest.h>
+#include <Messages/NotifyActorTeleport.h>
 #include <Messages/NotifyActorsKilled.h>
+#include <Messages/NotifyInventoryChanges.h>
 #include <Messages/NotifySpawnEnemies.h>
 #include <Messages/NotifyTradeItem.h>
 #include <Messages/NotifyWorldAreas.h>
@@ -31,6 +34,7 @@
 #include <Messages/RequestWorldMarks.h>
 
 #include <Setting.h>
+#include <Structs/RestingPlaces.h>
 
 #include <algorithm>
 #include <cmath>
@@ -44,6 +48,10 @@ Console::Setting uExtraEnemiesPerPlayer{"Gameplay:uExtraEnemiesPerPlayer", "How 
 
 Console::Setting uReturnDays{"Gameplay:uReturnDays", "After how many in-game days people who were killed come back. 0 is the normal game, where those with a name of their own stay dead", 0u};
 Console::Setting uVictimDays{"Battles:uVictimDays", "After how many in-game days people come back who were killed in a battle for their city, never later than Gameplay:uReturnDays. 0: like everybody else", 7u};
+
+Console::Setting bTidyTowns{"Gameplay:bTidyTowns", "The people of a town carry their dead to one place and bury them there after some days", true};
+Console::Setting uBuryDays{"Gameplay:uBuryDays", "After how many in-game days the dead that were carried away are buried", 3u};
+Console::Setting uCreatureReturnDays{"Gameplay:uCreatureReturnDays", "After how many in-game days killed animals and creatures come back: wolves, deer, rabbits, trolls, giants, draugr, dragons and the like. 0: like people", 7u};
 
 constexpr double kDaysOutdoors = 10.0; // when the game itself refills a place nobody went back to
 constexpr double kDaysIndoors = 30.0;  // the same for a place that was cleared
@@ -216,10 +224,11 @@ bool WorldMemoryService::IsBack(const Key& acKey, const KillRecord& acRecord) co
     const uint32_t cDays = cVictims && (!cReturn || cVictims < cReturn) ? cVictims : cReturn;
     if (acRecord.Story)
         return false;
-    if (cDays && !acRecord.Found && (IsIn(kPeople, acKey) || IsIn(kChildren, acKey)))
+    if (const uint32_t cBeastDays = acRecord.Beast ? uCreatureReturnDays.value_as<uint32_t>() : 0u; cBeastDays && !acRecord.Found && !IsIn(kStartDead, acKey))
+        return m_age - acRecord.Age >= (cDays ? std::min(cDays, cBeastDays) : cBeastDays);
+    // Everybody who was killed: people, bandits and creatures, in every place, also those the game itself never brings back (28/12)
+    if (cDays && !acRecord.Found && !IsIn(kStartDead, acKey))
         return m_age - acRecord.Age >= cDays;
-    if (cDays && !acRecord.Found && !acRecord.Interior && !IsIn(kNeverBack, acKey))
-        return m_age - acRecord.Age >= std::min<double>(cDays, kDaysOutdoors);
     return IsOver(acKey, acRecord.Age, acRecord.Interior, false);
 }
 
@@ -229,7 +238,7 @@ bool WorldMemoryService::IsKilled(const std::string& acPlugin, uint32_t aId) con
     return it != m_kills.end() && !IsBack(it->first, it->second);
 }
 
-bool WorldMemoryService::KillFar(const std::string& acPlugin, uint32_t aId, bool aIsLair, bool aIsForQuest) noexcept
+bool WorldMemoryService::KillFar(const std::string& acPlugin, uint32_t aId, bool aIsLair, bool aIsForQuest, bool aIsVictim) noexcept
 {
     const Key cKey{acPlugin, aId};
     uint32_t modId = 0;
@@ -242,6 +251,7 @@ bool WorldMemoryService::KillFar(const std::string& acPlugin, uint32_t aId, bool
             return false;
     }
     m_kills[cKey] = {m_age, aIsLair};
+    m_kills[cKey].Victim = aIsVictim;
     m_revived.erase(cKey);
     m_killsDirty = true;
     return true;
@@ -263,7 +273,7 @@ bool WorldMemoryService::WasKilled(const GameId& acId, bool& aStrip) noexcept
     }
     if (IsBack(*cKey, it->second))
     {
-        if (!it->second.Found)
+        if (!it->second.Found && !IsIn(kStartDead, *cKey))
             m_revived.insert(*cKey); // some games, and the world save, may still have them dead
         m_kills.erase(it);
         m_killsDirty = true;
@@ -315,23 +325,39 @@ void WorldMemoryService::OnDeath(const PacketEvent<RequestDeathStateChange>& acM
         }
         return;
     }
+    // Brought back since, and the game that has just got them still shows the body: nobody killed them, so they get up there too
+    if (!acMessage.Packet.KillerId && m_revived.count(*cKey) && std::chrono::steady_clock::now() - pOwner->Since < std::chrono::seconds(20))
+    {
+        spdlog::info("{} still has {}:{:06x} dead, they were brought back", acMessage.pPlayer->GetUsername().c_str(), cKey->first, cKey->second);
+        NotifyActorsKilled notify{};
+        notify.Actors.push_back({pForm->Id, false, false, {}, true});
+        acMessage.pPlayer->Send(notify);
+        return;
+    }
     // Killed again to match the record: that doesn't make it any newer
     if (it != m_kills.end() && !IsBack(*cKey, it->second))
         return;
     const auto* pCell = m_world.try_get<CellIdComponent>(cEntity);
     const bool cHasName = IsIn(kPeople, *cKey) || IsIn(kChildren, *cKey);
     KillRecord& record = m_kills[*cKey] = {m_age, pCell && pCell->IsInInteriorCell()};
-    record.Story = cHasName && m_world.GetWorldStoreService().IsInQuest(pForm->Id);
+    record.Story = (cHasName || IsIn(kNeverBack, *cKey)) && m_world.GetWorldStoreService().IsInQuest(pForm->Id);
+    record.Beast = acMessage.Packet.IsBeast;
     record.Victim = m_world.ctx().at<BattleService>().IsVictim(cEntity, cHasName);
+    m_diedHere.insert(acMessage.Packet.Id);
     m_revived.erase(*cKey);
+    m_here.erase(*cKey);
     m_killsDirty = true;
 }
 
-bool WorldMemoryService::BringBack(const std::string& acPlugin, uint32_t aId) noexcept
+bool WorldMemoryService::BringBack(const std::string& acPlugin, uint32_t aId, bool aIsHere) noexcept
 {
     const Key cKey{acPlugin, aId};
     if (!m_kills.erase(cKey))
         return false;
+    if (aIsHere)
+        m_here.insert(cKey);
+    else
+        m_here.erase(cKey);
     m_revived.insert(cKey);
     m_killsDirty = true;
     for (auto entity : m_world.view<CharacterComponent, OwnerComponent, FormIdComponent>())
@@ -343,13 +369,173 @@ bool WorldMemoryService::BringBack(const std::string& acPlugin, uint32_t aId) no
     return true;
 }
 
+namespace
+{
+bool IsSame(const std::string& acLeft, const std::string& acRight) noexcept
+{
+    return acLeft.size() == acRight.size() && std::equal(acLeft.begin(), acLeft.end(), acRight.begin(), [](unsigned char a, unsigned char b) { return std::tolower(a) == std::tolower(b); });
+}
+}
+
+bool WorldMemoryService::TakeDrop(uint32_t aId, const std::string& acItem) noexcept
+{
+    const auto it = m_drops.find(aId);
+    if (it == m_drops.end() || it->second.Taken || !Resolve(it->second) || !IsSame(FormText(it->second.Drop.Item.BaseId), acItem))
+        return false;
+    it->second.Taken = true;
+    it->second.Age = m_age;
+    m_justTaken[aId] = std::chrono::steady_clock::now(); // whoever reaches for it in this moment is too late
+    m_dropsDirty = true;
+    WorldDrop gone{};
+    gone.Id = aId;
+    gone.Kind = WorldDrop::kGone;
+    SendDrops({gone}, nullptr, nullptr);
+    return true;
+}
+
+std::string WorldMemoryService::TakeLeft(uint32_t aId, const std::string& acPlugin, int32_t& aCount) noexcept
+{
+    const auto it = m_drops.find(aId);
+    if (it == m_drops.end() || it->second.Taken || !Resolve(it->second))
+        return {};
+    const std::string cRoom = FormText(it->second.Drop.Cell), cItem = FormText(it->second.Drop.Item.BaseId);
+    const auto cBar = cRoom.find('|');
+    if (cBar == std::string::npos || cItem == "-" || !IsSame(cRoom.substr(0, cBar), acPlugin))
+        return {};
+    aCount = std::max(1, it->second.Drop.Item.Count);
+    return TakeDrop(aId, cItem) ? cItem : std::string();
+}
+
+bool WorldMemoryService::PutRight(const std::string& acPlugin, uint32_t aId, const glm::vec3& acPosition, const glm::vec3& acRotation) noexcept
+{
+    uint32_t modId = 0;
+    if (!WorldFiles::ModNameToId(m_world, acPlugin, modId))
+        return false;
+    for (auto& [place, record] : m_areas)
+    {
+        if (place.first.second != aId || place.second != AreaChange::kPlaceSlot || !IsSame(place.first.first, acPlugin))
+            continue;
+        for (int i = 0; i < 3; ++i)
+        {
+            record.Change.Position[i] = acPosition[i];
+            record.Change.Rotation[i] = acRotation[i];
+        }
+        record.Age = m_age;
+        record.By = 0;
+        record.At = std::chrono::steady_clock::now(); // whoever still sees it on the floor in this moment is corrected
+        m_areasDirty = true;
+        AreaChange change = record.Change;
+        change.Id = GameId(modId, aId);
+        SendAreas({change}, nullptr, nullptr);
+        return true;
+    }
+    return false;
+}
+
+bool WorldMemoryService::TakeFromChest(const std::string& acPlugin, uint32_t aId, const std::string& acItem) noexcept
+{
+    const Key cKey{acPlugin, aId};
+    bool isTaken = false;
+    // Out of the games that have the chest right now
+    for (auto entity : m_world.view<ObjectComponent, FormIdComponent, InventoryComponent>())
+    {
+        if (KeyOf(m_world.get<FormIdComponent>(entity).Id) != cKey)
+            continue;
+        auto& content = m_world.get<InventoryComponent>(entity).Content;
+        const auto cEntries = content.Entries;
+        for (auto entry : cEntries)
+        {
+            if (entry.Count <= 0 || !IsSame(FormText(entry.BaseId), acItem))
+                continue;
+            entry.Count = -entry.Count;
+            content.AddOrRemoveEntry(entry);
+            NotifyInventoryChanges notify{};
+            notify.ServerId = World::ToInteger(entity);
+            notify.Item = entry;
+            GameServer::Get()->SendToPlayersInRange(notify, entity);
+            isTaken = true;
+        }
+    }
+    // And out of what the world remembers of it
+    if (const auto it = m_objects.find(cKey); it != m_objects.end())
+    {
+        ObjectRecord& record = it->second;
+        if (!record.Lines.empty()) // as it is in the file, see TakeFromFar
+        {
+            std::string left;
+            for (const auto& line : Split(record.Lines, '\n'))
+            {
+                const auto cFields = Split(line, '\t');
+                if (cFields.size() > 1 && IsSame(cFields[1], acItem))
+                    isTaken = m_objectsDirty = true;
+                else if (!line.empty())
+                    left += line + "\n";
+            }
+            record.Lines = std::move(left);
+        }
+        else
+        {
+            const size_t cBefore = record.Content.Entries.size();
+            record.Content.RemoveByFilter([&](const Inventory::Entry& acEntry) { return IsSame(FormText(acEntry.BaseId), acItem); });
+            if (record.Content.Entries.size() != cBefore)
+                isTaken = m_objectsDirty = true;
+        }
+    }
+    return isTaken;
+}
+
+bool WorldMemoryService::TakeFromFar(const std::string& acPlugin, uint32_t aId, const std::string& acItem) noexcept
+{
+    const Key cKey{acPlugin, aId};
+    const auto it = m_npcs.find(cKey);
+    if (it == m_npcs.end() || acItem.empty())
+        return false;
+    for (auto entity : m_world.view<CharacterComponent, FormIdComponent>())
+    {
+        if (KeyOf(m_world.get<FormIdComponent>(entity).Id) == cKey)
+            return false; // somebody's game has them, there it has to happen for real
+    }
+    const auto cLower = [](std::string aText)
+    {
+        std::transform(aText.begin(), aText.end(), aText.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return aText;
+    };
+    const std::string cItem = cLower(acItem);
+    NpcRecord& record = it->second;
+    bool taken = false;
+    if (!record.Lines.empty()) // as it is in the file: read in, whatever comes from a plugin that isn't known yet would be lost
+    {
+        std::string left;
+        for (const auto& line : Split(record.Lines, '\n'))
+        {
+            const auto cFields = Split(line, '\t');
+            if (cFields.size() > 1 && cLower(cFields[1]) == cItem)
+                taken = true;
+            else if (!line.empty())
+                left += line + "\n";
+        }
+        record.Lines = std::move(left);
+    }
+    else
+    {
+        const size_t cBefore = record.Content.Entries.size();
+        record.Content.RemoveByFilter([&](const Inventory::Entry& acEntry) { return cLower(FormText(acEntry.BaseId)) == cItem; });
+        taken = record.Content.Entries.size() != cBefore;
+    }
+    if (!taken)
+        return false;
+    record.By = 0; // the game that had them last still has them with it
+    m_npcsDirty = true;
+    return true;
+}
+
 // The server window's /revive: someone who was killed is alive again for everybody
 void WorldMemoryService::Revive(const std::string& acLine) noexcept
 {
     auto out = spdlog::get("ConOut");
     std::istringstream stream(acLine);
-    std::string id, plugin;
-    stream >> id >> plugin;
+    std::string id, plugin, where;
+    stream >> id >> plugin >> where;
     const uint32_t cId = ToId(id) & 0xFFFFFF;
     if (!cId)
     {
@@ -362,6 +548,10 @@ void WorldMemoryService::Revive(const std::string& acLine) noexcept
     const Key cKey{plugin, cId};
     const bool cKnown = m_kills.erase(cKey) != 0;
     m_revived.insert(cKey);
+    if (where == "here")
+        m_here.insert(cKey);
+    else
+        m_here.erase(cKey);
     SaveKills();
     out->info("{:06X} {} comes back when a player gets near ({})", cId, plugin, cKnown ? "they were on the list of the dead" : "they weren't on the list of the dead");
 
@@ -371,6 +561,39 @@ void WorldMemoryService::Revive(const std::string& acLine) noexcept
         if (pOwner && KeyOf(m_world.get<FormIdComponent>(entity).Id) == cKey)
             Remind(pOwner, entity);
     }
+}
+
+bool WorldMemoryService::IsBroughtBack(const GameId& acId) const noexcept
+{
+    const auto cKey = KeyOf(acId);
+    return cKey && m_revived.count(*cKey) && !m_kills.count(*cKey);
+}
+
+void WorldMemoryService::LiesFromStart(const entt::entity aEntity) noexcept
+{
+    const auto* pForm = m_world.try_get<FormIdComponent>(aEntity);
+    const auto* pCell = m_world.try_get<CellIdComponent>(aEntity);
+    const auto cKey = pForm ? KeyOf(pForm->Id) : std::nullopt;
+    if (!cKey || IsIn(kPeople, *cKey) || DragonbornService::IsHim(cKey->first, cKey->second))
+        return;
+    m_revived.erase(*cKey);
+    auto [it, isNew] = m_kills.try_emplace(*cKey);
+    if (isNew)
+        it->second = {m_age, pCell && pCell->IsInInteriorCell()};
+    it->second.Found = true;
+    m_killsDirty = true;
+    spdlog::info("Shared world: {}:{:06x} is a body that lies there from the start", cKey->first, cKey->second);
+}
+
+bool WorldMemoryService::TellRevived(Player* apPlayer, const entt::entity aEntity) noexcept
+{
+    auto* pCharacter = m_world.try_get<CharacterComponent>(aEntity);
+    const auto* pForm = m_world.try_get<FormIdComponent>(aEntity);
+    if (!pCharacter || !pForm || pCharacter->IsPlayer() || !IsBroughtBack(pForm->Id))
+        return false;
+    pCharacter->SetDead(true); // as that game has it, and Remind sets it right again
+    Remind(apPlayer, aEntity);
+    return true;
 }
 
 // Someone's game loaded this NPC first and has it alive
@@ -385,7 +608,7 @@ void WorldMemoryService::Remind(Player* apPlayer, entt::entity aEntity) noexcept
     if (WasKilled(pForm->Id, strip))
     {
         KillRecord& record = m_kills[*KeyOf(pForm->Id)];
-        if (pCharacter->IsDead() && !record.HasBody)
+        if (pCharacter->IsDead() && !record.HasBody && !record.Carried)
             return;
         if (!record.Lines.empty())
         {
@@ -397,6 +620,9 @@ void WorldMemoryService::Remind(Player* apPlayer, entt::entity aEntity) noexcept
             m_reminded[World::ToInteger(aEntity)] = std::chrono::steady_clock::now();
         NotifyActorsKilled notify{};
         notify.Actors.push_back({pForm->Id, strip, record.HasBody, record.Body});
+        // One that died where its game saw it lies right already. Alive here, or carried away since: not
+        if (!pCharacter->IsDead() || record.Carried)
+            AddPlace(notify.Actors.back(), record);
         apPlayer->Send(notify);
         return;
     }
@@ -409,8 +635,23 @@ void WorldMemoryService::Remind(Player* apPlayer, entt::entity aEntity) noexcept
     if (const auto cKey = KeyOf(pForm->Id); cKey && m_revived.count(*cKey))
     {
         NotifyActorsKilled notify{};
-        notify.Actors.push_back({pForm->Id, false, false, {}, true});
+        notify.Actors.push_back({pForm->Id, false, false, {}, true, m_here.count(*cKey) != 0});
+        // Every game that is in the world: another one keeps the body otherwise and brings it along dead later (the courier, 14:08, 28/12)
         apPlayer->Send(notify);
+        for (Player* pPlayer : m_world.GetPlayerManager())
+        {
+            if (pPlayer != apPlayer && m_world.GetWorldStoreService().IsInWorld(pPlayer))
+                pPlayer->Send(notify);
+        }
+        m_world.get<CharacterComponent>(aEntity).SetDead(false);
+        constexpr uint32_t kHealth = 24;
+        if (auto* pValues = m_world.try_get<ActorValuesComponent>(aEntity))
+        {
+            auto& values = pValues->CurrentActorValues;
+            const auto max = values.ActorMaxValuesList.find(kHealth);
+            if (max != values.ActorMaxValuesList.end() && max->second > 0.f && values.ActorValuesList[kHealth] <= 0.f)
+                values.ActorValuesList[kHealth] = max->second;
+        }
     }
     // A body that lay there from the start. Every game rolls its own clothes and gold for it: what the first one has is
     // what's on it from now on, and what is taken from it stays gone.
@@ -618,8 +859,7 @@ void WorldMemoryService::SaveAreas() noexcept
         const auto& change = record.Change;
         text += fmt::format("area\t{}\t{:06X}\t{:.4f}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", key.first.first, key.first.second, record.Age, change.Interior ? 1 : 0, change.Keep ? 1 : 0, change.Kind, change.Position[0], change.Position[1], change.Position[2], change.Rotation[0], change.Rotation[1], change.Rotation[2]);
     }
-    WorldFiles::Write(m_world.GetWorldStoreService().WorldDir() / "areas.txt", text);
-    m_areasDirty = false;
+    m_areasDirty = !WorldFiles::Write(m_world.GetWorldStoreService().WorldDir() / "areas.txt", text); // blocked by a program that reads it: again the next time
 }
 
 // ---- Things taken, plants picked, doors ---------------------------------------------------------------------------
@@ -753,12 +993,40 @@ void WorldMemoryService::OnMarks(const PacketEvent<RequestWorldMarks>& acMessage
             SendMarks({turned}, nullptr, nullptr);
             continue;
         }
+        if (mark.Kind == WorldMark::kTaken && IsSame(cKey->first, "TogetherDragonbornHome.esp"))
+        {
+            const auto cNow = std::chrono::steady_clock::now();
+            std::erase_if(m_taken, [cNow](const Taken& acTaken) { return cNow - acTaken.At > std::chrono::minutes(2); });
+            if (m_taken.size() < 400)
+                m_taken.push_back({std::string(acMessage.pPlayer->GetUsername().c_str()), cKey->first, cKey->second, cNow});
+        }
         m_marks[*cKey] = {m_age, mark.Kind, mark.Interior, mark.Keep, mark.Turns};
         m_marksDirty = true;
         marks.push_back(mark);
     }
     if (!marks.empty())
         SendMarks(marks, nullptr, acMessage.pPlayer);
+}
+
+void WorldMemoryService::PutBack(const std::string& acPlugin, const std::vector<uint32_t>& acIds) noexcept
+{
+    Vector<WorldMark> back;
+    uint32_t modId = 0;
+    if (!WorldFiles::ModNameToId(m_world, acPlugin, modId))
+        return;
+    for (auto& [key, record] : m_marks)
+    {
+        if (record.Kind != WorldMark::kTaken || !IsSame(key.first, acPlugin) || std::find(acIds.begin(), acIds.end(), key.second) == acIds.end())
+            continue;
+        record.Kind = WorldMark::kBack;
+        record.Age = m_age;
+        back.push_back({GameId(modId, key.second), record.Kind, record.Keep, record.Interior});
+    }
+    if (back.empty())
+        return;
+    m_marksDirty = true;
+    SendMarks(back, nullptr, nullptr);
+    spdlog::info("Shared world: {} things of {} stand in their place again", back.size(), acPlugin);
 }
 
 // ---- Things dropped -------------------------------------------------------------------------------------------------
@@ -887,8 +1155,7 @@ void WorldMemoryService::SaveDrops() noexcept
                             drop.Rotation[0], drop.Rotation[1], drop.Rotation[2]);
         text += cItem;
     }
-    WorldFiles::Write(m_world.GetWorldStoreService().WorldDir() / "drops.txt", text);
-    m_dropsDirty = false;
+    m_dropsDirty = !WorldFiles::Write(m_world.GetWorldStoreService().WorldDir() / "drops.txt", text); // blocked by a program that reads it: again the next time
 }
 
 void WorldMemoryService::ExpireMarks() noexcept
@@ -975,8 +1242,7 @@ void WorldMemoryService::SaveMarks() noexcept
         text += fmt::format("script\t{}\t{:06X}\t{:.4f}\t{}\t{}\t{}\t{}\n", key.first, key.second, record.Age, record.Interior ? 1 : 0, record.Keep ? 1 : 0, record.State, record.Count);
     for (const auto& [key, value] : m_values)
         text += fmt::format("value\t{}\t{:06X}\t{}\n", key.first, key.second, value);
-    WorldFiles::Write(m_world.GetWorldStoreService().WorldDir() / "things.txt", text);
-    m_marksDirty = false;
+    m_marksDirty = !WorldFiles::Write(m_world.GetWorldStoreService().WorldDir() / "things.txt", text); // blocked by a program that reads it: again the next time
 }
 
 // ---- More enemies -----------------------------------------------------------------------------------------------
@@ -1177,8 +1443,317 @@ void WorldMemoryService::OnSnapshot(const PacketEvent<RequestInventorySnapshot>&
         m_reminded.erase(acMessage.Packet.ServerId);
 }
 
+// A body rolls down a slope or gets pushed around: where it lies is read again for as long as a game has it
+void WorldMemoryService::KeepPlaces() noexcept
+{
+    constexpr float cMoved = 30.f;
+    for (auto it = m_diedHere.begin(); it != m_diedHere.end();)
+    {
+        const auto cEntity = static_cast<entt::entity>(*it);
+        const auto* pCharacter = m_world.valid(cEntity) ? m_world.try_get<CharacterComponent>(cEntity) : nullptr;
+        const auto* pForm = pCharacter ? m_world.try_get<FormIdComponent>(cEntity) : nullptr;
+        const auto cKey = pForm ? KeyOf(pForm->Id) : std::nullopt;
+        const auto record = cKey ? m_kills.find(*cKey) : m_kills.end();
+        if (record == m_kills.end() || !pCharacter->IsDead() || record->second.Carried)
+        {
+            it = m_diedHere.erase(it);
+            continue;
+        }
+        ++it;
+        const auto* pCell = m_world.try_get<CellIdComponent>(cEntity);
+        const auto* pMovement = m_world.try_get<MovementComponent>(cEntity);
+        if (!pCell || !pMovement)
+            continue;
+        const glm::vec3 cPosition = pMovement->Position;
+        const std::string cCell = pCell->IsInInteriorCell() ? FormText(pCell->Cell) : std::string(), cWorld = pCell->IsInInteriorCell() ? std::string() : FormText(pCell->WorldSpaceId);
+        if (cCell == "-" || cWorld == "-")
+            continue;
+        KillRecord& body = record->second;
+        if (body.Cell == cCell && body.World == cWorld && glm::distance(body.Position, cPosition) < cMoved)
+            continue;
+        body.Cell = cCell;
+        body.World = cWorld;
+        body.Position = cPosition;
+        m_killsDirty = true;
+    }
+}
+
+void WorldMemoryService::AddPlace(NotifyActorsKilled::Entry& aEntry, const KillRecord& acRecord) const noexcept
+{
+    if (acRecord.Buried)
+    {
+        aEntry.HasPlace = true; // and nowhere
+        return;
+    }
+    const GameId cCell = FormFromText(acRecord.Cell), cWorld = FormFromText(acRecord.World);
+    if (!cCell && !cWorld)
+        return;
+    aEntry.HasPlace = true;
+    aEntry.Cell = cCell;
+    aEntry.World = cWorld;
+    aEntry.Position = acRecord.Position;
+}
+
+bool WorldMemoryService::LayBody(const std::string& acPlugin, uint32_t aId, const std::string& acCell, const std::string& acWorld, const glm::vec3& acPosition) noexcept
+{
+    const Key cKey{acPlugin, aId};
+    const auto it = m_kills.find(cKey);
+    // Whoever lay there from the start, died in a quest or never comes back is part of a story: somebody may have to find them
+    if (it == m_kills.end() || IsBack(cKey, it->second) || it->second.Found || it->second.Story || (IsIn(kNeverBack, cKey) && !IsIn(kPeople, cKey) && !IsIn(kChildren, cKey)) || DragonbornService::IsHim(acPlugin, aId))
+        return false;
+    if (!std::isfinite(acPosition.x) || !std::isfinite(acPosition.y) || !std::isfinite(acPosition.z) || acCell.empty() == acWorld.empty())
+        return false;
+    // Every body outdoors takes the place of a soldier
+    if (!acWorld.empty() && m_world.ctx().at<BattleService>().IsBusyAround(acPosition.x, acPosition.y))
+        return false;
+    KillRecord& record = it->second;
+    record.Cell = acCell;
+    record.World = acWorld;
+    record.Position = acPosition;
+    record.Carried = true;
+    m_killsDirty = true;
+    for (auto& [player, known] : m_toldPlace)
+        known.erase(cKey);
+
+    record.CarriedAt = m_age;
+    record.Buried = false;
+    SendPlace(cKey, record);
+    return true;
+}
+
+// To the games that have it loaded, near the old place or the new one
+void WorldMemoryService::SendPlace(const Key& acKey, const KillRecord& acRecord) noexcept
+{
+    uint32_t modId = 0;
+    if (!WorldFiles::ModNameToId(m_world, acKey.first, modId))
+        return;
+    NotifyActorsKilled notify{};
+    notify.Actors.push_back({GameId(modId, acKey.second)});
+    AddPlace(notify.Actors.back(), acRecord);
+    if (!notify.Actors.back().HasPlace)
+        return;
+    for (Player* pPlayer : m_world.GetPlayerManager())
+    {
+        if (m_world.GetWorldStoreService().IsInWorld(pPlayer))
+            pPlayer->Send(notify);
+    }
+}
+
+bool WorldMemoryService::IsPlayerNear(const glm::vec3& acPosition, float aReach) const noexcept
+{
+    for (const Player* pPlayer : m_world.GetPlayerManager())
+    {
+        const auto cCharacter = pPlayer->GetCharacter();
+        const auto* pMovement = cCharacter && m_world.valid(*cCharacter) ? m_world.try_get<MovementComponent>(*cCharacter) : nullptr;
+        if (pMovement && !pPlayer->GetCellComponent().IsInInteriorCell() && glm::distance(glm::vec2(pMovement->Position), glm::vec2(acPosition)) < aReach)
+            return true;
+    }
+    return false;
+}
+
+void WorldMemoryService::Bury(const Key& acKey, KillRecord& aRecord) noexcept
+{
+    spdlog::info("{}:{:06x} is buried", acKey.first, acKey.second);
+    aRecord.Cell.clear();
+    aRecord.World.clear();
+    aRecord.Buried = aRecord.Carried = true;
+    m_killsDirty = true;
+    SendPlace(acKey, aRecord);
+}
+
+bool WorldMemoryService::CarryAway(const Key& acKey, const glm::vec3& acFrom, const std::string& acBy) noexcept
+{
+    constexpr const char* cpTamriel = "Skyrim.esm|3C";
+    constexpr float cSameSpot = 45.f;
+    const RestingPlace* pPlace = bTidyTowns ? RestingPlace::Of(acFrom.x, acFrom.y) : nullptr;
+    const auto it = m_kills.find(acKey);
+    if (!pPlace || it == m_kills.end() || it->second.Carried)
+        return false;
+
+    const RestingPlace::Spot* pFree = nullptr;
+    std::map<Key, KillRecord>::iterator oldest = m_kills.end();
+    for (const auto& spot : pPlace->Spots)
+    {
+        const glm::vec2 cSpot(static_cast<float>(spot.X), static_cast<float>(spot.Y));
+        const auto cTaken = std::find_if(m_kills.begin(), m_kills.end(), [&](const auto& acEntry) { return acEntry.second.Carried && !acEntry.second.Buried && glm::distance(glm::vec2(acEntry.second.Position), cSpot) < cSameSpot; });
+        if (cTaken == m_kills.end())
+        {
+            pFree = &spot;
+            break;
+        }
+        if (oldest == m_kills.end() || cTaken->second.CarriedAt < oldest->second.CarriedAt)
+            oldest = cTaken;
+    }
+    const glm::vec3 cTo = pFree ? glm::vec3(static_cast<float>(pFree->X), static_cast<float>(pFree->Y), static_cast<float>(pFree->Z) + 12.f) : oldest->second.Position;
+    if (!LayBody(acKey.first, acKey.second, {}, cpTamriel, cTo))
+        return false;
+    if (!pFree)
+        Bury(oldest->first, oldest->second);
+    it->second.By = acBy;
+    spdlog::info("{}:{:06x} is carried to the dead of {} by {}", acKey.first, acKey.second, pPlace->Town, acBy.empty() ? "somebody nobody saw" : acBy);
+    return true;
+}
+
+bool WorldMemoryService::CarryAway(entt::entity aBody, entt::entity aBearer) noexcept
+{
+    constexpr float cReach = 1200.f; // games don't agree to the foot where a body rolled
+    if (!m_world.valid(aBody) || !m_world.valid(aBearer))
+        return false;
+    const auto* pCharacter = m_world.try_get<CharacterComponent>(aBody);
+    const auto* pForm = m_world.try_get<FormIdComponent>(aBody);
+    const auto* pFrom = m_world.try_get<MovementComponent>(aBody);
+    const auto* pCell = m_world.try_get<CellIdComponent>(aBody);
+    const auto* pBearer = m_world.try_get<MovementComponent>(aBearer);
+    const auto* pBearerForm = m_world.try_get<FormIdComponent>(aBearer);
+    const auto cKey = pForm ? KeyOf(pForm->Id) : std::nullopt;
+    if (!pCharacter || pCharacter->IsPlayer() || !pCharacter->IsDead() || !cKey || !pFrom || !pCell || pCell->IsInInteriorCell() || !pBearer || !pBearerForm || glm::distance(pFrom->Position, pBearer->Position) > cReach)
+        return false;
+    return CarryAway(*cKey, pFrom->Position, FormText(pBearerForm->Id));
+}
+
+void WorldMemoryService::TidyTowns() noexcept
+{
+    constexpr double cLeftLying = 0.3; // days, until somebody who knew them comes by
+    constexpr float cSees = 5000.f;
+    if (!bTidyTowns)
+        return;
+    for (auto& [key, record] : m_kills)
+    {
+        if (record.Buried || record.World.empty() || !IsSame(record.World, "Skyrim.esm|3C") || IsPlayerNear(record.Position, cSees))
+            continue;
+        if (record.Carried)
+        {
+            if (m_age - record.CarriedAt >= uBuryDays.value_as<uint32_t>())
+                Bury(key, record);
+        }
+        // Only those with a name: what else lies there can be a bear or a dragon, and nobody was there to look
+        else if (m_age - record.Age >= cLeftLying && IsIn(kPeople, key))
+        {
+            const RestingPlace* pPlace = RestingPlace::Of(record.Position.x, record.Position.y);
+            if (pPlace && !IsPlayerNear(glm::vec3(static_cast<float>(pPlace->X), static_cast<float>(pPlace->Y), 0.f), cSees))
+                CarryAway(key, record.Position, {});
+        }
+    }
+}
+
+// A game that never had the body loaded where it fell doesn't have it where it lies now either. Whoever comes near gets told
+void WorldMemoryService::TellWhereTheyLie() noexcept
+{
+    constexpr float cNear = 9000.f, cGone = 14000.f; // told again after they were away
+    constexpr size_t cAtOnce = 40;
+    std::map<uint32_t, std::set<Key>> told;
+    for (Player* pPlayer : m_world.GetPlayerManager())
+    {
+        const auto cCharacter = pPlayer->GetCharacter();
+        const auto* pMovement = cCharacter && m_world.valid(*cCharacter) ? m_world.try_get<MovementComponent>(*cCharacter) : nullptr;
+        const auto& cell = pPlayer->GetCellComponent();
+        if (!pMovement || !cell.Cell || !m_world.GetWorldStoreService().IsInWorld(pPlayer))
+            continue;
+        const bool cInterior = cell.IsInInteriorCell();
+        const GameId cHere = cInterior ? cell.Cell : cell.WorldSpaceId;
+        auto& known = told[pPlayer->GetId()] = std::move(m_toldPlace[pPlayer->GetId()]);
+        NotifyActorsKilled notify{};
+        for (const auto& [key, record] : m_kills)
+        {
+            if (!record.Carried || record.Buried)
+                continue;
+            const bool cSame = FormFromText(cInterior ? record.Cell : record.World) == cHere;
+            const float cDistance = cSame && !cInterior ? glm::distance(glm::vec2(pMovement->Position), glm::vec2(record.Position)) : 0.f;
+            if (!cSame || cDistance > cGone)
+            {
+                known.erase(key);
+                continue;
+            }
+            uint32_t modId = 0;
+            if (cDistance > cNear || known.count(key) || notify.Actors.size() >= cAtOnce || IsBack(key, record) || !WorldFiles::ModNameToId(m_world, key.first, modId))
+                continue;
+            known.insert(key);
+            notify.Actors.push_back({GameId(modId, key.second)});
+            AddPlace(notify.Actors.back(), record);
+            if (!notify.Actors.back().HasPlace)
+                notify.Actors.pop_back();
+        }
+        if (!notify.Actors.empty())
+            pPlayer->Send(notify);
+    }
+    m_toldPlace = std::move(told);
+}
+
+// The server window's /mend: somebody is stuck, floats, is sunk, lies there alive or has no shape. The games do it, see their Mend
+void WorldMemoryService::Mend(const std::string& acLine) noexcept
+{
+    auto out = spdlog::get("ConOut");
+    std::istringstream stream(acLine);
+    std::string id, plugin;
+    stream >> id >> plugin;
+    const uint32_t cId = ToId(id);
+    if (!cId || plugin.empty())
+    {
+        out->error("/mend <id> <plugin> [x y z]     or, for a player's body that belongs to nobody: /mend <FF......> <player>");
+        return;
+    }
+
+    NotifyActorTeleport notify{};
+    if (cId >= 0xFF000000)
+    {
+        notify.FormId = GameId(0xFFFFFFFF, cId);
+        for (Player* pPlayer : m_world.GetPlayerManager())
+        {
+            if (std::string_view(pPlayer->GetUsername().c_str()) != plugin)
+                continue;
+            pPlayer->Send(notify);
+            out->info("{:X}: told the game of {}", cId, plugin);
+        }
+        return;
+    }
+
+    glm::vec3 position{};
+    stream >> position.x >> position.y >> position.z;
+    const bool cIsMoved = !stream.fail();
+    std::transform(plugin.begin(), plugin.end(), plugin.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    const Key cKey{plugin, cId & 0xFFFFFF};
+    for (auto entity : m_world.view<CharacterComponent, OwnerComponent, FormIdComponent>())
+    {
+        const GameId& cFormId = m_world.get<FormIdComponent>(entity).Id;
+        if (KeyOf(cFormId) != cKey || m_world.get<CharacterComponent>(entity).IsPlayer())
+            continue;
+        notify.FormId = cFormId;
+        if (cIsMoved)
+        {
+            notify.Position = position;
+            if (Player* pOwner = m_world.get<OwnerComponent>(entity).GetOwner())
+                pOwner->Send(notify);
+        }
+        else
+            GameServer::Get()->SendToPlayers(notify);
+        out->info("{} {}: {}", id, plugin, cIsMoved ? "gets put there" : "gets built anew");
+        spdlog::info("Mending {} {}{}", id, plugin, cIsMoved ? fmt::format(", to {:.0f} {:.0f} {:.0f}", position.x, position.y, position.z) : "");
+        return;
+    }
+    out->info("{} {}: nobody's game has them now", id, plugin);
+}
+
+void WorldMemoryService::Lay(const std::string& acLine) noexcept
+{
+    auto out = spdlog::get("ConOut");
+    std::istringstream stream(acLine);
+    std::string id, plugin, cell, world;
+    glm::vec3 position{};
+    stream >> id >> plugin >> cell >> world >> position.x >> position.y >> position.z;
+    if (stream.fail())
+    {
+        out->error("/lay <id> <plugin> <cell or -> <world or -> <x> <y> <z>     for example: /lay 01A66E Skyrim.esm - Skyrim.esm|3C 22100 -2900 -3400");
+        return;
+    }
+    std::transform(plugin.begin(), plugin.end(), plugin.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    const bool cIsDone = LayBody(plugin, ToId(id) & 0xFFFFFF, cell == "-" ? std::string() : cell, world == "-" ? std::string() : world, position);
+    out->info("{} {} {}", id, plugin, cIsDone ? "lies there now" : "stays: not dead, part of a story, or there's a battle around that place");
+}
+
 void WorldMemoryService::KeepBody(entt::entity aEntity) noexcept
 {
+    if (m_diedHere.count(World::ToInteger(aEntity)))
+        KeepPlaces();
     const uint32_t cId = World::ToInteger(aEntity);
     if (!m_changedBodies.erase(cId) || !m_world.valid(aEntity))
         return;
@@ -1249,6 +1824,7 @@ void WorldMemoryService::KeepObject(entt::entity aEntity) noexcept
 
 void WorldMemoryService::KeepChanged() noexcept
 {
+    KeepPlaces();
     const std::set<uint32_t> cChanged = m_changedObjects;
     for (const uint32_t id : cChanged)
         KeepObject(static_cast<entt::entity>(id));
@@ -1374,6 +1950,15 @@ void WorldMemoryService::KeepNpc(entt::entity aEntity) noexcept
         record.Content = pContent->Content;
         record.Lines.clear();
     }
+}
+
+void WorldMemoryService::WentHome(const std::string& acPlugin, uint32_t aId) noexcept
+{
+    const auto it = m_npcs.find({acPlugin, aId});
+    if (it == m_npcs.end())
+        return;
+    it->second.Age = std::min(it->second.Age, m_age - 2.0 * kRoutineDays);
+    m_npcsDirty = true;
 }
 
 bool WorldMemoryService::RecallNpc(const Player* apPlayer, entt::entity aEntity) noexcept
@@ -1516,8 +2101,7 @@ void WorldMemoryService::SaveNpcs() noexcept
         text += record.Lines.empty() ? WriteItems(record.Content) : record.Lines;
         ++it;
     }
-    WorldFiles::Write(m_world.GetWorldStoreService().WorldDir() / "npcs.txt", text);
-    m_npcsDirty = false;
+    m_npcsDirty = !WorldFiles::Write(m_world.GetWorldStoreService().WorldDir() / "npcs.txt", text); // blocked by a program that reads it: again the next time
 }
 
 // ---- Files ------------------------------------------------------------------------------------------------------
@@ -1635,14 +2219,29 @@ void WorldMemoryService::Load() noexcept
                     pRecord->Lines += line + "\n";
                 continue;
             }
-            pRecord = nullptr;
             const auto cFields = Split(line, '\t');
+            if (cFields.size() == 9 && cFields[0] == "lies")
+            {
+                if (pRecord)
+                {
+                    pRecord->Cell = cFields[1] == "-" ? std::string() : cFields[1];
+                    pRecord->World = cFields[2] == "-" ? std::string() : cFields[2];
+                    pRecord->Position = {std::strtof(cFields[3].c_str(), nullptr), std::strtof(cFields[4].c_str(), nullptr), std::strtof(cFields[5].c_str(), nullptr)};
+                    pRecord->Carried = cFields[6] != "0";
+                    pRecord->Buried = cFields[6] == "2";
+                    pRecord->CarriedAt = std::strtod(cFields[7].c_str(), nullptr);
+                    pRecord->By = cFields[8] == "-" ? std::string() : cFields[8];
+                }
+                continue;
+            }
+            pRecord = nullptr;
             if (cFields.size() == 2 && cFields[0] == "age")
                 m_age = m_ageSaved = std::strtod(cFields[1].c_str(), nullptr);
-            else if (cFields.size() >= 5 && cFields.size() <= 7 && cFields[0] == "npc")
+            else if (cFields.size() >= 5 && cFields.size() <= 8 && cFields[0] == "npc")
             {
                 pRecord = &m_kills[{cFields[1], ToId(cFields[2])}];
-                *pRecord = {std::strtod(cFields[3].c_str(), nullptr), cFields[4] == "1", cFields.size() >= 6 && cFields[5] == "1", cFields.size() == 7 && cFields[6] == "1", cFields.size() == 7 && cFields[6] == "2", cFields.size() == 7 && cFields[6] == "3"};
+                *pRecord = {std::strtod(cFields[3].c_str(), nullptr), cFields[4] == "1", cFields.size() >= 6 && cFields[5] == "1", cFields.size() >= 7 && cFields[6] == "1", cFields.size() >= 7 && cFields[6] == "2", cFields.size() >= 7 && cFields[6] == "3"};
+                pRecord->Beast = cFields.size() == 8 && cFields[7] == "1";
             }
             else if (cFields.size() == 3 && cFields[0] == "alive")
                 m_revived.insert({cFields[1], ToId(cFields[2])});
@@ -1775,7 +2374,7 @@ void WorldMemoryService::Load() noexcept
 
 void WorldMemoryService::SaveKills() noexcept
 {
-    std::string text = "# Who was killed: plugin, id, in-game day of this world, indoors, whether what's on the body follows, whether it lay there from the start (1), died for a quest (2) or in a battle for their city (3). Roaming groups: spot, period, how many are dead\n";
+    std::string text = "# Who was killed: plugin, id, in-game day of this world, indoors, whether what's on the body follows, whether it lay there from the start (1), died for a quest (2) or in a battle for their city (3). lies: cell, world and spot of the body, whether it was carried there (1) or is buried (2), when and by whom. Roaming groups: spot, period, how many are dead\n";
     text += fmt::format("age\t{:.4f}\n", m_age);
     for (auto it = m_kills.begin(); it != m_kills.end();)
     {
@@ -1786,8 +2385,10 @@ void WorldMemoryService::SaveKills() noexcept
             it = m_kills.erase(it);
             continue;
         }
-        text += fmt::format("npc\t{}\t{:06X}\t{:.4f}\t{}\t{}\t{}\n", it->first.first, it->first.second, it->second.Age, it->second.Interior ? 1 : 0, it->second.HasBody ? 1 : 0, it->second.Found ? 1 : it->second.Story ? 2 : it->second.Victim ? 3 : 0);
+        text += fmt::format("npc\t{}\t{:06X}\t{:.4f}\t{}\t{}\t{}{}\n", it->first.first, it->first.second, it->second.Age, it->second.Interior ? 1 : 0, it->second.HasBody ? 1 : 0, it->second.Found ? 1 : it->second.Story ? 2 : it->second.Victim ? 3 : 0, it->second.Beast ? "\t1" : "");
         text += it->second.Lines.empty() ? WriteItems(it->second.Body) : it->second.Lines;
+        if (it->second.HasPlace())
+            text += fmt::format("lies\t{}\t{}\t{:.1f}\t{:.1f}\t{:.1f}\t{}\t{:.4f}\t{}\n", it->second.Cell.empty() ? "-" : it->second.Cell, it->second.World.empty() ? "-" : it->second.World, it->second.Position.x, it->second.Position.y, it->second.Position.z, it->second.Buried ? 2 : it->second.Carried ? 1 : 0, it->second.CarriedAt, it->second.By.empty() ? "-" : it->second.By);
         ++it;
     }
     for (const auto& key : m_revived)
@@ -1802,8 +2403,7 @@ void WorldMemoryService::SaveKills() noexcept
         text += fmt::format("roam\t{}\t{}\t{}\n", it->first, it->second.Period, it->second.Killed);
         ++it;
     }
-    WorldFiles::Write(m_world.GetWorldStoreService().WorldDir() / "kills.txt", text);
-    m_killsDirty = false;
+    m_killsDirty = !WorldFiles::Write(m_world.GetWorldStoreService().WorldDir() / "kills.txt", text); // blocked by a program that reads it: again the next time
     m_ageSaved = m_age;
 }
 
@@ -1815,14 +2415,36 @@ void WorldMemoryService::SaveObjects() noexcept
         text += fmt::format("chest\t{}\t{:06X}\t{:.4f}\t{}\t{}\t{}\n", key.first, key.second, record.Age, record.Interior ? 1 : 0, record.Lock.IsLocked ? 1 : 0, record.Lock.LockLevel);
         text += record.Lines.empty() ? WriteItems(record.Content) : record.Lines;
     }
-    WorldFiles::Write(m_world.GetWorldStoreService().WorldDir() / "chests.txt", text);
-    m_objectsDirty = false;
+    m_objectsDirty = !WorldFiles::Write(m_world.GetWorldStoreService().WorldDir() / "chests.txt", text); // blocked by a program that reads it: again the next time
+}
+
+// Whose days are over is back, whether anybody loads them or not: a body the game cleared away is never loaded again
+void WorldMemoryService::ExpireKills() noexcept
+{
+    std::erase_if(
+        m_kills,
+        [&](const auto& acKill)
+        {
+            if (acKill.second.Found || IsIn(kStartDead, acKill.first) || DragonbornService::IsHim(acKill.first.first, acKill.first.second) || !IsBack(acKill.first, acKill.second))
+                return false;
+            m_revived.insert(acKill.first);
+            m_killsDirty = true;
+            return true;
+        });
 }
 
 // The game carries the bodies of some people away, to a place nobody ever gets near. Then nobody loaded them, and they stayed
 // dead after their days were over (Hulda, 27/12). So every game hears who is back, wherever the body is.
 void WorldMemoryService::TellWhoIsBack() noexcept
 {
+    // A city's guards have no names, but who died in front of the gate is missing there all the same
+    static const std::set<uint32_t> s_guards = []() {
+        std::set<uint32_t> guards;
+        for (const BattleGround& ground : BattleGround::All())
+            guards.insert(ground.Guards.begin(), ground.Guards.end());
+        return guards;
+    }();
+    const auto cIsTold = [](const Key& acKey) { return IsIn(kPeople, acKey) || IsIn(kChildren, acKey) || (acKey.first == "skyrim.esm" && s_guards.count(acKey.second)); };
     std::map<uint32_t, std::set<Key>> told;
     for (Player* pPlayer : m_world.GetPlayerManager())
     {
@@ -1834,10 +2456,10 @@ void WorldMemoryService::TellWhoIsBack() noexcept
         for (const Key& key : m_revived)
         {
             uint32_t modId = 0;
-            if (notify.Actors.size() >= 100 || known.count(key) || !(IsIn(kPeople, key) || IsIn(kChildren, key)) || !WorldFiles::ModNameToId(m_world, key.first, modId))
+            if (notify.Actors.size() >= 100 || known.count(key) || !WorldFiles::ModNameToId(m_world, key.first, modId))
                 continue;
             known.insert(key);
-            notify.Actors.push_back({GameId(modId, key.second), false, false, {}, true});
+            notify.Actors.push_back({GameId(modId, key.second), false, false, {}, true, m_here.count(key) != 0, !cIsTold(key)});
         }
         if (!notify.Actors.empty())
             pPlayer->Send(notify);
@@ -1874,6 +2496,7 @@ void WorldMemoryService::OnUpdate(const UpdateEvent&) noexcept
             m_expireAt = cNow;
             ExpireMarks();
             ExpireAreas();
+            ExpireKills();
         }
         if (m_areasDirty)
             SaveAreas();
@@ -1884,6 +2507,12 @@ void WorldMemoryService::OnUpdate(const UpdateEvent&) noexcept
         if (m_killsDirty || m_age - m_ageSaved > 0.01)
             SaveKills();
         TellWhoIsBack();
+        TellWhereTheyLie();
+        if (cPlaying && cNow - m_tidyAt > std::chrono::seconds(60))
+        {
+            m_tidyAt = cNow;
+            TidyTowns();
+        }
         if (cNow - m_npcsSavedAt > std::chrono::seconds(60))
         {
             m_npcsSavedAt = cNow;

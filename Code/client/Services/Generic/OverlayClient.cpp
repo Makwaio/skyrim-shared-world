@@ -126,9 +126,14 @@ void OverlayClient::ProcessRevealPlayersMessage()
     World::Get().GetMagicService().StartRevealingOtherPlayers();
 }
 
+void CloseWarTable() noexcept; // InputService.cpp
+
 void OverlayClient::ProcessChatMessage(CefRefPtr<CefListValue> aEventArgs)
 {
     std::string contents = aEventArgs->GetString(1).ToString();
+    // The War Table was closed by its own button. The server hears of it too
+    if (contents == "!war shut")
+        World::Get().GetRunner().Queue([]() { CloseWarTable(); });
     // Shared world: gold for another player (the give menu leaves it out)
     if (contents.rfind("!gold", 0) == 0)
     {

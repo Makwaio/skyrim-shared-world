@@ -1,6 +1,8 @@
 #include <Components.h>
 #include <GameServer.h>
+#include <PortInUse.h>
 #include <Packet.hpp>
+#include <Services/AroundService.h>
 #include <Services/BattleService.h>
 
 #include <Events/CharacterRemoveEvent.h>
@@ -14,6 +16,7 @@
 
 #include <Messages/AuthenticationResponse.h>
 #include <Messages/ClientMessageFactory.h>
+#include <Messages/NotifyChatMessageBroadcast.h>
 #include <Messages/NotifyPlayerJoined.h>
 #include <Messages/NotifyPlayerLeft.h>
 #include <Messages/NotifySettingsChange.h>
@@ -44,6 +47,8 @@ Console::Setting bAnnounceServer{"LiveServices:bAnnounceServer", "Whether to lis
 // Gameplay
 // TODO: to make this easier for users, use game names for difficulty instead of int
 Console::Setting uDifficulty{"Gameplay:uDifficulty", "Difficulty for all players: 0 Novice, 1 Apprentice, 2 Adept, 3 Expert, 4 Master, 5 Legendary", 4u};
+Console::Setting uDamageDealtPercent{"Gameplay:uDamageDealtPercent", "How much of their damage players deal, in percent, instead of what the difficulty says (Adept 100, Expert 75). 0 leaves it to the difficulty", 0u};
+Console::Setting uDamageTakenPercent{"Gameplay:uDamageTakenPercent", "How much of the damage players take, in percent, instead of what the difficulty says (Adept 100, Expert 150). 0 leaves it to the difficulty", 0u};
 Console::Setting bEnableGreetings{"Gameplay:bEnableGreetings", "Enables NPC greetings (disabled by default since they can be spammy with dialogue sync)", false};
 Console::Setting bEnablePvp{"Gameplay:bEnablePvp", "Enables pvp", false};
 Console::Setting bSyncPlayerHomes{"Gameplay:bSyncPlayerHomes", "Sync chests and displays in player homes and other NoResetZones", false};
@@ -54,6 +59,17 @@ Console::Setting bAutoPartyJoin{"Gameplay:bAutoPartyJoin", "Join parties automat
 Console::Setting bAllowConsoleCommands{"Gameplay:bAllowConsoleCommands", "Lets players run console commands they type while connected. Turn it off to stop console trolling such as spawning enemies or killing NPCs. The console still opens for reading ids, and mods can still run commands", true};
 Console::Setting uGoldDropMultiplier{"Gameplay:uGoldDropMultiplier", "Multiplies the gold found on bodies and in chests, urns and coin purses (1 to 20), since the players split it. Quest rewards and shopkeepers' gold stay the same", 1u};
 Console::Setting bDodge{"Gameplay:bDodge", "With a weapon or spells out, the sprint key dodges while moving sideways or backwards. Costs stamina, and nothing hits for a moment", false};
+Console::Setting bNpcDodge{"Gameplay:bNpcDodge", "People and enemies dodge a blow now and then, better fighters more often. Needs bDodge", false};
+Console::Setting bTerritoryMap{"Gameplay:bTerritoryMap", "The world map can show who owns which part of Skyrim, in the colors of each side. Players switch it on and off with T while the map is open", true};
+Console::Setting bDoubleJump{"Gameplay:bDoubleJump", "Jump again in the air for a second jump with a front flip. Enemies who jump at somebody do it now and then", false};
+Console::Setting bNpcArmsByDistance{"Gameplay:bNpcArmsByDistance", "People and enemies fight with a blade up close and with a bow, a staff or spells from far away, if they carry both", false};
+Console::Setting bNpcJumpAttack{"Gameplay:bNpcJumpAttack", "People and enemies with a sword, an axe or a mace jump at whoever they fight now and then, better fighters more often. Needs the jump attack in the mod pack", false};
+Console::Setting uMovingCharacters{"Gameplay:uMovingCharacters", "How many characters a player's game moves around them, dead ones and horses among them. Skyrim by itself stops at 128 and leaves the rest standing frozen. 128 to 512", 128u};
+Console::Setting bSpecialAttacks{"Gameplay:bSpecialAttacks", "The godswords and the other relics have their special attacks, on the Y key or the middle mouse button. Needs TogetherRelics.esp in the mod pack", false};
+Console::Setting uSpecialEnergy{"Gameplay:uSpecialEnergy", "How much energy for special attacks comes back in a minute. Most of them cost 50 of 100", 20u};
+Console::Setting uEnemyNoticeTimes{"Gameplay:uEnemyNoticeTimes", "Enemies notice players from this many times further away, by sight and by the sound of their steps. 1 to 10, 1 is as Skyrim has it", 1u};
+Console::Setting uEnemyHealPercent{"Gameplay:uEnemyHealPercent", "How much of their health comes back every second to people, enemies and animals who are not fighting, in percent (0 to 10). 0 leaves it to the game", 0u};
+Console::Setting uFreezeSeconds{"Gameplay:uFreezeSeconds", "How long Ice Barrage and the Ice Cleave hold somebody. 0 to 60", 10u};
 // ModPolicy Stuff
 Console::Setting bEnableModCheck{"ModPolicy:bEnableModCheck", "Refuse clients whose mods do not match Data/loadorder.txt", false, Console::SettingsFlags::kLocked};
 Console::Setting bAllowSKSE{"ModPolicy:bAllowSKSE", "Allow players using SKSE to join. Applies even when bEnableModCheck is off", true, Console::SettingsFlags::kLocked};
@@ -157,6 +173,9 @@ ServerSettings GetSettings(const Player* apPlayer)
 {
     ServerSettings settings{};
     settings.Difficulty = uDifficulty.value_as<uint8_t>();
+    settings.DamageDealtPercent = std::min(uDamageDealtPercent.value_as<uint32_t>(), 1000u);
+    settings.DamageTakenPercent = std::min(uDamageTakenPercent.value_as<uint32_t>(), 1000u);
+    settings.MovingCharacters = uMovingCharacters.value_as<uint32_t>();
     settings.GreetingsEnabled = bEnableGreetings;
     settings.PvpEnabled = bEnablePvp;
     settings.SyncPlayerHomes = bSyncPlayerHomes;
@@ -166,6 +185,14 @@ ServerSettings GetSettings(const Player* apPlayer)
     settings.ConsoleCommandsAllowed = bAllowConsoleCommands && !GameServer::Get()->GetWorld().GetWorldStoreService().IsNoConsole(apPlayer);
     settings.GoldDropMultiplier = uGoldDropMultiplier.value_as<uint32_t>();
     settings.DodgeEnabled = bDodge;
+    settings.NpcDodgeEnabled = bDodge && bNpcDodge;
+    settings.NpcJumpAttackEnabled = bNpcJumpAttack;
+    settings.NpcArmsByDistanceEnabled = bNpcArmsByDistance;
+    settings.DoubleJumpEnabled = bDoubleJump;
+    settings.SpecialEnergyPerMinute = bSpecialAttacks ? uSpecialEnergy.value_as<uint32_t>() : 0;
+    settings.TerritoryMapEnabled = bTerritoryMap;
+    settings.EnemyNoticeTimes = std::min(std::max(uEnemyNoticeTimes.value_as<uint32_t>(), 1u), 10u);
+    settings.EnemyHealPercent = std::min(uEnemyHealPercent.value_as<uint32_t>(), 10u);
     settings.QuickCastEnabled = GameServer::Get()->GetWorld().GetWorldStoreService().IsQuickCaster(apPlayer);
     return settings;
 }
@@ -180,7 +207,7 @@ GameServer::GameServer(Console::ConsoleRegistry& aConsole) noexcept
     s_pInstance = this;
 
     auto port = uServerPort.value_as<uint16_t>();
-    while (!Host(port, GetUserTickRate()))
+    while (IsUdpPortTaken(port) || !Host(port, GetUserTickRate()))
     {
         spdlog::warn("Port {} is already in use, trying {}", port, port + 1);
         port++;
@@ -383,6 +410,17 @@ void GameServer::BindServerCommands()
     m_commands.RegisterCommand<>("quit", "Stop the server", [&](Console::ArgStack&) { Kill(); });
 
     m_commands.RegisterLineCommand(
+        "warn", "A message in everybody's chat: /warn <text>",
+        [this](Console::ArgStack& aStack)
+        {
+            NotifyChatMessageBroadcast chat{};
+            chat.MessageType = kSystemMessage;
+            chat.ChatMessage = aStack.Pop<String>();
+            SendToPlayers(chat);
+            spdlog::info("Told everybody: {}", chat.ChatMessage.c_str());
+        });
+
+    m_commands.RegisterLineCommand(
         "give", "Put items in a player's bag: /give <player or all> <item name or id> [how many]",
         [this](Console::ArgStack& aStack)
         {
@@ -396,6 +434,30 @@ void GameServer::BindServerCommands()
         {
             const auto cLine = aStack.Pop<String>();
             m_pWorld->GetWorldMemoryService().Revive(std::string(cLine.c_str(), cLine.size()));
+        });
+
+    m_commands.RegisterLineCommand(
+        "lay", "A body lies somewhere else from now on: /lay <id> <plugin> <cell or -> <world or -> <x> <y> <z>",
+        [this](Console::ArgStack& aStack)
+        {
+            const auto cLine = aStack.Pop<String>();
+            m_pWorld->GetWorldMemoryService().Lay(std::string(cLine.c_str(), cLine.size()));
+        });
+
+    m_commands.RegisterLineCommand(
+        "mend", "Somebody is stuck, floats or has no shape: /mend <id> <plugin> [x y z], or /mend <FF......> <player> for a body that belongs to nobody",
+        [this](Console::ArgStack& aStack)
+        {
+            const auto cLine = aStack.Pop<String>();
+            m_pWorld->GetWorldMemoryService().Mend(std::string(cLine.c_str(), cLine.size()));
+        });
+
+    m_commands.RegisterLineCommand(
+        "around", "Where the games of the players differed, and how long it took to repair it: /around, /around now, /around repair on or off, /around reload on or off",
+        [this](Console::ArgStack& aStack)
+        {
+            const auto cLine = aStack.Pop<String>();
+            m_pWorld->ctx().at<AroundService>().Command(std::string(cLine.c_str(), cLine.size()));
         });
 
     m_commands.RegisterLineCommand(

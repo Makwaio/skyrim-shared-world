@@ -1,5 +1,7 @@
 #pragma once
 
+#include <chrono>
+
 struct World;
 struct TransportService;
 struct UpdateEvent;
@@ -7,12 +9,16 @@ struct DisconnectedEvent;
 struct PartyJoinedEvent;
 struct PartyLeftEvent;
 struct NotifyWeatherChange;
+struct Sky;
 
 /**
  * @brief Responsible for weather changes, which is controlled on a party-per-party basis.
  */
 struct WeatherService
 {
+    // What the weather is without the Dragonborn's own sky over his land: the one the others hear of. 0: not known
+    [[nodiscard]] uint32_t GetRealWeather() const noexcept;
+
     WeatherService(World& aWorld, TransportService& aTransport, entt::dispatcher& aDispatcher);
     ~WeatherService() noexcept = default;
 
@@ -32,6 +38,9 @@ protected:
     void ToggleGameWeatherSystem(bool aToggle) noexcept;
     void SetCachedWeather() noexcept;
 
+    // His sky comes and goes. Whether it is what one sees now
+    bool TendHisSky(Sky* apSky) noexcept;
+
 private:
     World& m_world;
     TransportService& m_transport;
@@ -42,6 +51,11 @@ private:
     * For non-leaders, it is used to reapply the server weather if it changes.
     */
     uint32_t m_cachedWeatherId{};
+
+    uint32_t m_realWeather{};      // the last one that wasn't his
+    bool m_isOnHisLand{};
+    bool m_isThroughADoor{true};   // nobody saw the sky since: it may change at once
+    std::chrono::steady_clock::time_point m_nextLook{};
 
     entt::scoped_connection m_updateConnection;
     entt::scoped_connection m_disconnectConnection;

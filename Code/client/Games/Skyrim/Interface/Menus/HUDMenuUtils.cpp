@@ -11,6 +11,11 @@ bool WorldPtToScreenPt3(const NiPoint3& aWorldPt, NiPoint3& aScreenPt)
 {
     return NiCamera::WorldPtToScreenPt3(reinterpret_cast<float*>(CameraWorldToCam), CameraPort, &aWorldPt, &aScreenPt.x, &aScreenPt.y, &aScreenPt.z, 1e-5f);
 }
+
+const float (*GetWorldToCam())[4]
+{
+    return CameraWorldToCam ? *CameraWorldToCam : nullptr;
+}
 } // namespace HUDMenuUtils
 
 static TiltedPhoques::Initializer s_Init(

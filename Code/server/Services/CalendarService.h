@@ -38,6 +38,11 @@ public:
     [[nodiscard]] float GetDays() const noexcept { return m_dateTime.GetTimeInDays(); }
     // Whether that is the shared world's date yet: the server starts with one of its own
     [[nodiscard]] bool HasDate() const noexcept { return m_daysPassed > 0.0; }
+    // How old it is, and the same after a restart
+    [[nodiscard]] double GetDaysPassed() const noexcept { return m_daysPassed; }
+    [[nodiscard]] float GetHour() const noexcept { return m_dateTime.m_timeModel.Time; }
+    // One player whose clock says something else
+    void SendTime(const Player* apPlayer) const noexcept;
     float GetTimeScale() const noexcept { return m_dateTime.m_timeModel.TimeScale; }
     bool SetTimeScale(float aScale) noexcept;
     // Shared world: a player has loaded it. The one furthest along is right, it only goes forward.

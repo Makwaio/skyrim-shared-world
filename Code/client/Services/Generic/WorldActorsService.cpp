@@ -2,8 +2,10 @@
 #include <TiltedOnlinePCH.h>
 
 #include <Services/WorldActorsService.h>
+#include <Services/DragonbornService.h>
 #include <Services/SharedCharacter.h>
 #include <Services/SharedWorldService.h>
+#include <Games/Skyrim/SharedDeath.h>
 #include <Services/TransportService.h>
 #include <Services/OverlayService.h>
 #include <Services/PapyrusService.h>
@@ -37,9 +39,16 @@ namespace
 constexpr auto kCheckInterval = 500ms;
 constexpr auto kLootRolled = 1500ms; // the game puts it on the body a moment after the death
 constexpr auto kLoadGrace = 15s;     // for the NPC next to it to load
+constexpr uint32_t kClearedBodies = 0x1037E7; // Skyrim's room for bodies it clears away, without a door
+constexpr auto kBodySettles = 4s;
+constexpr float kFellThrough = 250.f;
+constexpr auto kBodyFalls = 700ms;   // a body that was moved has its bones again after this
+constexpr auto kPlaceLoads = 600s;   // for as long as this player may take to get close enough
+constexpr float kBodyLies = 150.f;   // this close to its place is right, they roll a bit
 constexpr auto kWakeUp = 3s;         // to climb out of a coffin before company turns up
 constexpr auto kSettle = 5s;         // how long a new enemy is watched, it sometimes stays where the game made it
 constexpr float kAstray = 1500.f;    // this far from where it belongs after that is wrong
+constexpr float kNextToThem = 400.f; // in a room, where there is no more space
 constexpr float kNearest = 2500.f;   // nobody appears closer than this to a player (about 115 feet),
 constexpr float kFurthest = 14000.f; // or where the ground isn't loaded
 constexpr uint32_t kHorses[] = {0x23AB2, 0x68CFA, 0x23AB2, 0x68D03}; // saddled, brown ones mostly
@@ -118,6 +127,8 @@ void WorldActorsService::OnDisconnected(const DisconnectedEvent&) noexcept
 {
     m_spawns.clear();
     m_kills.clear();
+    m_back.clear();
+    m_laying.clear();
     m_placing.clear();
     m_spawned.clear();
 }
@@ -136,12 +147,24 @@ void WorldActorsService::OnSpawnEnemies(const NotifySpawnEnemies& acMessage) noe
 void WorldActorsService::OnActorsKilled(const NotifyActorsKilled& acMessage) noexcept
 {
     for (const auto& actor : acMessage.Actors)
-        m_kills.push_back({m_world.GetModSystem().GetGameId(actor.Id), actor.Strip, std::chrono::steady_clock::now(), actor.HasBody ? std::optional<Inventory>(actor.Body) : std::nullopt, std::nullopt, actor.Alive});
+    {
+        const auto& modSystem = m_world.GetModSystem();
+        const uint32_t cFormId = modSystem.GetGameId(actor.Id);
+        std::erase_if(m_laying, [&](const Laying& acLaying) { return acLaying.FormId == cFormId; });
+        m_back.erase(cFormId);
+        if (actor.Alive && cFormId)
+            m_back[cFormId] = actor.IsGone;
+        if (actor.Alive && actor.IsGone)
+            continue;
+        if (actor.HasPlace && !actor.Alive)
+            m_laying.push_back({cFormId, actor.Cell ? modSystem.GetGameId(actor.Cell) : 0, actor.World ? modSystem.GetGameId(actor.World) : 0, Point(actor.Position.x, actor.Position.y, actor.Position.z), std::chrono::steady_clock::now()});
+        m_kills.push_back({m_world.GetModSystem().GetGameId(actor.Id), actor.Strip, std::chrono::steady_clock::now(), actor.HasBody ? std::optional<Inventory>(actor.Body) : std::nullopt, std::nullopt, actor.Alive, false, actor.IsHere});
+    }
 }
 
 void WorldActorsService::OnUpdate(const UpdateEvent&) noexcept
 {
-    if (m_spawns.empty() && m_kills.empty() && m_placing.empty())
+    if (m_spawns.empty() && m_kills.empty() && m_placing.empty() && m_laying.empty() && m_back.empty())
         return;
     const auto cNow = std::chrono::steady_clock::now();
     if (!m_placing.empty() && cNow - m_lastPlacing >= 100ms)
@@ -152,8 +175,34 @@ void WorldActorsService::OnUpdate(const UpdateEvent&) noexcept
     if (cNow - m_lastCheck < kCheckInterval || !m_transport.IsOnline() || SharedCharacter::IsLoadingScreenUp())
         return;
     m_lastCheck = cNow;
+    LookForGone(cNow);
     std::erase_if(m_kills, [&](PendingKill& aPending) { return TryKill(aPending, cNow); });
+    std::erase_if(m_laying, [&](Laying& aLaying) { return TryLay(aLaying, cNow); });
     std::erase_if(m_spawns, [&](PendingSpawn& aPending) { return TrySpawn(aPending, cNow); });
+}
+
+// The game clears bodies away after some days, for good: nobody loads those any more, so nothing would ever get them up. And
+// some people are only there once their house is (Wilmuth, Agnis and the guards of Morthal, 28/12)
+void WorldActorsService::LookForGone(TimePoint aNow) noexcept
+{
+    if (aNow - m_lastBack < 2s)
+        return;
+    m_lastBack = aNow;
+    std::erase_if(
+        m_back,
+        [&](const auto& acBack)
+        {
+            const Actor* pActor = Cast<Actor>(TESForm::GetById(acBack.first));
+            if (!pActor || std::any_of(m_kills.begin(), m_kills.end(), [&](const PendingKill& acKill) { return acKill.FormId == acBack.first; }))
+                return false;
+            if (!pActor->IsDeleted() && !pActor->IsDead())
+                return true;
+            // Soldiers live in that fort now, for instance: the story took them away, not their death
+            if (acBack.second && (!pActor->IsDeleted() || pActor->IsDisabled()))
+                return false;
+            m_kills.push_back({acBack.first, false, aNow, std::nullopt, std::nullopt, true, false, false});
+            return true;
+        });
 }
 
 // Killed earlier by someone: this game may still have them alive, and rolls loot of its own for the body
@@ -162,6 +211,31 @@ bool WorldActorsService::TryKill(PendingKill& aPending, TimePoint aNow) noexcept
     Actor* pActor = Cast<Actor>(TESForm::GetById(aPending.FormId));
     if (pActor && aPending.Revive)
     {
+        static TimePoint s_lastUp{};
+        if (pActor->IsDeleted())
+        {
+            if (aNow - s_lastUp < kCheckInterval)
+                return false;
+            s_lastUp = aNow;
+            pActor->SetDelete(false);
+            spdlog::info("Shared world: {:X} was cleared away by the game, there again{}", aPending.FormId, pActor->IsDeleted() ? ", but still deleted" : "");
+            if (pActor->IsDeleted())
+                return true;
+            // Up first and home then: whoever gets up while the body is just being loaded there takes the game along (Wilmuth, 28/12)
+            const bool cWasDead = pActor->IsDead();
+            if (cWasDead && !pActor->GetNiNode())
+                pActor->GetUp(true);
+            if (pActor->IsDisabled())
+                pActor->EnableImpl();
+            pActor->MoveHome();
+            if (!cWasDead)
+                return true;
+            aPending.IsSentHome = true;
+            aPending.Since = aPending.LastMove = aNow;
+            if (!pActor->IsDead())
+                aPending.KilledAt = aNow;
+            return false;
+        }
         if (aPending.KilledAt)
         {
             // Up again, with new gear. The server still has what was left on the body.
@@ -180,24 +254,46 @@ bool WorldActorsService::TryKill(PendingKill& aPending, TimePoint aNow) noexcept
             return true;
         }
         if (!pActor->IsDead())
+        {
+            if (!aPending.IsSentHome && !pActor->GetNiNode() && pActor->parentCell && pActor->parentCell->formID == kClearedBodies)
+            {
+                spdlog::info("Shared world: {:X} is alive where the bodies go, there's no way out: home", aPending.FormId);
+                pActor->MoveHome();
+            }
             return true;
+        }
+        // The body is only just being loaded
+        if (pActor->GetNiNode() && aPending.IsSentHome && aNow - aPending.LastMove < 4s)
+            return false;
         if (!pActor->GetNiNode())
         {
-            // Their body may lie where nobody comes. At home they are found, and the rest happens once someone is there.
+            // Their body may lie where nobody comes. It goes home first, and there they get up, whether somebody sees it or not:
+            // whoever has a shop or walks the streets has to come out of the house by themselves (Whiterun, 28/12)
             if (!aPending.IsSentHome)
             {
                 aPending.IsSentHome = true;
-                aPending.Since = aNow;
+                aPending.Since = aPending.LastMove = aNow;
                 spdlog::info("Shared world: {:X} is back, the body goes home first (disabled {})", aPending.FormId, pActor->IsDisabled());
                 if (pActor->IsDisabled())
                     pActor->EnableImpl();
                 pActor->MoveHome();
+                return false;
             }
-            return aNow - aPending.Since > kLoadGrace;
+            if (aNow - s_lastUp < kCheckInterval) // one at a time, there can be a whole city of them
+                return false;
+            s_lastUp = aNow;
+            pActor->GetUp(true);
+            spdlog::info("Shared world: {:X} is alive again at home, out of sight{}", aPending.FormId, pActor->IsDead() ? ", but doesn't get up" : "");
+            pActor->MoveHome(); // a body the game had cleared away isn't shown where it lies, somebody alive is
+            aPending.KilledAt = aNow;
+            return false;
         }
-        spdlog::info("Shared world: {:X} is alive again", aPending.FormId);
+        spdlog::info("Shared world: {:X} is alive again{}", aPending.FormId, aPending.IsHere ? ", right here" : "");
         pActor->GetUp(true);
-        pActor->MoveHome();
+        if (aPending.IsHere)
+            DragonbornService::OnRaised(pActor);
+        else
+            pActor->MoveHome();
         aPending.KilledAt = aNow;
         return false;
     }
@@ -250,9 +346,86 @@ bool WorldActorsService::IsNearPlayer(const NiPoint3& acPosition) const noexcept
 // The piece of the map at this spot, if it's loaded and in use
 static TESObjectCELL* AttachedCellAt(TESWorldSpace* apWorldSpace, const NiPoint3& acPosition) noexcept
 {
+    if (!apWorldSpace) // in a room that's all there is
+        return PlayerCharacter::Get()->parentCell;
     const auto cGrid = [](float aValue) { return static_cast<int32_t>(std::floor(aValue / 4096.f)); };
     TESObjectCELL* pCell = apWorldSpace ? ModManager::Get()->GetCellFromCoordinates(cGrid(acPosition.x), cGrid(acPosition.y), apWorldSpace, false) : nullptr;
     return pCell && pCell->IsAttached() ? pCell : nullptr;
+}
+
+// True when the body lies where it belongs, or can't be brought there
+bool WorldActorsService::TryLay(Laying& aLaying, TimePoint aNow) noexcept
+{
+    Actor* pActor = Cast<Actor>(TESForm::GetById(aLaying.FormId));
+    const PlayerCharacter* pPlayer = PlayerCharacter::Get();
+    if (!pActor || !pPlayer || !pPlayer->parentCell || pActor->GetExtension()->IsPlayer())
+        return true;
+    // Killed before for everybody else, and TryKill is at it
+    if (!pActor->IsDead())
+        return aNow - aLaying.Since > kLoadGrace;
+    if (IsLootWindowOpen())
+        return false;
+    if (aLaying.MovedAt)
+    {
+        if (aNow - *aLaying.MovedAt < kBodyFalls)
+            return false;
+        // It may stand there like it did when it was alive: nothing holds it up after this
+        if (pActor->GetNiNode())
+        {
+            if (!aLaying.IsDown)
+            {
+                aLaying.IsDown = true;
+                SharedDeath::LayDown(pActor);
+            }
+            if (aNow - *aLaying.MovedAt < kBodySettles)
+                return false;
+            if (aLaying.Position.z - pActor->position.z < kFellThrough || aLaying.Moves >= 3)
+                return true;
+            aLaying.MovedAt.reset(); // the floor wasn't there yet
+            aLaying.IsDown = false;
+            aLaying.Position.z += 40.f;
+            return false;
+        }
+        return aNow - *aLaying.MovedAt > kLoadGrace;
+    }
+
+    TESWorldSpace* pHere = pPlayer->GetWorldSpace();
+    const bool cIsHere = aLaying.CellId ? pPlayer->parentCell->formID == aLaying.CellId : pHere && pHere->formID == aLaying.WorldId;
+    TESObjectCELL* pCell = !cIsHere ? nullptr : aLaying.CellId ? pPlayer->parentCell : AttachedCellAt(pHere, aLaying.Position);
+    if (!pCell)
+    {
+        // Carried to where nobody here can see it. It's out of the way until this player gets there
+        if (pActor->GetNiNode() && !pActor->IsDisabled())
+        {
+            spdlog::info("Shared world: the body of {:X} was carried away", aLaying.FormId);
+            pActor->Disable();
+        }
+        return !cIsHere || aNow - aLaying.Since > kPlaceLoads;
+    }
+    const TESWorldSpace* pTheirs = pActor->GetWorldSpace();
+    const bool cIsSamePlace = aLaying.CellId ? pActor->parentCell == pCell : pTheirs == pHere;
+    if (!pActor->IsDisabled() && cIsSamePlace && Distance(pActor->position, aLaying.Position) < kBodyLies)
+        return true;
+    if (aLaying.Moves >= 3)
+    {
+        if (pActor->IsDisabled())
+            pActor->EnableImpl();
+        return true;
+    }
+    // As long as it has its bones it goes back to where they lie, whatever it's told
+    if (pActor->GetNiNode())
+    {
+        if (!pActor->IsDisabled())
+            pActor->Disable();
+        return false;
+    }
+    ++aLaying.Moves;
+    spdlog::info("Shared world: the body of {:X} lies at {:.0f} {:.0f} {:.0f} now", aLaying.FormId, aLaying.Position.x, aLaying.Position.y, aLaying.Position.z);
+    pActor->MoveTo(pCell, aLaying.Position);
+    if (pActor->IsDisabled())
+        pActor->EnableImpl();
+    aLaying.MovedAt = aNow;
+    return false;
 }
 
 bool WorldActorsService::TrySpawn(PendingSpawn& aPending, TimePoint aNow) noexcept
@@ -269,7 +442,11 @@ bool WorldActorsService::TrySpawn(PendingSpawn& aPending, TimePoint aNow) noexce
         const NiPoint3 cPosition = Point(message.Position.x, message.Position.y, message.Position.z);
         const float cDistance = Distance(pPlayer->position, cPosition);
         // Moved on in the meantime: the server asks again if it's still due
-        if (pWorldSpace && pWorldSpace->formID == modSystem.GetGameId(message.WorldSpaceId) && cDistance < kFurthest && !IsNearPlayer(cPosition))
+        const uint32_t cPlaceId = modSystem.GetGameId(message.WorldSpaceId);
+        // Captives who go along with the player come through the door with them
+        const bool cIsCaptive = message.Tag.ModId == NotifySpawnEnemies::kCaptiveTag;
+        const bool cIsHere = pWorldSpace ? pWorldSpace->formID == cPlaceId && (cIsCaptive || !IsNearPlayer(cPosition)) : pPlayer->parentCell->formID == cPlaceId && (cDistance > kNextToThem || (cIsCaptive && cDistance < kNextToThem * .75f));
+        if (cIsHere && cDistance < kFurthest)
             Place(message, pPlayer, &cPosition);
         return true;
     }
@@ -386,6 +563,9 @@ void WorldActorsService::PlaceHorse(Actor* apRider, Actor* apNear, const NiPoint
         return; // they walk
     m_placing.push_back({cFormId, acPosition, std::chrono::steady_clock::now()});
     m_world.ctx().at<RiderService>().Pair(apRider->formID, cFormId);
+    constexpr uint32_t cImperialSword = 0x135B8;
+    if (auto* pSword = Cast<TESBoundObject>(TESForm::GetById(cImperialSword)); pSword && !apRider->GetItemCountInInventory(pSword))
+        apRider->AddObjectToContainer(pSword, nullptr, 1, nullptr);
     spdlog::info("Shared world: horse {:X} for {:X}", cFormId, apRider->formID);
 }
 // ---- Giving items to each other ---------------------------------------------------------------------------------

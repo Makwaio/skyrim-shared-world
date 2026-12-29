@@ -1,4 +1,6 @@
+#include <Services/BattleService.h>
 #include <Services/DragonbornService.h>
+#include <Services/HandsService.h>
 #include <Services/NpcTalkService.h>
 #include <Services/WorldMemoryService.h>
 #include <Services/WorldStoreService.h>
@@ -66,6 +68,7 @@ Console::Setting bTired{"TalkingNpcs:bTired", "NPCs who come along get tired: so
 Console::Setting bFarTalk{"TalkingNpcs:bFarTalk", "Out in the open, with hardly anybody around, players can talk to someone up to 60 meters away whom they look at or call by name", true};
 Console::Setting bOwnWords{"TalkingNpcs:bOwnWords", "The game's own greetings and side remarks stay silent for whoever is in a talk, and three minutes after it", true};
 Console::Setting bHeard{"TalkingNpcs:bHeard", "NPCs remember what they and a player said in the game's own dialogue", true};
+Console::Setting bWalksAlong{"TalkingNpcs:bWalksAlong", "Whoever agreed to follow a player and stays behind is walked to them", true};
 Console::Setting bStaysWith{"TalkingNpcs:bStaysWith", "What a player says without a name goes to whoever they were just talking with", true};
 Console::Setting bParley{"TalkingNpcs:bParley", "Whoever attacks a player hears them out once in every fight, and stops or goes on", true};
 Console::Setting bDebts{"TalkingNpcs:bDebts", "Players can haggle with merchants and borrow gold from NPCs, who come to get it back", true};
@@ -75,7 +78,13 @@ Console::Setting bFightTalk{"TalkingNpcs:bFightTalk", "A hit or a fight breaks o
 Console::Setting bShelter{"TalkingNpcs:bShelter", "People get out of the rain and talk about the weather", true};
 Console::Setting bVisits{"TalkingNpcs:bVisits", "NPCs drop by their friends and neighbours", true};
 Console::Setting bHandOver{"TalkingNpcs:bHandOver", "NPCs pick up or bring what lies on the ground when they are told to, and players can hand them things and trade", true};
+Console::Setting bVisitsFar{"TalkingNpcs:bVisitsFar", "Friends of the Dragonborn really go to his farm and can be met there", true};
 Console::Setting bGrief{"TalkingNpcs:bGrief", "People go to a neighbour who was killed, miss their friends and know who did it", true};
+Console::Setting bCarriesDead{"TalkingNpcs:bCarriesDead", "Townspeople and guards carry the dead that lie around to where the dead of their town lie", true};
+Console::Setting bShows{"TalkingNpcs:bShows", "NPCs let things fly, hop, sing and burst, race toy boats, and have dye on their hands", true};
+Console::Setting bGestures{"TalkingNpcs:bGestures", "NPCs gesture while they talk, let a player talk over them, and wave when somebody they like walks off", true};
+Console::Setting bListens{"TalkingNpcs:bListens", "What a player says is written down while they still speak, whoever it's meant for turns to them at once and thinks about the answer already", true};
+Console::Setting bOddThings{"TalkingNpcs:bOddThings", "NPCs notice when something is wrong with somebody close by (floating, dead on their feet, twice there), and it's written down", true};
 Console::Setting bMinds{"TalkingNpcs:bMinds", "NPCs only know what they saw or were told, and pass it on to each other", true};
 Console::Setting bNews{"TalkingNpcs:bNews", "NPCs hear what players have been doing", true};
 
@@ -88,7 +97,7 @@ constexpr auto kRummages = std::chrono::seconds(8); // everything they take in o
 
 uint32_t MorePartsOn() noexcept
 {
-    return static_cast<uint32_t>((bParley ? NotifyNpcsAway::kParley : 0) | (bHeard ? NotifyNpcsAway::kHeard : 0) | (bStaysWith ? NotifyNpcsAway::kStaysWith : 0));
+    return static_cast<uint32_t>((bParley ? NotifyNpcsAway::kParley : 0) | (bHeard ? NotifyNpcsAway::kHeard : 0) | (bStaysWith ? NotifyNpcsAway::kStaysWith : 0) | (bWalksAlong ? NotifyNpcsAway::kWalksAlong : 0) | (bCarriesDead ? NotifyNpcsAway::kCarriesDead : 0) | (bGestures ? NotifyNpcsAway::kGestures : 0) | (bOddThings ? NotifyNpcsAway::kOddThings : 0));
 }
 
 uint32_t PartsOn() noexcept
@@ -114,13 +123,15 @@ constexpr auto kPassesAgain = 1s;   // the same player's game
 constexpr float kStandsWith = 700.f;  // ten meters: part of the same conversation
 constexpr uint32_t kMostFine = 1000;
 constexpr float kGoesAfter = 7000.f; // a hundred meters: how far away a guard goes to question someone
+constexpr auto kOddAgain = 20s;       // whether something odd next to a player is worth a word
 constexpr auto kLooksAgain = 10s;     // whether a guard who sees a player is looking for them
 constexpr float kArmsLength = 600.f; // with some room, positions are a moment old
 constexpr auto kStartsAgain = 240s; // the same NPC, with any player
 constexpr auto kChatsAgain = 40s;    // anywhere
+constexpr float kByeClose = 400.f, kByeAway = 620.f; // units between the two, before and after a player walks off
 constexpr float kRepeatsBack = 1200.f; // the world is saved every few minutes, after that nobody has them hidden
 constexpr size_t kVoiceChunk = 32 * 1024;
-constexpr size_t kMaxVoice = VoiceCodec::kRate / 2 * 21; // the longest a game sends is 20 seconds
+constexpr size_t kMaxVoice = VoiceCodec::kRate * 21; // the longest a game sends is 20 seconds
 
 std::string Cut(const String& acText, size_t aMax) noexcept
 {
@@ -201,12 +212,38 @@ bool IsPlan(const std::string& acAction) noexcept
 // "order loot treasure chest": plain words, the game looks for what they mean
 bool IsOrder(const std::string& acAction) noexcept
 {
-    static const std::set<std::string> s_alone{"wait", "come", "sneak", "stand", "back"}, s_withWords{"loot", "attack"};
+    static const std::set<std::string> s_alone{"wait", "come", "sneak", "stand", "back"}, s_withWords{"loot", "attack", "pick"};
     const std::string cOrder = acAction.substr(6);
     const auto cSpace = cOrder.find(' ');
     if (cSpace == std::string::npos)
         return s_alone.count(cOrder) || s_withWords.count(cOrder);
     return s_withWords.count(cOrder.substr(0, cSpace)) && cOrder.size() <= 60 && std::all_of(cOrder.begin(), cOrder.end(), [](const char c) { return (c >= 'a' && c <= 'z') || c == ' ' || c == '-' || c == '\''; });
+}
+
+// "play wave", "play kneel 30": a movement by its name, the games know which one that is (kGestures in the client). The number: for how many seconds
+// The same words as in the client's NpcTalkService.cpp
+bool AsksToYield(const std::string& acText) noexcept
+{
+    static constexpr const char* s_calls[] = {"surrender", "give up", "give yourself up", "yield", "drop your", "drop the", "drop weapon", "throw down", "lay down", "put down", "you've lost", "you have lost", "it's over", "on your knees", "let you live", "spare you", "no need to die", "have to die"};
+    std::string text = acText;
+    std::transform(text.begin(), text.end(), text.begin(), [](unsigned char aChar) { return static_cast<char>(std::tolower(aChar)); });
+    return std::any_of(std::begin(s_calls), std::end(s_calls), [&](const char* acpCall) { return text.find(acpCall) != std::string::npos; });
+}
+
+bool IsGesture(const std::string& acAction) noexcept
+{
+    static const std::set<std::string> s_names{"talk", "angry", "happy", "shake", "laugh", "wave", "come", "point", "far", "salute", "nervous", "think", "brow", "scratch", "behind", "clap", "mock", "give", "take", "pick", "kneel", "pray", "grave", "study",
+                                               "drink", "eat", "bow", "warm", "look", "ground", "book", "note", "hoe", "sweep", "lute", "flute", "drum", "dance", "cough", "surrender", "call", "bless", "away", "stop", "lean"};
+    char name[17]{}, rest = 0;
+    uint32_t seconds = 0;
+    const int cRead = std::sscanf(acAction.c_str(), "play %16[a-z] %u%c", name, &seconds, &rest);
+    return bGestures && (cRead == 1 || cRead == 2) && s_names.count(name) && seconds <= 900 && acAction.size() <= 26;
+}
+
+// "fly ..." and "dye ...": what the games show around somebody (NpcShows in the client). Only numbers and a few letters
+bool IsShow(const std::string& acAction) noexcept
+{
+    return bShows && acAction.size() <= 1500 && (acAction.rfind("fly ", 0) == 0 || acAction.rfind("dye ", 0) == 0 || acAction == "serves 1" || acAction == "serves 0" || acAction == "trail 1" || acAction == "trail 0" || acAction == "seat 1" || acAction == "seat 0") && std::all_of(acAction.begin(), acAction.end(), [](unsigned char aChar) { return std::isalnum(aChar) || aChar == ' ' || aChar == ',' || aChar == ';' || aChar == '.' || aChar == '-'; });
 }
 
 // The helper only proposes, this is what an NPC can do at all. Children do nothing of the kind, whatever the AI says.
@@ -215,6 +252,14 @@ bool IsAllowed(const std::string& acAction, bool aIsChild, bool aIsGuard, bool a
     static const std::set<std::string> s_kinds{"joint", "blunt", "bong", "gourd pipe", "long pipe", "bone pipe"};
     if (aIsChild)
         return false;
+    if (acAction.rfind("play ", 0) == 0)
+        return IsGesture(acAction);
+    if (acAction.rfind("bye ", 0) == 0) // when the player walks off
+        return IsGesture("play " + acAction.substr(4));
+    if (acAction == "quiet")
+        return bGestures;
+    if (acAction == "takehand" || acAction == "letgo") // of the player they talk to
+        return !aIsAttacking;
     // Small jobs: paid by hand, and what they asked for goes to them
     uint32_t item = 0, count = 0, gold = 0;
     char rest = 0;
@@ -230,6 +275,8 @@ bool IsAllowed(const std::string& acAction, bool aIsChild, bool aIsGuard, bool a
         return bReports && aIsGuard && !aIsAttacking && gold <= kMostBribe;
     if (std::sscanf(acAction.c_str(), "arrest %u%c", &gold, &rest) == 1)
         return bReports && aIsGuard && gold <= kMostFine;
+    if (acAction == "law pay" || acAction == "law jail" || acAction == "law fight") // the player gave themselves up, and said how it ends
+        return bReports && aIsGuard;
     if (acAction == "clear" || acAction.rfind("question ", 0) == 0)
         return bReports && aIsGuard && acAction.size() <= 80;
     if (acAction == "calloff")
@@ -264,7 +311,7 @@ bool IsAllowed(const std::string& acAction, bool aIsChild, bool aIsGuard, bool a
     if (std::sscanf(acAction.c_str(), "wear %x%c", &item, &rest) == 1)
         return bHandOver && item && item < 0x05000000;
     if (std::sscanf(acAction.c_str(), "hand %x %u %u%c", &item, &count, &gold, &rest) == 3)
-        return bHandOver && item && count && count <= 20 && gold <= kMostLoot;
+        return bHandOver && item && count && count <= (item == 0xF ? 5000u : 200u) && gold <= kMostLoot;
     if (acAction.rfind("pickup ", 0) == 0 || acAction.rfind("fetch ", 0) == 0)
     {
         char kind = 0; // a shared drop, something that was always there, or only in the game of the player who asked
@@ -410,10 +457,20 @@ void NpcTalkService::OnTalk(const PacketEvent<RequestNpcTalk>& acMessage) noexce
     const auto* pCell = m_world.try_get<CellIdComponent>(cEntity);
     if (!pCharacter || pCharacter->IsPlayer() || pCharacter->IsDead() || !pCell || !pCell->IsInRange(pPlayer->GetCellComponent(), false))
         return;
+    if ((packet.IsEvent || packet.OtherId || !AsksToYield(packet.Text.c_str())) && m_world.ctx().at<BattleService>().IsBusy(cEntity))
+        return; // no time for a word, unless a player tells them to give up
 
     const bool cIsChild = HasWord(packet.Traits, "child"), cIsGuard = HasWord(packet.Traits, "guard");
     if (cIsChild && (packet.IsEvent || packet.OtherId))
         return;
+
+    // They knelt at a body in town and take it away. Not a talk
+    if (const std::string cText(packet.Text.c_str()); packet.IsEvent && cText.rfind("carry:", 0) == 0)
+    {
+        if (bCarriesDead)
+            m_world.GetWorldMemoryService().CarryAway(static_cast<entt::entity>(std::strtoul(cText.c_str() + 6, nullptr, 10)), cEntity);
+        return;
+    }
 
     // Not said by anyone: the game asks whether there is something to do. Typed text is never an event.
     const bool cIsDaily = packet.IsEvent && std::string(packet.Text.c_str()).rfind("daily:", 0) == 0;
@@ -465,7 +522,15 @@ void NpcTalkService::OnTalk(const PacketEvent<RequestNpcTalk>& acMessage) noexce
     const bool cIsTired = packet.IsEvent && std::string(packet.Text.c_str()).rfind("tired:", 0) == 0;
     if (cIsTired && (!bTired || packet.OtherId))
         return;
-    const bool cIsQuiet = cIsHeard || cIsTired || cIsDid || cIsNamed || cIsDebts || cIsDaily || cIsWatch || cIsStep || cIsDeed || cIsWhere;
+    // Something is wrong with somebody they see. The helper has the words, and writes it down
+    const bool cIsOdd = packet.IsEvent && std::string(packet.Text.c_str()).rfind("odd:", 0) == 0;
+    if (cIsOdd && (!bOddThings || packet.OtherId))
+        return;
+    // They hold the key and speak. No answer yet, but whoever it's meant for turns to them, and the helper gets ready
+    const bool cIsListen = packet.IsEvent && packet.Text == "listen:";
+    if (cIsListen && (!bListens || packet.OtherId))
+        return;
+    const bool cIsQuiet = cIsListen || cIsOdd || cIsHeard || cIsTired || cIsDid || cIsNamed || cIsDebts || cIsDaily || cIsWatch || cIsStep || cIsDeed || cIsWhere;
 
     const auto cNow = std::chrono::steady_clock::now();
     const auto cIsBusy = [&](uint32_t aId) { return m_answers.count(aId) || std::any_of(m_chats.begin(), m_chats.end(), [&](const auto& acChat) { return acChat.first == aId || acChat.second.OtherId == aId; }); };
@@ -490,12 +555,19 @@ void NpcTalkService::OnTalk(const PacketEvent<RequestNpcTalk>& acMessage) noexce
             return;
         next = cNow + kLooksAgain;
     }
+    else if (cIsOdd)
+    {
+        auto& next = m_nextOdd[pPlayer->GetConnectionId()];
+        if (cNow < next || cIsBusy(packet.ServerId))
+            return;
+        next = cNow + kOddAgain;
+    }
     else if (cIsDebts || cIsTired)
     {
         if (cIsBusy(packet.ServerId))
             return;
     }
-    else if (cIsWhere || cIsNamed || cIsDid || cIsHeard) // comes right after the question, or needs no answer
+    else if (cIsWhere || cIsNamed || cIsDid || cIsHeard || cIsListen) // comes right after the question, or needs no answer
     {
     }
     else if (cIsStep || cIsDeed)
@@ -512,6 +584,7 @@ void NpcTalkService::OnTalk(const PacketEvent<RequestNpcTalk>& acMessage) noexce
     }
     else // a player comes first
     {
+        m_byes.erase(packet.ServerId);
         std::erase_if(
             m_chats,
             [&](const auto& acChat)
@@ -585,6 +658,12 @@ void NpcTalkService::OnTalk(const PacketEvent<RequestNpcTalk>& acMessage) noexce
         {"visits", bVisits ? "1" : "0"},
         {"grief", bGrief ? "1" : "0"},
         {"handover", bHandOver ? "1" : "0"},
+        {"gestures", bGestures ? "1" : "0"},
+        {"shows", bShows ? "1" : "0"},
+        {"law", bReports ? "1" : "0"},
+        {"hands", "1"}, // takehand and letgo
+        {"shows", bShows ? "1" : "0"},
+        {"law", bReports ? "1" : "0"},
     };
     if (cIsWhere)
         params.emplace("seen", SeenOf(static_cast<uint32_t>(std::strtoul(packet.Text.c_str() + 6, nullptr, 16))));
@@ -612,9 +691,9 @@ void NpcTalkService::OnTalk(const PacketEvent<RequestNpcTalk>& acMessage) noexce
     ++waiting;
     if (cIsFight)
         spdlog::info("{} breaks off, {}", packet.Name.c_str(), packet.Text.c_str());
-    else if (!cIsQuiet)
+    else if (!cIsQuiet || (cIsListen && !cIsBusy(packet.ServerId)))
     {
-        spdlog::info("{} {} {} ({})", pPlayer->GetUsername().c_str(), packet.IsFirst ? "hears from" : "talks to", packet.Name.c_str(), key);
+        spdlog::info("{} {} {} ({})", pPlayer->GetUsername().c_str(), packet.IsFirst ? "hears from" : cIsListen ? "begins to speak to" : "talks to", packet.Name.c_str(), key);
 
         NotifyNpcTalk notify{};
         notify.ServerId = packet.ServerId;
@@ -735,27 +814,36 @@ void NpcTalkService::OnVoice(const PacketEvent<RequestVoice>& acMessage) noexcep
     }
     if (packet.Index == 0)
         voice = {packet.Id, 0, {}, Cut(packet.Names, 256), false};
-    if (packet.Id != voice.Id || packet.Index != voice.Next || packet.Index >= packet.Count || voice.Data.size() + packet.Data.size() > kMaxVoice)
+    const auto cSamples = VoiceCodec::Decode(std::string(packet.Data.data(), packet.Data.size()));
+    const bool cIsLast = packet.Count != 0; // they have let go of the key
+    if (packet.Id != voice.Id || packet.Index != voice.Next || (cIsLast && packet.Count != packet.Index + 1) || voice.Samples.size() + cSamples.size() > kMaxVoice)
     {
         voice = {};
         return;
     }
-    voice.Data.append(packet.Data.data(), packet.Data.size());
-    if (++voice.Next < packet.Count)
+    voice.Samples.insert(voice.Samples.end(), cSamples.begin(), cSamples.end());
+    ++voice.Next;
+    if (!cIsLast && !bListens)
         return;
 
-    voice.IsBusy = true;
-    std::thread(&NpcTalkService::Hear, m_inbox, Spoken{pPlayer->GetConnectionId(), packet.Id, {}, false}, cPort, std::move(voice.Data), std::move(voice.Names)).detach();
+    httplib::Params params{{"names", voice.Names}, {"player", Cut(pPlayer->GetUsername(), 64)}};
+    if (bListens)
+        params.emplace("id", fmt::format("{}-{}", pPlayer->GetConnectionId(), packet.Id));
+    if (!cIsLast)
+        params.emplace("more", "1");
+    voice.IsBusy = cIsLast;
+    std::thread(&NpcTalkService::Hear, cIsLast ? m_inbox : nullptr, Spoken{pPlayer->GetConnectionId(), packet.Id, {}, false}, cPort, voice.Samples, httplib::detail::params_to_query_str(params)).detach();
 }
 
-void NpcTalkService::Hear(std::shared_ptr<Inbox> apInbox, Spoken aSpoken, uint16_t aPort, std::string aData, std::string aNames) noexcept
+// In a thread of its own. Without an inbox they are still speaking, and nobody waits for the words.
+void NpcTalkService::Hear(std::shared_ptr<Inbox> apInbox, Spoken aSpoken, uint16_t aPort, std::vector<int16_t> aSamples, std::string aQuery) noexcept
 {
-    const auto cSamples = VoiceCodec::Decode(aData);
     httplib::Client client("127.0.0.1", aPort);
     client.set_connection_timeout(2);
     client.set_read_timeout(60);
-    const std::string cPath = "/hear?" + httplib::detail::params_to_query_str({{"names", aNames}});
-    const auto cResult = client.Post(cPath, reinterpret_cast<const char*>(cSamples.data()), cSamples.size() * sizeof(int16_t), "application/octet-stream");
+    const auto cResult = client.Post("/hear?" + aQuery, reinterpret_cast<const char*>(aSamples.data()), aSamples.size() * sizeof(int16_t), "application/octet-stream");
+    if (!apInbox)
+        return;
     aSpoken.HasFailed = !cResult || cResult->status != 200;
     if (!aSpoken.HasFailed)
         aSpoken.Text = cResult->body;
@@ -812,6 +900,126 @@ void NpcTalkService::Settle(const std::string& acKey, const std::string& acName,
     SaveTrips();
 }
 
+static GameId FormOf(World& aWorld, const std::string& acText, char aBetween) noexcept
+{
+    const auto cAt = acText.rfind(aBetween);
+    uint32_t modId = 0;
+    if (cAt == std::string::npos || !WorldFiles::ModNameToId(aWorld, acText.substr(0, cAt), modId))
+        return {};
+    return GameId(modId, static_cast<uint32_t>(std::strtoul(acText.c_str() + cAt + 1, nullptr, 16)));
+}
+
+void NpcTalkService::Gesture(entt::entity aNpc, const std::string& acAction, uint32_t aTo) noexcept
+{
+    const uint32_t cId = World::ToInteger(aNpc);
+    // Whoever keeps watch at the Dragonborn's farm goes for somebody. Nobody else is sent at a player this way
+    const auto cKeepsWatch = [&]
+    {
+        const auto* pForm = m_world.try_get<FormIdComponent>(aNpc);
+        return bVisitsFar && pForm && std::any_of(m_trips.begin(), m_trips.end(), [&](const Trip& acTrip) { return acTrip.IsVisit && !acTrip.IsBack && FormOf(m_world, acTrip.Key, '_') == pForm->Id; });
+    };
+    if (!IsAlive(cId) || (acAction == "fight" ? !cKeepsWatch() : !IsShow(acAction) && (!bGestures || (acAction != "quiet" && !IsGesture(acAction)))))
+        return;
+    if (acAction == "quiet") // and what the two were going to say to each other
+        std::erase_if(m_chats, [&](const auto& acChat) { return acChat.first == cId || acChat.second.OtherId == cId; });
+    NotifyNpcTalk act{};
+    act.ServerId = cId;
+    act.PlayerServerId = aTo;
+    act.Action = acAction.c_str();
+    GameServer::Get()->SendToPlayersInRange(act, aNpc);
+}
+
+// Whoever a player walks away from after a talk: a wave, or no more look
+void NpcTalkService::UpdateByes() noexcept
+{
+    const auto cNow = std::chrono::steady_clock::now();
+    if (cNow < m_nextByes)
+        return;
+    m_nextByes = cNow + 500ms;
+    for (auto it = m_byes.begin(); it != m_byes.end();)
+    {
+        const auto cNpc = static_cast<entt::entity>(it->first);
+        const Player* pPlayer = m_world.GetPlayerManager().GetByConnectionId(it->second.Player);
+        const auto* pMine = IsAlive(it->first) ? m_world.try_get<MovementComponent>(cNpc) : nullptr;
+        const auto* pTheirs = pPlayer && pPlayer->GetCharacter() ? m_world.try_get<MovementComponent>(*pPlayer->GetCharacter()) : nullptr;
+        const auto* pCell = pMine ? m_world.try_get<CellIdComponent>(cNpc) : nullptr;
+        if (!pMine || !pTheirs || !pCell || cNow - it->second.Since > 90s || !pCell->IsInRange(pPlayer->GetCellComponent(), false))
+        {
+            it = m_byes.erase(it);
+            continue;
+        }
+        const float cApart = glm::distance(static_cast<const glm::vec3&>(pMine->Position), static_cast<const glm::vec3&>(pTheirs->Position));
+        it->second.WasClose |= cApart < kByeClose;
+        if (it->second.WasClose && cApart > kByeAway)
+        {
+            if (cApart < 3.f * kByeAway) // not after somebody who is long gone
+                Gesture(cNpc, "play " + it->second.What, World::ToInteger(*pPlayer->GetCharacter()));
+            it = m_byes.erase(it);
+            continue;
+        }
+        ++it;
+    }
+}
+
+bool NpcTalkService::CanVisit() noexcept
+{
+    return bVisitsFar;
+}
+
+bool NpcTalkService::Visit(const std::string& acKey, const std::string& acName, const std::string& acCell, const std::string& acWorld, const glm::vec3& acPosition, float aTurn) noexcept
+{
+    if (!bVisitsFar || acKey.rfind('_') == std::string::npos || acKey.rfind("temp", 0) == 0 || !m_world.GetWorldStoreService().IsEnabled())
+        return false;
+    if (!std::isfinite(acPosition.x) || !std::isfinite(acPosition.y) || !std::isfinite(acPosition.z) || !std::isfinite(aTurn))
+        return false;
+    if (!m_hasTrips)
+        LoadTrips();
+    auto it = std::find_if(m_trips.begin(), m_trips.end(), [&](const Trip& acTrip) { return acTrip.Key == acKey; });
+    if (it != m_trips.end() && !it->IsVisit && !it->IsBack)
+        return false; // out for a player, or gone for good
+    const bool cIsNew = it == m_trips.end() || it->IsBack || it->Back >= 0.f;
+    const GameId cId = FormOf(m_world, acKey, '_');
+    if (cIsNew && (!cId || m_world.GetWorldStoreService().IsInQuest(cId) || m_world.GetWorldMemoryService().GetFollowed(cId)))
+        return false;
+    if (cIsNew)
+    {
+        if (it != m_trips.end())
+            m_trips.erase(it);
+        Trip trip{};
+        trip.Key = acKey;
+        trip.Name = acName;
+        std::replace_if(trip.Name.begin(), trip.Name.end(), [](char c) { return c == '\t' || c == '\n' || c == '\r'; }, ' ');
+        trip.Player = "-";
+        trip.Back = -1.f;
+        trip.HasTold = trip.IsVisit = true;
+        m_trips.push_back(std::move(trip));
+        it = std::prev(m_trips.end());
+        spdlog::info("{} is out on a visit", it->Name);
+    }
+    it->Cell = acCell;
+    it->World = acWorld;
+    it->Position = acPosition;
+    it->Turn = aTurn;
+    it->HasMoved = true;
+    SaveTrips();
+    return true;
+}
+
+void NpcTalkService::EndVisit(const std::string& acKey, bool aIsStaying) noexcept
+{
+    if (!m_hasTrips)
+        LoadTrips();
+    const auto it = std::find_if(m_trips.begin(), m_trips.end(), [&](const Trip& acTrip) { return acTrip.Key == acKey && acTrip.IsVisit && !acTrip.IsBack; });
+    if (it == m_trips.end())
+        return;
+    it->Back = 0.f; // UpdateTrips brings them back
+    it->HasMoved = false;
+    it->IsVisit = !aIsStaying;
+    if (const auto cAt = acKey.rfind('_'); cAt != std::string::npos)
+        m_world.GetWorldMemoryService().WentHome(acKey.substr(0, cAt), static_cast<uint32_t>(std::strtoul(acKey.c_str() + cAt + 1, nullptr, 16)));
+    SaveTrips();
+}
+
 bool NpcTalkService::AddTo(NotifyNpcsAway& aMessage, const Trip& acTrip) const noexcept
 {
     const auto cAt = acTrip.Key.rfind('_');
@@ -819,7 +1027,15 @@ bool NpcTalkService::AddTo(NotifyNpcsAway& aMessage, const Trip& acTrip) const n
     if (cAt == std::string::npos || !WorldFiles::ModNameToId(m_world, acTrip.Key.substr(0, cAt), modId))
         return false;
     const auto cBase = static_cast<uint32_t>(std::strtoul(acTrip.Key.c_str() + cAt + 1, nullptr, 16));
-    aMessage.Npcs.push_back({GameId(modId, cBase), !acTrip.IsBack});
+    aMessage.Npcs.push_back({GameId(modId, cBase), !acTrip.IsBack, acTrip.IsVisit});
+    if (acTrip.IsVisit)
+    {
+        auto& entry = aMessage.Npcs.back();
+        entry.Cell = FormOf(m_world, acTrip.Cell, '|');
+        entry.World = FormOf(m_world, acTrip.World, '|');
+        entry.Position = acTrip.Position;
+        entry.Turn = static_cast<uint16_t>(static_cast<int>(std::fmod(std::fmod(acTrip.Turn, 360.f) + 360.f, 360.f)) % 360);
+    }
     return true;
 }
 
@@ -877,6 +1093,8 @@ void NpcTalkService::UpdateTrips() noexcept
         }
         else if (trip.IsBack)
             trip.Repeat -= 1.f;
+        else if (std::exchange(trip.HasMoved, false))
+            static_cast<void>(AddTo(news, trip));
         static_cast<void>(AddTo(all, trip));
 
         if (!trip.IsBack || trip.HasTold)
@@ -914,7 +1132,7 @@ void NpcTalkService::LoadTrips() noexcept
         std::istringstream stream(line);
         for (std::string part; std::getline(stream, part, '\t');)
             parts.push_back(part);
-        if (parts.size() != 6)
+        if (parts.size() != 6 && parts.size() != 12)
             continue;
         Trip trip{};
         trip.Key = parts[0];
@@ -924,6 +1142,14 @@ void NpcTalkService::LoadTrips() noexcept
         trip.IsBack = parts[4] == "1";
         trip.HasTold = parts[5] == "1";
         trip.Repeat = kRepeatsBack;
+        if (parts.size() == 12)
+        {
+            trip.IsVisit = true;
+            trip.Cell = parts[6] == "-" ? "" : parts[6];
+            trip.World = parts[7] == "-" ? "" : parts[7];
+            trip.Position = {std::strtof(parts[8].c_str(), nullptr), std::strtof(parts[9].c_str(), nullptr), std::strtof(parts[10].c_str(), nullptr)};
+            trip.Turn = std::strtof(parts[11].c_str(), nullptr);
+        }
         m_trips.push_back(std::move(trip));
     }
 }
@@ -937,7 +1163,12 @@ void NpcTalkService::SaveTrips() const noexcept
         std::ofstream file(cFolder / "away.tmp", std::ios::trunc);
         file.precision(9);
         for (const auto& trip : m_trips)
-            file << trip.Key << '\t' << trip.Name << '\t' << trip.Player << '\t' << trip.Back << '\t' << trip.IsBack << '\t' << trip.HasTold << '\n';
+        {
+            file << trip.Key << '\t' << trip.Name << '\t' << trip.Player << '\t' << trip.Back << '\t' << trip.IsBack << '\t' << trip.HasTold;
+            if (trip.IsVisit)
+                file << '\t' << (trip.Cell.empty() ? "-" : trip.Cell) << '\t' << (trip.World.empty() ? "-" : trip.World) << '\t' << trip.Position.x << '\t' << trip.Position.y << '\t' << trip.Position.z << '\t' << trip.Turn;
+            file << '\n';
+        }
     }
     std::filesystem::rename(cFolder / "away.tmp", cFolder / "away.txt", error);
 }
@@ -1285,6 +1516,11 @@ void NpcTalkService::UpdateChats() noexcept
                 GameServer::Get()->SendToPlayersInRange(fight, static_cast<entt::entity>(it->first));
                 continue;
             }
+            if (cLine.rfind("!play ", 0) == 0)
+            {
+                Gesture(static_cast<entt::entity>(cSpeaker), cLine.substr(1), chat.IsOther ? it->first : chat.OtherId);
+                continue;
+            }
             if (cLine[0] == '!') // only what belongs to daily life
             {
                 GoesOnTo(cSpeaker, cLine.substr(1), &m_world, chat.PlayerServerId);
@@ -1310,6 +1546,7 @@ void NpcTalkService::OnUpdate(const UpdateEvent&) noexcept
     UpdateTrips();
     UpdateStrikes();
     UpdateChats();
+    UpdateByes();
     UpdateRummages();
     std::deque<Heard> lines;
     std::deque<Spoken> texts;
@@ -1355,7 +1592,7 @@ void NpcTalkService::OnUpdate(const UpdateEvent&) noexcept
         const bool cIsFromBefore = line.From.Round != RoundOf(line.From.ServerId);
         if (cIsFromBefore)
         {
-            static constexpr const char* s_gone[] = {"!follow", "!come", "!stay", "!lead ", "!smoke ", "!take ", "!work ", "!body ", "!order ", "!pickup ", "!fetch ", "!offer"};
+            static constexpr const char* s_gone[] = {"!follow", "!come", "!stay", "!lead ", "!smoke ", "!take ", "!work ", "!body ", "!order ", "!pickup ", "!fetch ", "!offer", "!play ", "!bye ", "!quiet"};
             if (line.IsEnd)
             {
                 if (auto it = m_waiting.find(line.From.Player); it != m_waiting.end() && --it->second == 0)
@@ -1429,10 +1666,24 @@ void NpcTalkService::OnUpdate(const UpdateEvent&) noexcept
                     SaveStrikes();
                     continue;
                 }
+                if (cAction == "takehand" || cAction == "letgo")
+                {
+                    auto& hands = m_world.ctx().at<HandsService>();
+                    if (cAction == "letgo")
+                        hands.LetGo(cEntity);
+                    else if (pPlayer && pPlayer->GetCharacter())
+                        hands.Take(cEntity, *pPlayer->GetCharacter());
+                    continue;
+                }
                 if (uint32_t hours = 0; std::sscanf(cAction.c_str(), "leave %u", &hours) == 1)
                 {
                     if (bTrips)
                         Leave(line.From, hours);
+                    continue;
+                }
+                if (cAction.rfind("bye ", 0) == 0)
+                {
+                    m_byes[line.From.ServerId] = {line.From.Player, cAction.substr(4), std::chrono::steady_clock::now(), false};
                     continue;
                 }
                 notify.Action = cAction.c_str();

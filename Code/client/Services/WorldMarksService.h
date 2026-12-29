@@ -33,6 +33,15 @@ struct WorldMarksService
     // A world save was loaded: whatever was turned is turned in there
     void ForgetTurns() noexcept { m_pillars.clear(); }
 
+    // Doors and plants this game had different from everybody else, and put right. For AroundService
+    struct Mended
+    {
+        uint32_t FormId{};
+        uint8_t Kind{}, Tries{};
+        float Took{};
+    };
+    [[nodiscard]] std::vector<Mended> TakeMended() noexcept { return std::exchange(m_mended, {}); }
+
     // This player's doing
     void Report(const TESObjectREFR* apObject, uint8_t aKind, bool aMoved = false) noexcept;
 
@@ -57,6 +66,8 @@ struct WorldMarksService
         bool Applied{}; // since the place loaded
         TimePoint Due{}; // levers wait until what they move is there too
         bool Moved{}; // by a button. Looked at last, a lever may have done it already
+        TimePoint Off{}; // since when it isn't like that in this game
+        uint8_t Tries{}; // how often it was put right since the place loaded
     };
 
     // Puzzle pillars have three sides, and only say whether they turned an odd or an even number of times
@@ -73,6 +84,7 @@ struct WorldMarksService
     };
 
     void Look(uint32_t aFormId) noexcept;
+    [[nodiscard]] bool IsOff(TESObjectREFR* apObject, const Mark& acMark) const noexcept;
     void ReportMoved(uint32_t aButton, bool aSprangBack, bool aDoorsOnly) noexcept;
     void UpdatePillars() noexcept;
     void UpdateValues() noexcept;
@@ -89,6 +101,7 @@ struct WorldMarksService
     TransportService& m_transport;
 
     std::map<uint32_t, Mark> m_marks;     // form id in this game
+    std::vector<Mended> m_mended;
     std::map<uint32_t, TimePoint> m_look; // just used by the player: see what became of it
     struct Used
     {

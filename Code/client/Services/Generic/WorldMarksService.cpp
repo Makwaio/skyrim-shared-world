@@ -281,6 +281,10 @@ int GetLidPose(TESObjectREFR* apObject) noexcept
 thread_local bool s_applying = false;
 
 // Those that lead somewhere else only play their animation
+constexpr auto kOffFor = std::chrono::seconds(3); // something is different from what it is for everybody
+constexpr auto kDoorOffFor = std::chrono::seconds(7); // the game of an NPC only tells after they rested behind the door (kNpcDoorRest)
+constexpr uint8_t kOffTries = 3;
+
 bool IsPlainDoor(const TESObjectREFR* apObject) noexcept
 {
     return apObject->baseForm && apObject->baseForm->formType == FormType::Door && !apObject->extraData.Contains(ExtraDataType::Teleport);
@@ -1045,6 +1049,20 @@ void WorldMarksService::Apply(TESObjectREFR* apObject, uint8_t aKind, bool aAgai
     }
 }
 
+// Doors without a loading screen, and plants. Not locks, people lock their shops in the evening. And nothing somebody is just using
+bool WorldMarksService::IsOff(TESObjectREFR* apObject, const Mark& acMark) const noexcept
+{
+    if (!apObject->baseForm || !apObject->GetNiNode() || m_look.count(apObject->formID) || m_npcDoors.count(apObject->formID))
+        return false;
+    const auto cType = apObject->baseForm->formType;
+    if (acMark.Kind == WorldMark::kOpen || acMark.Kind == WorldMark::kClosed)
+    {
+        const Lock* pLock = apObject->GetLock();
+        return IsPlainDoor(apObject) && !IsMoving(apObject) && !(pLock && pLock->IsLocked()) && !m_scripts.count(apObject->formID) && IsOpen(apObject) != (acMark.Kind == WorldMark::kOpen);
+    }
+    return acMark.Kind == WorldMark::kHarvested && (cType == kTree || cType == kFlora) && !(apObject->flags & kHarvestedFlag);
+}
+
 void WorldMarksService::OnUpdate(const UpdateEvent&) noexcept
 {
     const auto cNow = std::chrono::steady_clock::now();
@@ -1106,6 +1124,8 @@ void WorldMarksService::OnUpdate(const UpdateEvent&) noexcept
         {
             mark.Applied = false; // again when it loads the next time
             mark.Due = {};
+            mark.Off = {};
+            mark.Tries = 0;
         }
         // Something brought it back, like the change to what it is for the others. Or it never went: the script way of
         // disabling refuses things that come and go together with another one.
@@ -1118,6 +1138,30 @@ void WorldMarksService::OnUpdate(const UpdateEvent&) noexcept
                     Apply(pLoaded, WorldMark::kTaken, true);
             });
         }
+        // Put right once already, or this player did it, and now it's different: the word of somebody going through the door got lost
+        else if (mark.Applied && IsOff(pObject, mark))
+        {
+            if (mark.Off == TimePoint{})
+                mark.Off = cNow;
+            const auto cFor = mark.Kind == WorldMark::kHarvested ? kOffFor : kDoorOffFor;
+            if (cNow - mark.Off < cFor || cNow - mark.Due < cFor || mark.Tries > kOffTries)
+                continue;
+            ++mark.Tries;
+            if (m_mended.size() < 32)
+                m_mended.push_back({formId, mark.Kind, mark.Tries, std::chrono::duration<float>(cNow - mark.Off).count()});
+            mark.Due = cNow;
+            mark.Off = {};
+            if (mark.Tries > kOffTries) // something here wants it otherwise, a script most likely
+                continue;
+            spdlog::info("Shared world: {:X} wasn't {} any more, put right", formId, mark.Kind);
+            QueueMainLoopTask([cFormId = formId, cKind = mark.Kind]() {
+                auto* pLoaded = Cast<TESObjectREFR>(TESForm::GetById(cFormId));
+                if (pLoaded && pLoaded->baseForm && pLoaded->parentCell)
+                    Apply(pLoaded, cKind);
+            });
+        }
+        else if (mark.Applied)
+            mark.Off = {};
         else if (!mark.Applied && !m_look.count(formId) && pObject->baseForm && ((pObject->baseForm->formType != FormType::Door && pObject->baseForm->formType != kActivator) || pObject->GetNiNode()))
         {
             if (IsPillar(pObject->baseForm))

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Events/PacketEvent.h>
+#include <Messages/NotifyActorsKilled.h>
 #include <Structs/GameId.h>
 #include <Structs/Inventory.h>
 #include <Structs/ActorValues.h>
@@ -50,13 +51,50 @@ struct WorldMemoryService
     [[nodiscard]] bool WasJustPickedUp(const GameId& acForm) const noexcept;
 
     void Revive(const std::string& acLine) noexcept;
+    // Alive again since, whatever the world save or another game still says
+    bool IsBroughtBack(const GameId& acId) const noexcept;
+    // A body the game put there. No game can bring it back, so it isn't to come back here either
+    void LiesFromStart(entt::entity aEntity) noexcept;
+    // Once more to a game that still has them dead. False when they weren't brought back
+    bool TellRevived(Player* apPlayer, entt::entity aEntity) noexcept;
     // The same without a word. Plugin in lower case. False when they weren't dead
-    bool BringBack(const std::string& acPlugin, uint32_t aId) noexcept;
+    // aIsHere: they stand up where they lie, called by the Dragonborn, instead of waking up at home
+    bool BringBack(const std::string& acPlugin, uint32_t aId, bool aIsHere = false) noexcept;
+    // Somebody whom no game has loaded loses all they carry of this item (plugin|id). Plugin in lower case. False when there is nothing to take
+    bool TakeFromFar(const std::string& acPlugin, uint32_t aId, const std::string& acItem) noexcept;
+    // Something somebody dropped is picked up without a player: gone in every game. False when it isn't that, or isn't there any more
+    bool TakeDrop(uint32_t aId, const std::string& acItem) noexcept;
+    // What somebody left lying in a room of this plugin: the thing and how many, "" when it isn't there any more
+    std::string TakeLeft(uint32_t aId, const std::string& acPlugin, int32_t& aCount) noexcept;
+    // A loose thing goes back to where it belongs, in every game
+    bool PutRight(const std::string& acPlugin, uint32_t aId, const glm::vec3& acPosition, const glm::vec3& acRotation) noexcept;
+    // A thing somebody took stands in its place again, in every game
+    void PutBack(const std::string& acPlugin, const std::vector<uint32_t>& acIds) noexcept;
+    // What players took out of a place of this plugin in the last minutes
+    struct Taken
+    {
+        std::string Player, Plugin;
+        uint32_t Id{};
+        std::chrono::steady_clock::time_point At{};
+    };
+    [[nodiscard]] const std::vector<Taken>& GetTaken() const noexcept { return m_taken; }
+    std::vector<Taken> m_taken;
+    // The same out of a chest, whether a game has it loaded or not. Plugin in lower case
+    bool TakeFromChest(const std::string& acPlugin, uint32_t aId, const std::string& acItem) noexcept;
     // Killed by someone who was hired for it, while no player is near. Plugin in lower case, and number. False when it can't be.
     // aIsLair: one of those who live in a lair and have no name, they come back with the rest of the place
     // aIsForQuest: also when a running quest is about them, because it's that quest that is being done
-    bool KillFar(const std::string& acPlugin, uint32_t aId, bool aIsLair = false, bool aIsForQuest = false) noexcept;
+    // aIsVictim: of a battle for their city
+    bool KillFar(const std::string& acPlugin, uint32_t aId, bool aIsLair = false, bool aIsForQuest = false, bool aIsVictim = false) noexcept;
     [[nodiscard]] bool IsKilled(const std::string& acPlugin, uint32_t aId) const noexcept;
+    // Somebody carried this body somewhere else, it lies there in every game from now on. Plugin in lower case. acCell and acWorld:
+    // plugin|id, indoors only the cell, outdoors only the world. False when there's no such body, or it has to stay where it is
+    bool LayBody(const std::string& acPlugin, uint32_t aId, const std::string& acCell, const std::string& acWorld, const glm::vec3& acPosition) noexcept;
+    // Somebody stands at a body in town and takes it to where the dead of that town lie. False when it stays
+    bool CarryAway(entt::entity aBody, entt::entity aBearer) noexcept;
+    // The server window's /lay <id> <plugin> <cell or -> <world or -> <x> <y> <z>
+    void Lay(const std::string& acLine) noexcept;
+    void Mend(const std::string& acLine) noexcept;
 
     // Their game has the server's world from here on: what was assigned to them while it loaded gets its due
     void OnPlayerInWorld(Player* apPlayer) noexcept;
@@ -76,6 +114,8 @@ struct WorldMemoryService
     void KeepNpc(entt::entity aEntity) noexcept;
     // Someone else's game loads it now. True when that game has to make it like the server has it.
     bool RecallNpc(const Player* apPlayer, entt::entity aEntity) noexcept;
+    // Somebody who was out on a visit: where they were seen last says nothing about where they are now. Plugin in lower case
+    void WentHome(const std::string& acPlugin, uint32_t aId) noexcept;
     // The player this one follows, if they're here
     [[nodiscard]] Player* GetFollowed(const GameId& acId) const noexcept;
 
@@ -105,6 +145,14 @@ struct WorldMemoryService
         bool Victim{};  // of a battle for their city, those are back sooner
         Inventory Body{};
         std::string Lines; // as in ObjectRecord
+        std::string Cell, World; // where the body lies, plugin and id. Both empty: not known
+        glm::vec3 Position{};
+        bool Carried{}; // there since somebody brought it there
+        bool Buried{};  // and in the ground by now
+        double CarriedAt{};
+        std::string By; // who did, plugin and id
+        bool Beast{};   // no person, those are back sooner
+        [[nodiscard]] bool HasPlace() const noexcept { return Buried || !Cell.empty() || !World.empty(); }
     };
     [[nodiscard]] bool IsBack(const Key& acKey, const KillRecord& acRecord) const noexcept;
     struct RollRecord
@@ -168,6 +216,16 @@ struct WorldMemoryService
     [[nodiscard]] bool WasKilled(const GameId& acId, bool& aStrip) noexcept;
     void Remind(Player* apPlayer, entt::entity aEntity) noexcept;
     void TellWhoIsBack() noexcept;
+    void ExpireKills() noexcept;
+    void KeepPlaces() noexcept;
+    void TellWhereTheyLie() noexcept;
+    void AddPlace(NotifyActorsKilled::Entry& aEntry, const KillRecord& acRecord) const noexcept;
+    void SendPlace(const Key& acKey, const KillRecord& acRecord) noexcept;
+    bool CarryAway(const Key& acKey, const glm::vec3& acFrom, const std::string& acBy) noexcept;
+    void Bury(const Key& acKey, KillRecord& aRecord) noexcept;
+    // Nobody sees it: people carry their neighbours away, and after some days the dead are buried
+    void TidyTowns() noexcept;
+    [[nodiscard]] bool IsPlayerNear(const glm::vec3& acPosition, float aReach) const noexcept;
     void SendCompany(Player* apPlayer, entt::entity aEntity) noexcept;
     void UpdateRoamers() noexcept;
     void KeepChanged() noexcept;
@@ -236,8 +294,12 @@ struct WorldMemoryService
     bool m_marksDirty{false};
 
     std::map<std::tuple<uint8_t, int32_t, int32_t>, Vector<uint32_t>> m_spotsByCell; // world, cell
+    std::chrono::steady_clock::time_point m_tidyAt{};
+    std::set<uint32_t> m_diedHere; // server ids of those who fell while the server is up: their bodies still roll and slide
+    std::map<uint32_t, std::set<Key>> m_toldPlace; // By player: which carried bodies close to them their game knows about
     std::map<uint32_t, std::set<Key>> m_toldBack; // By player: whom of the revived their game knows about
     std::set<Key> m_revived; // brought back with /revive: a world save from before still has them dead
+    std::set<Key> m_here;    // of those, whoever the Dragonborn called: they stand up where they lie. Forgotten when the server ends, then they wake up at home
     std::map<uint32_t, RoamRecord> m_roamers;
     std::map<uint32_t, std::chrono::steady_clock::time_point> m_roamSentAt; // connection
     std::map<uint32_t, std::chrono::steady_clock::time_point> m_roamersAsked;

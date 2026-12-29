@@ -3,6 +3,7 @@
 #include <Events/PacketEvent.h>
 #include <Messages/NotifyDragonborn.h>
 #include <Messages/NotifyHome.h>
+#include <Services/NpcWires.h>
 
 #include <deque>
 #include <map>
@@ -54,6 +55,8 @@ struct DragonbornService
     void OnSpellCast(const PacketEvent<SpellCastRequest>& acMessage) noexcept;
     void OnEquip(const PacketEvent<RequestEquipmentChanges>& acMessage) noexcept;
     void OnSoul(const PacketEvent<RequestSoul>& acMessage) noexcept;
+    void Stepped(const Player* apMover, uint32_t aAgainst, const std::string& acTold) noexcept;
+    void Drill(const std::string& acWith, uint8_t aLasts, uint8_t aHow) const noexcept;
     void OnActions(const PacketEvent<RequestActionEvents>& acMessage) noexcept;
     void OnItemMoved(const PacketEvent<RequestInventoryChanges>& acMessage) noexcept;
 
@@ -95,6 +98,9 @@ struct DragonbornService
     void Read(const std::string& acAnswer) noexcept;
     void Tell() noexcept;
     void SayAloud(const std::string& acKey, const std::string& acWords) const noexcept;
+    // Hand in hand: acWho goes along with acWhom. "-" is he, "@name" a player, anybody else goes by their key. Both empty: he lets go
+    void HoldHands(const std::string& acWho, const std::string& acWhom) noexcept;
+    [[nodiscard]] std::optional<entt::entity> BodyOf(const std::string& acKey) const noexcept;
     void Deliver(const Letter& acLetter) noexcept;
     void SendLetter(const Player* apPlayer, const Letter& acLetter, bool aIsNew) const noexcept;
     void Shelve(const Book& acBook) noexcept;
@@ -102,9 +108,16 @@ struct DragonbornService
     void Furnish(const std::string& acEdition, const std::string& acShown, const std::string& acHidden) noexcept;
     void HandOver(uint32_t aLetter, const std::string& acTo, uint32_t aPlace) noexcept;
     void HandKey(const std::string& acTo) const noexcept;
+    void HandGift(const std::string& acTo, const std::string& acWhat, const std::string& acName, int32_t aCount = 1, uint8_t aKind = 0) const noexcept;
+    void HandSpells(const std::string& acFrom, const std::string& acList) const noexcept;
     void OnLock(const PacketEvent<LockChangeRequest>& acMessage) noexcept;
     void LockAgain() noexcept;
     void FillChest() noexcept;
+    void TakeBack(uint32_t aServerId, const std::string& acItem, const std::string& acWhom) noexcept;
+    // Armor he made, for one of his friends. Nothing happens while no game has them, the helper asks again
+    void Arm(const std::string& acWhom, const std::string& acItem) noexcept;
+    void Fell(uint32_t aServerId) const noexcept;
+    [[nodiscard]] std::string ArmyOf(entt::entity aEntity) const noexcept;
     void LoadLetters() noexcept;
     void SaveLetters() const noexcept;
 
@@ -117,6 +130,7 @@ struct DragonbornService
 
     World& m_world;
     std::shared_ptr<Inbox> m_inbox{std::make_shared<Inbox>()};
+    bool m_isHandInHand{}; // because the helper said so
     std::chrono::steady_clock::time_point m_next{};
 
     NotifyDragonborn m_state{}; // the last word of the helper
@@ -142,6 +156,8 @@ struct DragonbornService
     void PutDown(const std::string& acEdition, const std::string& acThings) noexcept;
     NotifyHome m_home{};                // what he has made for his house, out of the helper too
     std::string m_homeEdition;          // the helper's own number for it
+    void TearWires() noexcept;
+    NpcWires m_wires;
     std::string m_thingsEdition;        // and for the things outside
     bool m_hasLetters{};
     std::map<uint32_t, std::chrono::steady_clock::time_point> m_lockAt; // when the door of his library and his chest fall into their lock again

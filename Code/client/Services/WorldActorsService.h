@@ -63,12 +63,29 @@ struct WorldActorsService
         std::optional<TimePoint> KilledAt;
         bool Revive{};
         bool IsSentHome{};
+        bool IsHere{}; // they stand up where they lie
+        TimePoint LastMove{};
     };
 
     // True when there's nothing left to wait for
     [[nodiscard]] bool IsNearPlayer(const NiPoint3& acPosition) const noexcept;
     bool TrySpawn(PendingSpawn& aPending, TimePoint aNow) noexcept;
     bool TryKill(PendingKill& aPending, TimePoint aNow) noexcept;
+    void LookForGone(TimePoint aNow) noexcept;
+
+    // A body that belongs somewhere else: carried away, or fallen where another game saw it
+    struct Laying
+    {
+        uint32_t FormId{};
+        uint32_t CellId{};
+        uint32_t WorldId{};
+        NiPoint3 Position{};
+        TimePoint Since{};
+        std::optional<TimePoint> MovedAt;
+        uint32_t Moves{};
+        bool IsDown{};
+    };
+    bool TryLay(Laying& aLaying, TimePoint aNow) noexcept;
     void Place(const NotifySpawnEnemies& acMessage, Actor* apNear, const NiPoint3* apPosition) noexcept;
     void PlaceHorse(Actor* apRider, Actor* apNear, const NiPoint3& acPosition) noexcept;
 
@@ -89,6 +106,9 @@ struct WorldActorsService
 
     Vector<PendingSpawn> m_spawns;
     Vector<PendingKill> m_kills;
+    Vector<Laying> m_laying;
+    std::map<uint32_t, bool> m_back; // brought back, not seen alive in this game yet: form id, only if the game cleared the body away
+    TimePoint m_lastBack{};
     std::map<uint32_t, GameId> m_spawned; // form id in this game, tag
     TimePoint m_lastCheck{};
     TimePoint m_lastPlacing{};

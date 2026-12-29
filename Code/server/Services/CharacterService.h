@@ -42,8 +42,16 @@ struct CharacterService
 
     // Shared world: whoever a follower walks behind runs them, whenever that player is around
     void GiveFollower(Player* apPlayer, entt::entity aEntity) const noexcept;
+    bool ComesAlong(Player* apPlayer, entt::entity aEntity, const AssignCharacterRequest& acMessage) const noexcept;
+    void BringAlong(Player* apPlayer, entt::entity aEntity) const noexcept;
     // Whoever runs it has to make it like the server has it
     void CorrectOwner(Player* apPlayer, entt::entity aEntity) const noexcept;
+    // Somebody near a player whose game doesn't have them, or doesn't have them right
+    void SendOnceMore(Player* apPlayer, entt::entity aEntity) const noexcept;
+    bool PlayPose(Player* apPlayer, entt::entity aEntity) const noexcept;
+    void ForgetPose(entt::entity aEntity) const noexcept;
+    // The game that should run them doesn't have them: the next one, or nobody, and the first that has them loaded asks for them
+    void PassOn(entt::entity aEntity) const noexcept;
 
 protected:
     enum class OwnershipTransferReason : uint8_t
@@ -86,6 +94,7 @@ protected:
     void TransferToNextOwner(entt::entity aEntity, OwnershipTransferReason aReason) const noexcept;
     void HandOverIdle(Player* apFrom) const noexcept;
     void KeepRiders() const noexcept;
+    void GiveCloserOnes() const noexcept;
     ActorData BuildActorData(const entt::entity acEntity) const noexcept;
 
     void ProcessFactionsChanges() const noexcept;

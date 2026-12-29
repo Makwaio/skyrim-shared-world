@@ -9,6 +9,8 @@
 #include <Games/Skyrim/Forms/TESObjectCELL.h>
 #include <Forms/SpellItem.h>
 #include <PlayerCharacter.h>
+#include <Services/RiderService.h>
+#include <Services/SpecialAttackService.h>
 
 #include <cmath>
 
@@ -69,6 +71,32 @@ BSPointerHandle<Projectile>* TP_MAKE_THISCALL(HookLaunch, BSPointerHandle<Projec
         }
     }
 
+    // From the saddle it would go wherever the horse looks
+    if (arData.pFromAmmo && arData.pShooter)
+    {
+        const float cHeading = arData.fZAngle, cPitch = arData.fXAngle;
+        const Actor* pRider = Cast<Actor>(arData.pShooter);
+        if (pRider && RiderService::Aim(pRider, arData.Origin, arData.fZAngle, arData.fXAngle)) // before anybody hears of it
+            spdlog::info("Riders: {:X} aims {:.2f} {:.2f}, the game had {:.2f} {:.2f}", pRider->formID, arData.fZAngle, arData.fXAngle, cHeading, cPitch);
+    }
+
+    // The dark bow shoots two arrows, side by side
+    static thread_local bool s_isSecond = false;
+    TESForm* pDragon = nullptr;
+    Actor* pArcher = !s_isSecond && arData.pFromAmmo && arData.pShooter ? Cast<Actor>(arData.pShooter) : nullptr;
+    const bool cIsDouble = pArcher && SpecialAttackService::OnShot(pArcher, arData.pFromWeapon, arData.pFromAmmo, pDragon);
+    if (pDragon)
+        arData.pProjectileBase = pDragon;
+    const auto cAside = [&arData](float aSide)
+    {
+        constexpr float kApart = 6.f, kSpread = 0.008f;
+        arData.Origin.x += std::cos(arData.fZAngle) * kApart * aSide;
+        arData.Origin.y -= std::sin(arData.fZAngle) * kApart * aSide;
+        arData.fZAngle += kSpread * aSide;
+    };
+    if (cIsDouble)
+        cAside(-1.f);
+
     ProjectileLaunchedEvent Event{};
     Event.Origin = arData.Origin;
     if (arData.pProjectileBase)
@@ -110,6 +138,15 @@ BSPointerHandle<Projectile>* TP_MAKE_THISCALL(HookLaunch, BSPointerHandle<Projec
     Event.Power = pProjectile->fPower;
 
     World::Get().GetRunner().Trigger(Event);
+
+    if (cIsDouble)
+    {
+        cAside(2.f);
+        s_isSecond = true;
+        BSPointerHandle<Projectile> second{};
+        HookLaunch(&second, arData);
+        s_isSecond = false;
+    }
 
     return result;
 }

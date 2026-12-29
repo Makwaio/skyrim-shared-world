@@ -1,22 +1,22 @@
 #include "BattleGround.h"
 
+#include <algorithm>
+#include <cctype>
 #include <iterator>
 
-// Made by makeground.py (docs/CityBattles.md) from the land and the walkways in the game's own files. Not by hand.
+// Made by makeground.py and makecities.py (docs/CityBattles.md) from the land and the walkways in the game's own files. Not by hand.
 namespace
 {
 // Out in the open on every side the city can be reached from, all with a way to its gate
 constexpr BattleGround::Point kWhiterunFields[] = {
-    {10341, -10842, -4648}, {30703, -16999, -4407}, {14583, 4540, -4384}, {18816, -19712, -4275},
-    {23418, -12501, -4354}, {9685, -2219, -4969}, {17954, -1995, -3389}, {16769, -13236, -4748},
-    {25180, -19990, -3778}, {29077, -10987, -4137}, {13760, -6336, -4791}, {12459, -15275, -4793},
-    {13718, 128, -4328}, {22283, -16688, -4355}, {26539, -15445, -4648}, {18382, 2262, -4343},
-    {9721, -6410, -4586}, {16009, -17036, -4582}, {14165, -10261, -4667}, {20049, -13115, -4472},
+    {10341, -10842, -4648}, {30703, -16999, -4407}, {18816, -19712, -4275}, {23418, -12501, -4354}, {9685, -2219, -4969}, {17954, -1995, -3389},
+    {16769, -13236, -4748}, {25180, -19990, -3778}, {29077, -10987, -4137}, {13760, -6336, -4791}, {12459, -15275, -4793}, {22283, -16688, -4355},
+    {26539, -15445, -4648}, {9721, -6410, -4586}, {16009, -17036, -4582}, {14165, -10261, -4667}, {20049, -13115, -4472},
 };
 // The hill makes them long: from the west and the north they go around it. Nobody gets through a piece that isn't loaded
 constexpr BattleGround::Box kWhiterunFieldWays[] = {
-    {2, -3, 5, -2}, {3, -5, 7, -2}, {2, -3, 5, 1}, {3, -5, 5, -2}, {3, -4, 5, -2}, {2, -3, 5, -1}, {2, -3, 5, -1}, {3, -4, 5, -2}, {3, -5, 6, -2}, {3, -4, 7, -2},
-    {3, -3, 5, -2}, {3, -4, 5, -2}, {2, -3, 5, 0}, {3, -5, 5, -2}, {3, -4, 6, -2}, {2, -3, 5, 0}, {2, -3, 5, -2}, {3, -5, 5, -2}, {3, -3, 5, -2}, {3, -4, 5, -2},
+    {2, -3, 5, -2}, {3, -5, 7, -2}, {3, -5, 5, -2}, {3, -4, 5, -2}, {2, -3, 5, -1}, {2, -3, 5, -1}, {3, -4, 5, -2}, {3, -5, 6, -2}, {3, -4, 7, -2}, {3, -3, 5, -2},
+    {3, -4, 5, -2}, {3, -5, 5, -2}, {3, -4, 6, -2}, {2, -3, 5, -2}, {3, -5, 5, -2}, {3, -3, 5, -2}, {3, -4, 5, -2},
 };
 static_assert(std::size(kWhiterunFieldWays) == std::size(kWhiterunFields));
 // Where nobody else can come from while the city has walls around it that no army fits through
@@ -34,10 +34,10 @@ constexpr BattleGround::Point kWhiterunPosts[] = {
     {24191, -4531, -3006}, {21081, -5537, -3111}, {21084, -6306, -3486}, {23368, -3897, -3000},
     {25272, -3992, -3001}, {26219, -4273, -2877}, {24667, -2474, -2863}, {25188, -954, -2262},
 };
-// From the gate up to the last stairs before Dragonsreach
+// From the gate up to the doors of Dragonsreach: whoever holds those has the city
 constexpr BattleGround::Point kWhiterunGoals[] = {
     {20596, -7392, -3637}, {23919, -7528, -3386}, {22600, -8906, -3580}, {25434, -9428, -3360},
-    {24027, -4350, -3007}, {21852, -3599, -2888}, {26586, -4020, -2812}, {24784, -1054, -2407},
+    {24027, -4350, -3007}, {21852, -3599, -2888}, {26586, -4020, -2812}, {27062, 534, -1753},
 };
 // Who lives in the town and has no sword, and the way out of their house. Dragonsreach is where they run to
 constexpr BattleGround::Person kWhiterunPeople[] = {
@@ -112,6 +112,478 @@ constexpr BattleGround::Point kWindhelmGoals[] = {
     {134753, 40588, -11939}, {136720, 38046, -12092}, {131338, 38348, -12607}, {134874, 42331, -11865},
 };
 
+constexpr BattleGround::Box kWindhelmFieldWays[] = {
+    {32, 5, 33, 8}, {32, 6, 35, 8}, {31, 6, 33, 8}, {32, 6, 33, 8}, {32, 5, 34, 8}, {32, 4, 33, 8}, {32, 4, 33, 8}, {32, 6, 33, 8}, {32, 5, 33, 8}, {31, 5, 33, 8},
+    {31, 6, 33, 8}, {32, 6, 34, 8}, {32, 6, 33, 8}, {32, 5, 33, 8}, {32, 6, 33, 8}, {32, 5, 33, 8}, {32, 6, 34, 8}, {32, 5, 33, 8}, {32, 6, 33, 8}, {31, 6, 33, 8},
+};
+static_assert(std::size(kWindhelmFieldWays) == std::size(kWindhelmFields));
+constexpr BattleGround::Person kWindhelmPeople[] = {
+    {0x1B12B, {130672, 39497, -12174}, false}, // Torbjorn Shatter-Shield
+    {0x1B12A, {130672, 39497, -12174}, false}, // Nilsine Shatter-Shield
+    {0x1B12C, {130672, 39497, -12174}, false}, // Tova Shatter-Shield
+    {0x1B11C, {136642, 35284, -12290}, false}, // Niranye
+    {0x1B129, {140269, 39779, -13092}, false}, // Malthyr Elenil
+    {0x1B128, {140269, 39779, -13092}, false}, // Ambarys Rendar
+    {0x1B138, {135104, 36652, -12260}, false}, // Angrenor Once-Honored
+    {0x3EFED, {135104, 36652, -12260}, false}, // Rolff Stone-Fist
+    {0x1B11A, {135104, 36652, -12260}, false}, // Nils
+    {0x1B118, {135104, 36652, -12260}, false}, // Elda Early-Dawn
+    {0x1B122, {135104, 36652, -12260}, false}, // Silda the Unseen
+    {0x47CB2, {135104, 36652, -12260}, false}, // Luaffyn
+    {0xB998C, {135104, 36652, -12260}, false}, // Stenvar
+    {0x1B11B, {135104, 36652, -12260}, false}, // Susanna the Wicked
+    {0x1B119, {135104, 36652, -12260}, false}, // Adonato Leotelli
+    {0x1B136, {132080, 36253, -12196}, false}, // Hermir Strong-Heart
+    {0x1B135, {132080, 36253, -12196}, false}, // Oengul War-Anvil
+    {0x1B127, {138671, 39982, -13050}, false}, // Belyn Hlaalu
+    {0x1B124, {139367, 39339, -13315}, false}, // Aval Atheron
+    {0x1B126, {139367, 39339, -13315}, false}, // Suvaris Atheron
+    {0x1B125, {139367, 39339, -13315}, false}, // Faryl Atheron
+    {0x1B117, {136616, 36221, -12212}, false}, // Brunwulf Free-Winter
+    {0x1B123, {140460, 38677, -12962}, false}, // Revyn Sadri
+    {0x1B116, {130992, 36628, -12269}, false}, // Quintus Navale
+    {0x1B115, {130992, 36628, -12269}, false}, // Nurelion
+    {0x1B13C, {131636, 39575, -12098}, false}, // Viola Giordano
+    {0x1B121, {136467, 38089, -12071}, true}, // Aventus Aretino
+    {0x1B120, {133974, 38770, -12205}, false}, // Lortheim
+    {0x1B11F, {133974, 38770, -12205}, false}, // Jora
+    {0x1B12F, {131617, 41271, -11863}, false}, // Idesa Sadri
+    {0x1B12D, {131617, 41271, -11863}, true}, // Grimvar Cruel-Sea
+    {0x1B130, {131617, 41271, -11863}, false}, // Torsten Cruel-Sea
+    {0x1B12E, {131617, 41271, -11863}, false}, // Hillevi Cruel-Sea
+    {0x1B11D, {137644, 35764, -12283}, false}, // Calixto Corrium
+};
+constexpr uint32_t kWindhelmJarls[] = {0x1B131, 0x1B117};
+constexpr uint32_t kWindhelmGarrisons[] = {0x45C10, 0x77E14, 0x77E0C, 0};
+constexpr uint32_t kWindhelmGuards[] = {
+    0x9A9, 0x9AA, 0x9AB, 0x9AC, 0x3EE7F, 0x3EEA1, 0x45C11, 0x45C12, 0x45C13, 0x45C17, 0x45C18, 0x45C20, 0x45C21, 0x45C24, 0x45C25, 0x45C29, 0x45C2B, 0x45C2E, 0x45C2F,
+    0xA24DD, 0xA3906, 0xD3C11, 0xD3C12, 0xD3C13, 0xFCEA5, 0xFCEA6, 0xFCEA7,
+};
+
+// Solitude
+constexpr BattleGround::Point kSolitudeFields[] = {
+    {-70970, 102525, -9692}, {-70736, 101084, -9953},
+};
+constexpr BattleGround::Box kSolitudeFieldWays[] = {
+    {-18, 24, -16, 25}, {-18, 24, -16, 25},
+};
+static_assert(std::size(kSolitudeFieldWays) == std::size(kSolitudeFields));
+constexpr BattleGround::Point kSolitudeWalls[] = {
+    {-56702, 103455, -8805}, {-57742, 110552, -7134}, {-61005, 104421, -8336}, {-57564, 107090, -8558}, {-60691, 111193, -7131}, {-64327, 107150, -7434},
+};
+constexpr BattleGround::Point kSolitudeYard[] = {
+    {-66199, 104253, -8453}, {-66553, 103932, -8522}, {-67190, 103613, -8672}, {-68189, 103779, -8849}, {-69132, 102872, -9102}, {-70123, 102891, -9164},
+};
+constexpr BattleGround::Point kSolitudePosts[] = {
+    {-65107, 104377, -8410}, {-57742, 110552, -7134}, {-56882, 103398, -8778}, {-62756, 108873, -7128}, {-60646, 105368, -8376}, {-56554, 107323, -8567},
+    {-59337, 107928, -7134}, {-60691, 111193, -7131}, {-64699, 106860, -7442}, {-58267, 105657, -8493}, {-62667, 106550, -8397}, {-60824, 109110, -7936},
+    {-61362, 107503, -7192}, {-59091, 109666, -7936}, {-56552, 105528, -8683}, {-57966, 108231, -8276}, {-63694, 105237, -8412}, {-62063, 104547, -8341},
+    {-59495, 106538, -8157}, {-58983, 111453, -7132}, {-65773, 105473, -7576}, {-63408, 107549, -7256}, {-59125, 104467, -8423}, {-61842, 109957, -7128},
+};
+constexpr BattleGround::Point kSolitudeGoals[] = {
+    {-65107, 104377, -8410}, {-63409, 106410, -8390}, {-56545, 104343, -8703}, {-57185, 107387, -8598}, {-60661, 110447, -7272}, {-58042, 110469, -7134},
+    {-60339, 108064, -7933}, {-61891, 108002, -7936},
+};
+constexpr BattleGround::Person kSolitudePeople[] = {
+    {0x198B2, {-62511, 107565, -7936}, false}, // Jawanan
+    {0x198B1, {-62511, 107565, -7936}, false}, // Fihada
+    {0x198B4, {-56145, 104964, -8527}, false}, // Octieve San
+    {0x198B3, {-56145, 104964, -8527}, false}, // Evette San
+    {0x1A638, {-54500, 103167, -9007}, false}, // Melaran
+    {0x198A9, {-54500, 103167, -9007}, false}, // Erikur
+    {0x198B5, {-54500, 103167, -9007}, false}, // Gisli
+    {0x198BF, {-53396, 103343, -8843}, false}, // Bryling
+    {0x198C0, {-53396, 103343, -8843}, false}, // Irnskar Ironhand
+    {0x198DC, {-58725, 110622, -7936}, false}, // Dervenin
+    {0x198A5, {-58725, 110622, -7936}, false}, // Rorlund
+    {0x198A7, {-58725, 110622, -7936}, false}, // Silana Petreia
+    {0x198A6, {-58725, 110622, -7936}, false}, // Freir
+    {0x1F14D, {-54534, 104742, -8602}, false}, // Ataf
+    {0x198D0, {-54534, 104742, -8602}, false}, // Aia Arria
+    {0x198CD, {-54534, 104742, -8602}, false}, // Inge Six Fingers
+    {0x198CC, {-54534, 104742, -8602}, false}, // Pantea Ateia
+    {0x198CE, {-54534, 104742, -8602}, false}, // Giraud Gemane
+    {0x1027DB, {-54534, 104742, -8602}, false}, // Bendt
+    {0x198CF, {-54534, 104742, -8602}, false}, // Jorn
+    {0x198CB, {-54534, 104742, -8602}, false}, // Viarmo
+    {0x198D1, {-54534, 104742, -8602}, false}, // Illdi
+    {0x1A636, {-56659, 105274, -8601}, true}, // Svari
+    {0x1A637, {-56659, 105274, -8601}, false}, // Greta
+    {0x198D4, {-56659, 105274, -8601}, false}, // Addvar
+    {0x198BD, {-64541, 105535, -8387}, false}, // Noster Eagle-Eye
+    {0x198A3, {-64541, 105535, -8387}, false}, // Sorex Vinius
+    {0x198A0, {-64541, 105535, -8387}, false}, // Corpulus Vinius
+    {0x198B7, {-64541, 105535, -8387}, false}, // Gulum-Ei
+    {0x198A4, {-64541, 105535, -8387}, true}, // Minette Vinius
+    {0x198A2, {-64541, 105535, -8387}, false}, // Lisette
+    {0xB9988, {-64541, 105535, -8387}, false}, // Belrand
+    {0x198B0, {-55892, 104225, -8739}, false}, // Ahtar
+    {0x198AF, {-55892, 104225, -8739}, false}, // Jala
+    {0x198AC, {-63759, 104651, -8366}, false}, // Taarie
+    {0x198AD, {-63759, 104651, -8366}, false}, // Endarie
+    {0x198D8, {-62959, 105619, -8402}, false}, // Beirand
+    {0x198C9, {-62959, 105619, -8402}, false}, // Sayma
+    {0x198CA, {-62959, 105619, -8402}, true}, // Kayd
+    {0x198C4, {-61780, 107035, -7921}, false}, // Heimvar
+    {0x198B6, {-57092, 107486, -8601}, false}, // Vittoria Vici
+    {0xD6AD9, {-57092, 107486, -8601}, false}, // Aquillius Aeresius
+    {0x198B9, {-63409, 106410, -8390}, false}, // Jaree-Ra
+    {0x198D3, {-63409, 106410, -8390}, false}, // Vivienne Onis
+    {0x198D2, {-63409, 106410, -8390}, false}, // Angeline Morrard
+};
+constexpr uint32_t kSolitudeJarls[] = {0x198C1, 0x198BF, 0x198A9};
+constexpr uint32_t kSolitudeGarrisons[] = {0x2E1AE, 0x7E14E, 0x7E14C, 0x7E14F};
+constexpr uint32_t kSolitudeGuards[] = {
+    0x2A2C4, 0x2A308, 0x2A309, 0x2E1B4, 0x2E1B5, 0x2E1B6, 0x2E1BA, 0x2E1BB, 0x2E1BC, 0x2E1D1, 0x2E1D2, 0x2E1D3, 0x2E1DE, 0x2E1DF, 0x2E1E0, 0x2E1EB, 0x2E1EC, 0x74DF1,
+    0x74DF2, 0x99D1E, 0xC5885, 0xC5886, 0xE8264, 0xE8265, 0xE8266, 0xE8267, 0xFF11F, 0x10C06C, 0x10C06D,
+};
+
+// Markarth
+constexpr BattleGround::Point kMarkarthFields[] = {
+    {-164348, 5465, -4502}, {-166187, -1024, -4214}, {-163925, 1882, -4446}, {-165760, 917, -4448}, {-164582, 3656, -4551}, {-165248, 2223, -4525},
+};
+constexpr BattleGround::Box kMarkarthFieldWays[] = {
+    {-43, 1, -41, 1}, {-43, -1, -41, 1}, {-43, 0, -41, 1}, {-43, 0, -41, 1}, {-43, 0, -41, 1}, {-43, 0, -41, 1},
+};
+static_assert(std::size(kMarkarthFieldWays) == std::size(kMarkarthFields));
+constexpr BattleGround::Point kMarkarthWalls[] = {
+    {-174071, 44, -3841}, {-176929, 6727, -1940}, {-175783, 3065, -3312}, {-172687, 2767, -3846}, {-177588, 580, -2197}, {-174618, 7421, -1940},
+};
+constexpr BattleGround::Point kMarkarthYard[] = {
+    {-173222, 5487, -3342}, {-172862, 4861, -2978}, {-172819, 5202, -2953}, {-171937, 5598, -3727}, {-170855, 5392, -4006}, {-171820, 8076, -3549},
+};
+constexpr BattleGround::Point kMarkarthPosts[] = {
+    {-173620, 5604, -3367}, {-177632, 655, -2222}, {-178412, 5512, -2158}, {-174071, 44, -3841}, {-176024, 3459, -3059}, {-172687, 2767, -3846},
+    {-175721, 6705, -1940}, {-178761, 2975, -2181}, {-174709, 4637, -1818}, {-175905, 1424, -3248}, {-176598, 5399, -3028}, {-174238, 7338, -3023},
+    {-174633, 2783, -4102}, {-177344, 2223, -3527}, {-177519, 4011, -2653}, {-177268, 6578, -1940}, {-173955, 4031, -3559}, {-175116, 5811, -3324},
+    {-174476, 1435, -3612}, {-179106, 4343, -2178}, {-176352, 4380, -2274}, {-173213, 1757, -3458}, {-176950, 1593, -2522}, {-177376, 2834, -2486},
+};
+constexpr BattleGround::Point kMarkarthGoals[] = {
+    {-173620, 5604, -3367}, {-174733, 3663, -3980}, {-174919, 7479, -1891}, {-174162, 91, -3812}, {-175890, 4773, -2725}, {-177067, 6466, -2743},
+    {-177654, 577, -2197}, {-178431, 3592, -2182},
+};
+constexpr BattleGround::Person kMarkarthPeople[] = {
+    {0x198F5, {-175648, 7009, -1913}, false}, // Nepos the Nose
+    {0x1F31B, {-175648, 7009, -1913}, false}, // Uaile
+    {0xD671B, {-175648, 7009, -1913}, false}, // Tynan
+    {0xD671A, {-175648, 7009, -1913}, false}, // Morven
+    {0x198F4, {-174899, 6382, -2786}, false}, // Ogmund
+    {0x263CD, {-176861, 4513, -1767}, false}, // Senna
+    {0x1E766, {-176861, 4513, -1767}, false}, // Hamal
+    {0x19902, {-176861, 4513, -1767}, false}, // Anwen
+    {0x19901, {-176861, 4513, -1767}, false}, // Orla
+    {0x1F306, {-175947, 6501, -2732}, true}, // Adara
+    {0x198F1, {-175947, 6501, -2732}, false}, // Endon
+    {0x198F2, {-175947, 6501, -2732}, false}, // Kerah
+    {0xD6702, {-174733, 3663, -3980}, false}, // Cairine
+    {0x198FB, {-174733, 3663, -3980}, false}, // Hathrasil
+    {0x1F325, {-174733, 3663, -3980}, false}, // Degaine
+    {0x9C8AB, {-174733, 3663, -3980}, false}, // Weylin
+    {0x198FD, {-174733, 3663, -3980}, false}, // Eltrys
+    {0x198FA, {-174733, 3663, -3980}, false}, // Cosnach
+    {0x198FC, {-174733, 3663, -3980}, false}, // Omluag
+    {0xD6704, {-174733, 3663, -3980}, false}, // Garvey
+    {0x198ED, {-174550, 4992, -3319}, false}, // Frabbi
+    {0x198EC, {-174550, 4992, -3319}, false}, // Kleppr
+    {0x9C8A9, {-174550, 4992, -3319}, false}, // Margret
+    {0x198EE, {-174550, 4992, -3319}, true}, // Hroki
+    {0xB9984, {-174550, 4992, -3319}, false}, // Vorstag
+    {0x284AD, {-174550, 4992, -3319}, false}, // Hogni Red-Arm
+    {0x198EF, {-174550, 4992, -3319}, false}, // Hreinn
+    {0x198FF, {-173213, 1757, -3458}, false}, // Mulush gro-Shugurz
+    {0x198EB, {-174656, 6017, -3296}, false}, // Imedhnain
+    {0x198EA, {-174656, 6017, -3296}, false}, // Lisbet
+    {0x198F8, {-176248, 904, -3001}, false}, // Muiri
+    {0x198F7, {-176248, 904, -3001}, false}, // Bothela
+    {0x198E6, {-177067, 6466, -2743}, false}, // Thonar Silver-Blood
+    {0x198E4, {-177067, 6466, -2743}, false}, // Reburrus Quintilius
+    {0x198E5, {-177067, 6466, -2743}, false}, // Yngvar the Singer
+    {0x198E3, {-177067, 6466, -2743}, false}, // Thongvor Silver-Blood
+    {0x198E9, {-177067, 6466, -2743}, false}, // Nana Ildene
+    {0x198E7, {-177067, 6466, -2743}, false}, // Betrid Silver-Blood
+    {0xD673D, {-177067, 6466, -2743}, false}, // Donnel
+    {0x198FE, {-177067, 6466, -2743}, false}, // Rhiada
+    {0x19909, {-178911, 3396, -2181}, false}, // Aicantar
+};
+constexpr uint32_t kMarkarthJarls[] = {0x19903, 0x198E3};
+constexpr uint32_t kMarkarthGarrisons[] = {0x36F9F, 0x96A42, 0x36F9E, 0x96A41};
+constexpr uint32_t kMarkarthGuards[] = {
+    0x35F5D, 0x35F65, 0x36064, 0x36117, 0x36F33, 0x36F34, 0x36F36, 0x36F39, 0x36F3A, 0x36F3B, 0x36F3C, 0x36F3E, 0x36F3F, 0x36F41, 0x36F42, 0x36F45, 0x36F46, 0x36F49,
+    0x36F4A, 0x36F4C, 0x36F4D, 0x36F4E, 0x36F4F, 0x36F51, 0x36F52, 0x4733F, 0x558F9, 0x558FA, 0x76C34, 0x87115, 0x9C9DC, 0x9CA28, 0x9CA29, 0xCD12C, 0xCD12D,
+};
+
+// Riften
+constexpr BattleGround::Point kRiftenFields[] = {
+    {183679, -100256, 10197}, {164395, -86187, 11346}, {165095, -105169, 10977}, {179244, -86367, 10867}, {165163, -95659, 10208}, {184107, -92501, 10408},
+    {172693, -103659, 11440}, {171904, -86192, 10077}, {166464, -100416, 10432}, {166165, -90752, 10821}, {180013, -90937, 10620}, {181406, -95923, 10763},
+    {169344, -106240, 11085}, {179676, -100617, 10880}, {168107, -87348, 11197}, {182955, -87083, 11455}, {175380, -87605, 10556}, {169069, -102756, 10985},
+    {184149, -97131, 10032}, {164117, -98521, 10157},
+};
+constexpr BattleGround::Box kRiftenFieldWays[] = {
+    {42, -25, 44, -23}, {40, -23, 42, -22}, {40, -26, 42, -23}, {42, -23, 43, -22}, {40, -24, 42, -23}, {42, -23, 44, -23}, {41, -26, 42, -23}, {41, -23, 42, -22},
+    {40, -25, 42, -23}, {40, -23, 42, -23}, {42, -23, 43, -23}, {42, -24, 44, -23}, {41, -26, 42, -23}, {42, -25, 43, -23}, {41, -23, 42, -22}, {42, -23, 44, -22},
+    {42, -23, 42, -22}, {41, -26, 42, -23}, {42, -24, 44, -23}, {40, -25, 42, -23},
+};
+static_assert(std::size(kRiftenFieldWays) == std::size(kRiftenFields));
+constexpr BattleGround::Point kRiftenWalls[] = {
+    {177647, -96842, 11132}, {172340, -96198, 11131}, {176712, -99902, 11205}, {174852, -97425, 10693}, {176458, -94436, 11144}, {175123, -102025, 11593},
+};
+constexpr BattleGround::Point kRiftenYard[] = {
+    {174266, -92195, 11137}, {173937, -91308, 11100}, {174507, -90667, 10988}, {175501, -92089, 11223}, {172707, -89595, 10772}, {177981, -90687, 10859},
+};
+constexpr BattleGround::Point kRiftenPosts[] = {
+    {174330, -92824, 11128}, {175123, -102025, 11593}, {177669, -97119, 11130}, {172657, -97855, 10688}, {175468, -99162, 11208}, {172292, -94854, 10688},
+    {174811, -96120, 11138}, {172845, -100421, 11496}, {176529, -94305, 11142}, {177263, -99136, 11204}, {175929, -97488, 11125}, {174036, -94519, 11158},
+    {173136, -96282, 11131}, {173856, -98923, 11121}, {174463, -100483, 11496}, {176667, -95884, 11140}, {174173, -97505, 10688}, {175822, -92820, 11143},
+    {172406, -99232, 11137}, {175177, -94021, 11392}, {175589, -95215, 11392}, {175856, -100315, 11223}, {172154, -96786, 11128}, {173760, -95462, 10690},
+};
+constexpr BattleGround::Point kRiftenGoals[] = {
+    {174330, -92824, 11128}, {174935, -93165, 11141}, {174756, -96011, 11138}, {172167, -96066, 11136}, {172295, -98830, 11125}, {175384, -99017, 11203},
+    {174425, -101608, 11492}, {173599, -100004, 11476},
+};
+constexpr BattleGround::Person kRiftenPeople[] = {
+    {0x19DDB, {173465, -93814, 11120}, false}, // Svana Far-Shield
+    {0x19DDD, {173465, -93814, 11120}, false}, // Ungrien
+    {0x4E0B3, {173465, -93814, 11120}, false}, // Grelka
+    {0x19DDC, {173465, -93814, 11120}, false}, // Brand-Shei
+    {0x19DDA, {173465, -93814, 11120}, false}, // Haelga
+    {0x19DE0, {173465, -93814, 11120}, false}, // Niluva Hlaalu
+    {0x19DDF, {173465, -93814, 11120}, false}, // Wujeeta
+    {0x19DDE, {173465, -93814, 11120}, false}, // Tythis Ulen
+    {0x19DCD, {174734, -94830, 11134}, false}, // Asgeir Snow-Shod
+    {0x19DCC, {174734, -94830, 11134}, false}, // Nura Snow-Shod
+    {0x19DCB, {174734, -94830, 11134}, false}, // Vulwulf Snow-Shod
+    {0x19E14, {175085, -96664, 10696}, false}, // Marise Aravel
+    {0x19DC9, {173359, -95208, 11136}, false}, // Talen-Jei
+    {0x19DC8, {173359, -95208, 11136}, false}, // Keerava
+    {0x19DCA, {173359, -95208, 11136}, false}, // Louis Letrush
+    {0xB9986, {173359, -95208, 11136}, false}, // Marcurio
+    {0x19DE1, {173138, -98719, 10693}, false}, // Romlyn Dreth
+    {0x19DD8, {174935, -93165, 11141}, false}, // Nivenor
+    {0x19DD7, {174935, -93165, 11141}, false}, // Bolli
+    {0x19DD6, {176319, -97049, 11389}, false}, // Dinya Balu
+    {0x19DD5, {176319, -97049, 11389}, false}, // Maramal
+    {0x585FC, {176319, -97049, 11389}, false}, // Briehl
+    {0x19DFC, {172429, -95017, 10693}, false}, // Hafjorg
+    {0x19DFB, {172429, -95017, 10693}, false}, // Elgrim
+    {0x19DD4, {174789, -98197, 11136}, false}, // Ingun Black-Briar
+    {0x19DD2, {174789, -98197, 11136}, false}, // Hemming Black-Briar
+    {0x19DD1, {174789, -98197, 11136}, false}, // Maven Black-Briar
+    {0x19DCF, {172277, -95472, 11136}, false}, // Drifa
+    {0x19DD0, {172277, -95472, 11136}, false}, // Bersi Honey-Hand
+    {0x19DF8, {174805, -93655, 11139}, false}, // Aerin
+    {0x19DF7, {174805, -93655, 11139}, false}, // Mjoll the Lioness
+    {0x19DF3, {172561, -97518, 11136}, false}, // Asbjorn Fire-Tamer
+    {0x19DF1, {172561, -97518, 11136}, false}, // Balimund
+    {0x19DCE, {172167, -96066, 11136}, false}, // Indaryn
+    {0x19DE9, {172295, -98830, 11125}, true}, // Hroar
+    {0x19DE8, {172295, -98830, 11125}, true}, // Runa Fair-Shield
+    {0x19DE7, {172295, -98830, 11125}, true}, // Samuel
+    {0x19DE6, {172295, -98830, 11125}, true}, // Francois Beaufort
+    {0x19DE4, {172295, -98830, 11125}, false}, // Grelod the Kind
+    {0x19DE5, {172295, -98830, 11125}, false}, // Constance Michel
+    {0x19DE3, {175074, -97329, 10696}, false}, // Valindor
+};
+constexpr uint32_t kRiftenJarls[] = {0x19DEA, 0x19DD1};
+constexpr uint32_t kRiftenGarrisons[] = {0x45812, 0x96A44, 0x45811, 0x96A45};
+constexpr uint32_t kRiftenGuards[] = {
+    0x4581B, 0x4581D, 0x45822, 0x45823, 0x45827, 0x45829, 0x4582A, 0x4582C, 0x4582D, 0x4582E, 0x45839, 0x4583A, 0x4583C, 0x4583D, 0x4583F, 0x45840, 0x45841, 0x4584B,
+    0x4584C, 0x4584D, 0x4584E, 0x4584F, 0x45851, 0xA8C9C, 0xBA2A9, 0xBA2AB, 0xF1AA4, 0xF5358, 0x10DE2A, 0x10DE2B, 0x10DE2E, 0x10DE31,
+};
+
+// Falkreath
+constexpr BattleGround::Point kFalkreathFields[] = {
+    {-35447, -78182, -1559}, {-40413, -92645, -2504}, {-22645, -83525, -1412}, {-39829, -84629, -3548}, {-40422, -79243, -3181}, {-38341, -88638, -2932},
+    {-36198, -92445, -2593}, {-37120, -81664, -1772}, {-24381, -81197, -1576}, {-40922, -89880, -3400}, {-40614, -87212, -3781}, {-38148, -78074, -2402},
+    {-33323, -79275, -2389}, {-38336, -91326, -3163}, {-39317, -81109, -2556}, {-38274, -83087, -3130}, {-35456, -80341, -2137}, {-38592, -86548, -3322},
+    {-37099, -79488, -1985}, {-38177, -84796, -3311},
+};
+constexpr BattleGround::Box kFalkreathFieldWays[] = {
+    {-9, -22, -8, -20}, {-10, -23, -8, -22}, {-8, -22, -6, -21}, {-10, -22, -8, -21}, {-10, -22, -8, -20}, {-10, -22, -8, -22}, {-9, -23, -8, -22},
+    {-10, -22, -8, -20}, {-8, -22, -6, -20}, {-10, -23, -8, -22}, {-10, -22, -8, -22}, {-10, -22, -8, -20}, {-9, -22, -8, -20}, {-10, -23, -8, -22},
+    {-10, -22, -8, -20}, {-10, -22, -8, -21}, {-9, -22, -8, -20}, {-10, -22, -8, -22}, {-10, -22, -8, -20}, {-10, -22, -8, -21},
+};
+static_assert(std::size(kFalkreathFieldWays) == std::size(kFalkreathFields));
+constexpr BattleGround::Point kFalkreathWalls[] = {
+    {-30893, -83807, -3140}, {-26463, -88259, -2872}, {-32544, -86083, -3164}, {-29143, -85289, -3136}, {-28440, -89408, -2928}, {-27617, -86596, -3032},
+};
+constexpr BattleGround::Point kFalkreathYard[] = {
+    {-32539, -88589, -3138}, {-32938, -89051, -3102}, {-34619, -89656, -3010}, {-35000, -89900, -2976}, {-35726, -90921, -2842}, {-36933, -91635, -2925},
+};
+constexpr BattleGround::Point kFalkreathPosts[] = {
+    {-32028, -88541, -3107}, {-26429, -88027, -2886}, {-30124, -83784, -3125}, {-29144, -89214, -3004}, {-32252, -85613, -3132}, {-29949, -86775, -3070},
+    {-33481, -89980, -2705}, {-33630, -87377, -3184}, {-28012, -86544, -3058}, {-29143, -85289, -3136}, {-30745, -89502, -3014}, {-28022, -88101, -2791},
+    {-31465, -87035, -3168}, {-31475, -84309, -3174}, {-30284, -88174, -3025}, {-30849, -85776, -3103}, {-27642, -89352, -2918}, {-32265, -89773, -2968},
+    {-33261, -88697, -3105}, {-29171, -87706, -3039}, {-32585, -86679, -3172}, {-27239, -87233, -2985}, {-31236, -88053, -3148}, {-26852, -88860, -2896},
+};
+constexpr BattleGround::Point kFalkreathGoals[] = {
+    {-32096, -88583, -3102}, {-32203, -87639, -3092}, {-32316, -89011, -2887}, {-30875, -88328, -3025}, {-30509, -85211, -3106}, {-31151, -86558, -3121},
+    {-27894, -88035, -3020}, {-29882, -87594, -3049},
+};
+constexpr BattleGround::Person kFalkreathPeople[] = {
+    {0x1981F, {-32297, -89057, -3111}, false}, // Bolund
+    {0x1981E, {-32297, -89057, -3111}, false}, // Solaf
+    {0x1981C, {-30509, -85211, -3106}, false}, // Tekla
+    {0x1981B, {-30509, -85211, -3106}, false}, // Dengeir of Stuhn
+    {0x4E5EA, {-30509, -85211, -3106}, false}, // Thadgeir
+    {0x3A19B, {-28777, -88348, -3029}, false}, // Zaria
+    {0x3A198, {-32203, -87639, -3092}, false}, // Valga Vinicia
+    {0x72667, {-32203, -87639, -3092}, false}, // Delacourt
+    {0x3A199, {-32203, -87639, -3092}, false}, // Narri
+    {0x1981A, {-31151, -86558, -3121}, false}, // Mathies
+    {0x19819, {-31151, -86558, -3121}, false}, // Indara Caerellia
+    {0x3A19F, {-30875, -88328, -3025}, false}, // Lod
+};
+constexpr uint32_t kFalkreathJarls[] = {0x19822, 0x1981B};
+constexpr uint32_t kFalkreathGarrisons[] = {0x55648, 0, 0x55647, 0};
+constexpr uint32_t kFalkreathGuards[] = {
+    0x55649, 0x5564A, 0x5564B, 0x5564D, 0x5564E, 0x5564F, 0x55650, 0x55651, 0x105CA6, 0x105CA7, 0x105CA8,
+};
+
+// Morthal
+constexpr BattleGround::Point kMorthalFields[] = {
+    {-47143, 61531, -12515}, {-28704, 73352, -12764}, {-30434, 55223, -12562}, {-41763, 73556, -13746}, {-29585, 64279, -13766}, {-48917, 69504, -13709},
+    {-35285, 73216, -13523}, {-35589, 57328, -12348}, {-46568, 73692, -13997}, {-30347, 68997, -13807}, {-31247, 59977, -12771}, {-46190, 65904, -14030},
+    {-44841, 70006, -13867}, {-48768, 58432, -12272}, {-31957, 72085, -13680}, {-49067, 64256, -13760}, {-38588, 73619, -13475}, {-28885, 57930, -12664},
+    {-32587, 57085, -12618}, {-28924, 61402, -13346},
+};
+constexpr BattleGround::Box kMorthalFieldWays[] = {
+    {-12, 15, -10, 16}, {-10, 15, -8, 17}, {-10, 13, -8, 15}, {-11, 15, -10, 17}, {-10, 15, -8, 15}, {-12, 15, -10, 16}, {-10, 15, -9, 17}, {-10, 13, -9, 15},
+    {-12, 15, -10, 17}, {-10, 15, -8, 16}, {-10, 14, -8, 15}, {-12, 15, -10, 16}, {-11, 15, -10, 17}, {-12, 13, -9, 15}, {-10, 15, -8, 17}, {-12, 15, -10, 16},
+    {-10, 15, -10, 17}, {-10, 13, -8, 15}, {-10, 13, -8, 15}, {-10, 14, -8, 15},
+};
+static_assert(std::size(kMorthalFieldWays) == std::size(kMorthalFields));
+constexpr BattleGround::Point kMorthalWalls[] = {
+    {-34560, 67072, -13899}, {-38891, 67691, -13929}, {-34155, 63317, -13304}, {-41449, 65836, -13869}, {-36501, 65216, -14072}, {-39327, 65489, -13943},
+};
+constexpr BattleGround::Point kMorthalYard[] = {
+    {-36971, 61850, -13778}, {-35917, 61504, -13588}, {-35949, 61308, -13587}, {-35307, 60587, -13207}, {-35115, 59652, -12843}, {-34507, 58032, -12546},
+};
+constexpr BattleGround::Point kMorthalPosts[] = {
+    {-37497, 62531, -13927}, {-34560, 67072, -13899}, {-41067, 66581, -13817}, {-34155, 63317, -13304}, {-37753, 66005, -14000}, {-39930, 64065, -13943},
+    {-35648, 64917, -13960}, {-38955, 67648, -13921}, {-35733, 62123, -13347}, {-38101, 64171, -13917}, {-39556, 65754, -13871}, {-36233, 66609, -14079},
+    {-34145, 65269, -13912}, {-36297, 63529, -13810}, {-38930, 61999, -13836}, {-37397, 67435, -14008}, {-41105, 64782, -13924}, {-36992, 64875, -13988},
+    {-35148, 63399, -13871}, {-39930, 66820, -13849}, {-38483, 63055, -13893}, {-39054, 64776, -13944}, {-34434, 64221, -13872}, {-36971, 61655, -13750},
+};
+constexpr BattleGround::Point kMorthalGoals[] = {
+    {-37497, 62531, -13927}, {-36909, 63124, -13810}, {-35391, 64152, -13812}, {-35457, 65885, -13913}, {-40034, 65497, -13802}, {-38285, 66320, -13808},
+    {-37943, 64957, -13905}, {-38499, 63269, -13905},
+};
+constexpr BattleGround::Person kMorthalPeople[] = {
+    {0x1AA5F, {-35457, 65885, -13913}, true}, // Agni
+    {0x1AA5E, {-35457, 65885, -13913}, false}, // Falion
+    {0x1AA6B, {-38285, 66320, -13808}, false}, // Thonnir
+    {0x1AA6C, {-38285, 66320, -13808}, true}, // Virkmund
+    {0x1AA65, {-36838, 63103, -13810}, false}, // Benor
+    {0x1AA5D, {-35391, 64152, -13812}, false}, // Hroggar
+    {0x1AA62, {-40034, 65497, -13802}, false}, // Jonna
+    {0x1AA64, {-40034, 65497, -13802}, false}, // Lurbuk
+    {0x1AA61, {-39959, 70669, -13801}, false}, // Lami
+    {0x1AA60, {-39959, 70669, -13801}, false}, // Jorgen
+};
+constexpr uint32_t kMorthalJarls[] = {0x1AA66, 0x1AA57};
+constexpr uint32_t kMorthalGarrisons[] = {0x2C81D, 0, 0x2C81E, 0};
+constexpr uint32_t kMorthalGuards[] = {
+    0x2C822, 0x2C823, 0x2C824, 0x2C82A, 0x2C82B, 0x2C82C, 0x2C82D, 0x2C82E, 0x2C830,
+};
+
+// Dawnstar
+constexpr BattleGround::Point kDawnstarFields[] = {
+    {24873, 94421, -12389}, {38924, 114613, -14051}, {20821, 112149, -13792}, {20608, 102785, -13024}, {29760, 114368, -13976}, {38677, 107214, -12043},
+    {23416, 107697, -13218}, {20523, 97749, -12909}, {35755, 111360, -12109}, {24983, 114517, -14065}, {24957, 99194, -13077}, {40043, 110805, -13451},
+    {33749, 114475, -13629}, {25557, 110805, -14101}, {27463, 97116, -12638}, {20608, 108758, -13647}, {22485, 105003, -12559}, {23381, 96811, -12912},
+    {23125, 101483, -12861}, {27264, 113024, -14432},
+};
+constexpr BattleGround::Box kDawnstarFieldWays[] = {
+    {5, 23, 6, 25}, {6, 25, 9, 27}, {5, 25, 7, 27}, {5, 25, 6, 25}, {6, 25, 7, 27}, {6, 25, 9, 26}, {5, 25, 6, 26}, {5, 23, 6, 25}, {6, 25, 8, 27}, {6, 25, 7, 27},
+    {6, 24, 6, 25}, {6, 25, 9, 27}, {6, 25, 8, 27}, {6, 25, 7, 27}, {6, 23, 6, 25}, {5, 25, 6, 26}, {5, 25, 6, 25}, {5, 23, 6, 25}, {5, 24, 6, 25}, {6, 25, 7, 27},
+};
+static_assert(std::size(kDawnstarFieldWays) == std::size(kDawnstarFields));
+constexpr BattleGround::Point kDawnstarWalls[] = {
+    {32085, 108757, -13579}, {35989, 105941, -13236}, {26922, 107984, -13903}, {29742, 100675, -13172}, {31063, 105378, -14032}, {33472, 106581, -13552},
+};
+constexpr BattleGround::Point kDawnstarYard[] = {
+    {27861, 103765, -13628}, {27392, 103253, -13410}, {26795, 102635, -13283}, {26432, 102272, -13280}, {26127, 100607, -13239}, {25709, 99824, -13175},
+};
+constexpr BattleGround::Point kDawnstarPosts[] = {
+    {28267, 103979, -13752}, {36139, 105472, -13146}, {31445, 108736, -13704}, {32158, 100754, -13074}, {26922, 107984, -13903}, {31894, 104988, -13853},
+    {28788, 100812, -13135}, {34219, 103016, -13202}, {33780, 107072, -13382}, {29122, 106720, -14153}, {30552, 102875, -13435}, {26776, 105911, -13524},
+    {34180, 104964, -13478}, {29975, 105032, -13922}, {31251, 106876, -13988}, {32358, 102568, -13260}, {27962, 102324, -13296}, {30525, 101080, -13233},
+    {35520, 103787, -13134}, {33013, 104043, -13626}, {28360, 105512, -13891}, {35157, 106617, -13350}, {32576, 107776, -13759}, {32605, 106224, -13772},
+};
+constexpr BattleGround::Point kDawnstarGoals[] = {
+    {28267, 103765, -13727}, {29768, 104127, -13771}, {27645, 106680, -13788}, {33095, 104978, -13695}, {31283, 101946, -13033}, {31073, 107984, -13769},
+    {35520, 103787, -13134}, {32734, 102886, -13259},
+};
+constexpr BattleGround::Person kDawnstarPeople[] = {
+    {0x1A6B6, {31933, 107330, -13803}, false}, // Beitild
+    {0x24280, {29337, 102117, -13209}, false}, // Erandur
+    {0x1A6C8, {29337, 102117, -13209}, false}, // Thoring
+    {0x1A6C7, {29337, 102117, -13209}, false}, // Karita
+    {0x87750, {29337, 102117, -13209}, false}, // Abelone
+    {0x1A6C5, {27645, 106680, -13788}, false}, // Fruki
+    {0x1A6BF, {29768, 104127, -13771}, false}, // Seren
+    {0x1A6BE, {29768, 104127, -13771}, false}, // Rustleif
+    {0x1A6BD, {31606, 104333, -13787}, false}, // Leigelf
+    {0x1A6BC, {35627, 103584, -13139}, false}, // Karl
+    {0x876DD, {35627, 103584, -13139}, false}, // Bodil
+    {0x876DB, {35627, 103584, -13139}, false}, // Gjak
+    {0x1A6BB, {35091, 105217, -13247}, false}, // Irgnir
+    {0x1A6C6, {27349, 105216, -13787}, false}, // Lond
+    {0x877B3, {27349, 105216, -13787}, false}, // Borgny
+    {0x877B0, {27349, 105216, -13787}, false}, // Edith
+    {0x1A6B5, {32881, 105987, -13772}, false}, // Frida
+    {0x1A6BA, {33095, 104978, -13695}, false}, // Horik Halfhand
+    {0x1A6B8, {33095, 104978, -13695}, false}, // Brina Merilis
+};
+constexpr uint32_t kDawnstarJarls[] = {0x1A6C0, 0x1A6B8};
+constexpr uint32_t kDawnstarGarrisons[] = {0x2C77C, 0, 0x2C77B, 0};
+constexpr uint32_t kDawnstarGuards[] = {
+    0x2C77D, 0x2C790, 0x2D2DB, 0x2D4C4, 0x2D4CB, 0x2D4CC, 0x2D4CD, 0x87696, 0x87697, 0xE9348,
+};
+
+// Winterhold
+constexpr BattleGround::Point kWinterholdFields[] = {
+    {117021, 97985, -10120}, {100864, 94997, -8497}, {113515, 95509, -7979}, {117376, 94464, -8718}, {117525, 101589, -9752}, {115540, 96702, -8594},
+    {115328, 94571, -8037}, {118123, 99691, -9992}, {116885, 95957, -8642}, {102037, 94336, -8009}, {116793, 99403, -9650}, {116181, 97856, -8597},
+};
+constexpr BattleGround::Box kWinterholdFieldWays[] = {
+    {26, 23, 28, 24}, {24, 23, 26, 24}, {26, 23, 27, 24}, {26, 23, 28, 24}, {26, 24, 28, 24}, {26, 23, 28, 24}, {26, 23, 28, 24}, {26, 24, 28, 24}, {26, 23, 28, 24},
+    {24, 23, 26, 24}, {26, 24, 28, 24}, {26, 23, 28, 24},
+};
+static_assert(std::size(kWinterholdFieldWays) == std::size(kWinterholdFields));
+constexpr BattleGround::Point kWinterholdWalls[] = {
+    {108384, 105435, -8731}, {107371, 102572, -9023}, {110060, 103580, -8957}, {111685, 101825, -9038}, {107914, 100888, -8909}, {107723, 104064, -8967},
+};
+constexpr BattleGround::Point kWinterholdYard[] = {
+    {111125, 98917, -8867}, {111082, 98661, -8790}, {111560, 98325, -8661}, {111925, 97705, -8445}, {113084, 96301, -8199}, {113515, 95509, -7979},
+};
+constexpr BattleGround::Point kWinterholdPosts[] = {
+    {110535, 99886, -9032}, {108587, 105429, -8781}, {107516, 101969, -9020}, {110873, 102977, -9032}, {109430, 101533, -9021}, {108806, 103505, -9018},
+    {111701, 101440, -9023}, {110091, 104649, -8909}, {108154, 100806, -8954}, {107605, 104597, -8971}, {109760, 102656, -9027}, {107657, 103375, -9000},
+    {110450, 101066, -9015}, {108528, 102479, -8783}, {109601, 100380, -9031}, {109112, 104471, -8997}, {109940, 103679, -8957}, {111279, 100584, -9004},
+    {111448, 102305, -9036}, {108317, 101701, -9006}, {109665, 99602, -9031}, {110105, 101886, -8955}, {109119, 102200, -9030}, {107896, 102620, -9000},
+};
+constexpr BattleGround::Point kWinterholdGoals[] = {
+    {110535, 99616, -9032}, {110925, 100206, -9018}, {111388, 102609, -9021}, {110064, 104758, -8899}, {108748, 104027, -8992}, {108154, 100806, -8954},
+    {108582, 102978, -9015}, {110023, 100959, -9013},
+};
+constexpr BattleGround::Person kWinterholdPeople[] = {
+    {0x1C191, {108748, 104027, -8992}, false}, // Thonjolf
+    {0x1C190, {108748, 104027, -8992}, false}, // Kraldar
+    {0x1C18B, {107741, 102676, -8731}, false}, // Ranmir
+    {0x1C18C, {107741, 102676, -8731}, false}, // Birna
+    {0x1E7D6, {110815, 100995, -8967}, false}, // Nelacar
+    {0x1C18E, {110815, 100995, -8967}, false}, // Haran
+    {0x1C18D, {110815, 100995, -8967}, false}, // Dagur
+    {0x1C18F, {110815, 100995, -8967}, true}, // Eirid
+};
+constexpr uint32_t kWinterholdJarls[] = {0x1C1B5, 0x1C190};
+constexpr uint32_t kWinterholdGarrisons[] = {0x24B39, 0, 0x24B42, 0};
+constexpr uint32_t kWinterholdGuards[] = {
+    0x24B13, 0x24B14, 0x24B15,
+};
+
 // Balgruuf, and Vignar after the Stormcloaks won the war there
 constexpr uint32_t kWhiterunJarls[] = {0x1A677, 0x1A6A1};
 constexpr uint32_t kWhiterunGarrisons[] = {0x37049, 0x7877E, 0x3704A, 0x7877F};
@@ -120,13 +592,29 @@ constexpr uint32_t kWhiterunGuards[] = {
     0x3707C, 0x3707B, 0x37070, 0x3706E, 0x3706A, 0x37058, 0x37057, 0x37056, 0x3704E, 0x3704B, 0xDC9E5, 0xDC9E4, 0x78783, 0x78782, 0x78781, 0x78780,
 };
 
+// NotifyBattle::Enemies: who has it while it's nobody's prey
+constexpr uint8_t kLegion = 0, kSons = 2, kItsOwn = 3;
+
 constexpr BattleGround kGrounds[] = {
-    {"Whiterun", 0x1A26F, {23500, -6000, -3200}, 16000.f, 0x1A6F4, kWhiterunFields, kWhiterunWalls, kWhiterunYard, kWhiterunPosts, kWhiterunGoals, {27062, 534, -1753}, {0x165A3, {-281, -285, -318}}, kWhiterunPeople, "Dragonsreach", kWhiterunJarls, {0x133C6, {-360, 159, 0}}, "the Sleeping Giant Inn in Riverwood", kWhiterunGarrisons, kWhiterunGuards, kWhiterunFieldWays},
-    {"Windhelm", 0x1691D, {134900, 33000, -12500}, 15000.f, 0x16963, kWindhelmFields, kWindhelmWalls, kWindhelmYard, kWindhelmPosts, kWindhelmGoals, {134822, 42625, -11867}, {}, {}, "the Palace of the Kings"},
+    {"Whiterun", 0x1A26F, {23500, -6000, -3200}, 16000.f, 0x1A6F4, kWhiterunFields, kWhiterunWalls, kWhiterunYard, kWhiterunPosts, kWhiterunGoals, {27062, 534, -1753}, {0x165A3, {-281, -285, -318}}, kWhiterunPeople, "Dragonsreach", kWhiterunJarls, kWhiterunGarrisons, kWhiterunGuards, kWhiterunFieldWays, 105, kItsOwn},
+    {"Windhelm", 0x1691D, {134900, 33000, -12500}, 15000.f, 0x16963, kWindhelmFields, kWindhelmWalls, kWindhelmYard, kWindhelmPosts, kWindhelmGoals, {134822, 42625, -11867}, {0x1677C, {-2588, -1781, 55}}, kWindhelmPeople, "the Palace of the Kings", kWindhelmJarls, kWindhelmGarrisons, kWindhelmGuards, kWindhelmFieldWays, 75, kSons},
+    {"Solitude", 0x37EDF, {-62500, 104000, -8450}, 16000.f, 0x90E58, kSolitudeFields, kSolitudeWalls, kSolitudeYard, kSolitudePosts, kSolitudeGoals, {-61774, 108492, -7936}, {0x213A0, {-1270, 572, 0}}, kSolitudePeople, "Castle Dour", kSolitudeJarls, kSolitudeGarrisons, kSolitudeGuards, kSolitudeFieldWays, 105, kLegion},
+    {"Markarth", 0x16D71, {-173000, 4800, -3400}, 15000.f, 0x7BE92, kMarkarthFields, kMarkarthWalls, kMarkarthYard, kMarkarthPosts, kMarkarthGoals, {-178887, 3305, -2181}, {0x16DF2, {-954, 4488, 7090}}, kMarkarthPeople, "Understone Keep", kMarkarthJarls, kMarkarthGarrisons, kMarkarthGuards, kMarkarthFieldWays, 95, kLegion},
+    {"Riften", 0x16BB4, {173300, -95500, 11130}, 15000.f, 0x94DC8, kRiftenFields, kRiftenWalls, kRiftenYard, kRiftenPosts, kRiftenGoals, {173430, -99964, 11492}, {0x16BD2, {-1414, 795, 128}}, kRiftenPeople, "Mistveil Keep", kRiftenJarls, kRiftenGarrisons, kRiftenGuards, kRiftenFieldWays, 118, kSons},
+    {"Falkreath", 0x3C, {-30300, -86800, -3100}, 14000.f, 0, kFalkreathFields, kFalkreathWalls, kFalkreathYard, kFalkreathPosts, kFalkreathGoals, {-28458, -87570, -2880}, {0x13A79, {-524, -1405, 0}}, kFalkreathPeople, "the Jarl's longhouse", kFalkreathJarls, kFalkreathGarrisons, kFalkreathGuards, kFalkreathFieldWays, 25, kLegion},
+    {"Morthal", 0x3C, {-38000, 65500, -13800}, 14000.f, 0, kMorthalFields, kMorthalWalls, kMorthalYard, kMorthalPosts, kMorthalGoals, {-38612, 63424, -13812}, {0x138CC, {-89, 1297, 1}}, kMorthalPeople, "Highmoon Hall", kMorthalJarls, kMorthalGarrisons, kMorthalGuards, kMorthalFieldWays, 27, kLegion},
+    {"Dawnstar", 0x3C, {31000, 104600, -13750}, 14000.f, 0, kDawnstarFields, kDawnstarWalls, kDawnstarYard, kDawnstarPosts, kDawnstarGoals, {32851, 102741, -13230}, {0x13A80, {-71, 863, 0}}, kDawnstarPeople, "the White Hall", kDawnstarJarls, kDawnstarGarrisons, kDawnstarGuards, kDawnstarFieldWays, 44, kSons},
+    {"Winterhold", 0x3C, {109300, 102500, -9000}, 14000.f, 0, kWinterholdFields, kWinterholdWalls, kWinterholdYard, kWinterholdPosts, kWinterholdGoals, {108382, 100807, -8945}, {0x13818, {-125, 309, 0}}, kWinterholdPeople, "the Jarl's longhouse", kWinterholdJarls, kWinterholdGarrisons, kWinterholdGuards, kWinterholdFieldWays, 20, kSons},
 };
 } // namespace
 
 std::span<const BattleGround> BattleGround::All() noexcept
 {
     return kGrounds;
+}
+
+size_t BattleGround::Find(std::string_view aName) noexcept
+{
+    const auto cIsSame = [](char aA, char aB) { return std::tolower(static_cast<unsigned char>(aA)) == std::tolower(static_cast<unsigned char>(aB)); };
+    return std::find_if(std::begin(kGrounds), std::end(kGrounds), [&](const BattleGround& acGround) { return std::ranges::equal(std::string_view(acGround.cpName), aName, cIsSame); }) - std::begin(kGrounds);
 }

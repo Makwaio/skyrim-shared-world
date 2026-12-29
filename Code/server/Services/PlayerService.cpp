@@ -94,7 +94,11 @@ void PlayerService::HandleExteriorCellEnter(const PacketEvent<EnterExteriorCellR
     {
         auto entity = *pPlayer->GetCharacter();
 
-        auto cell = CellIdComponent{message.CellId, message.WorldSpaceId, message.CurrentCoords};
+        // Right behind the edge of a square the game still has everything loaded around the one before, and says so by itself once that changes
+        // (HandleGridCellShift). Who and what this player hears of goes by that, not by the square they stand in
+        const auto& cBefore = pPlayer->GetCellComponent();
+        const bool cIsStillLoaded = cBefore.WorldSpaceId == message.WorldSpaceId && GridCellCoords::IsCellInGridCell(message.CurrentCoords, cBefore.CenterCoords, false);
+        auto cell = CellIdComponent{message.CellId, message.WorldSpaceId, cIsStillLoaded ? cBefore.CenterCoords : message.CurrentCoords};
 
         if (pPlayer->GetCellComponent())
         {

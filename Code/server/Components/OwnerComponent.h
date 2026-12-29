@@ -25,6 +25,8 @@ struct OwnerComponent
     Player* pOwner;
     uint32_t OwnershipEpoch;
     Vector<const Player*> InvalidOwners{};
+    // Since when their owner has them: right after that a game may still show an old state of them
+    std::chrono::steady_clock::time_point Since{std::chrono::steady_clock::now()};
     // Business with their owner, a crime for one: nobody else gets them before that's over
     std::chrono::steady_clock::time_point CrimeSince{};
     std::chrono::steady_clock::time_point CrimeUntil{};
