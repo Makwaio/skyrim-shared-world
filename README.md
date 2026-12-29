@@ -26,7 +26,9 @@ It finds Skyrim by itself. When it's done, click **Finish**.
 
 <img src="Installer/pictures/name.png" width="400" alt="Type a name and a password, then click Play">
 
-Remember them: next time you're the same person again. Skyrim starts and puts you in the world, that takes a minute or two. The very first time it downloads some more, about 400 MB, and closes and opens once by itself.
+Remember them: next time you're the same person again. Skyrim starts and connects by itself, that takes a minute or two.
+
+**The very first time** it downloads the mods of our server, about 750 MB. Skyrim may close and open once by itself before that. A bar at the top of the screen shows how long the download takes. When it says **Update ready**, close Skyrim (hold **Alt** and press **F4**) and double click the icon on your desktop again. You need about 3 GB of free space on the disk Skyrim is on.
 
 Then you make your character. (Does the face look strange? Pick another race once, then yours again.) When you like it, press **R**, click **Ok**, type a name and press Enter. Now you're in the world with everybody.
 
@@ -53,7 +55,9 @@ This password belongs to the server. Your own name and password are the ones you
 | "We couldn't find Skyrim" | Install Skyrim Special Edition in Steam first. The old Skyrim from 2011 doesn't work. |
 | It asks for your name again | Type the same name and password as before. Capital letters in the password count. |
 | "You are NOT in the shared world" | The name or password was wrong. Close Skyrim and double click the icon again. |
-| Stuck for more than 5 minutes | Restart your PC and double click the icon again. |
+| "Update ready" | Close Skyrim and double click the icon again. |
+| "There isn't enough space on the disk" | Make about 3 GB free on the disk Skyrim is on, then double click the icon again. |
+| Nothing moves for more than 5 minutes, not even the bar at the top | Restart your PC and double click the icon again. A download goes on where it stopped. |
 
 Still stuck? Send a picture of your screen to the person who invited you.
 
@@ -126,8 +130,10 @@ The installer is made with `Installer/make.py`, which explains itself. It needs 
   - **NickNak**, for [Jumping Attack](https://www.nexusmods.com/skyrimspecialedition/mods/68043).
   - **Kyrgyzguitarist**, for [KG Animations - Two-handers](https://www.nexusmods.com/skyrimspecialedition/mods/101541) and [KG Animations - One-handers and Dual Wield](https://www.nexusmods.com/skyrimspecialedition/mods/129519).
   - **1990srider, J3w3ls and robertgk2017**, for [SR Exterior Cities](https://www.nexusmods.com/skyrimspecialedition/mods/87954).
+  - **soldierofwar and Archinatic**, for [The Great Cities](https://www.nexusmods.com/skyrimspecialedition/mods/20272).
+  - **Jabr and everyone who helped**, for [Legendary Cities](https://www.nexusmods.com/skyrimspecialedition/mods/318).
   - **MadNuttah, Virakotxa and fattyzhouse**, for [Cannabis Skyrim SE](https://www.nexusmods.com/skyrimspecialedition/mods/4953).
-  - The behavior files for these animations were made with **Pandora Behaviour Engine**.
+  - The behavior files for the animations were made with **Pandora Behaviour Engine**.
 - The changes in this fork were written with an AI (Claude) and tested in the game.
 
 ## License
