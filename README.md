@@ -28,7 +28,7 @@ It finds Skyrim by itself. When it's done, click **Finish**.
 
 Remember them: next time you're the same person again. Skyrim starts and connects by itself, that takes a minute or two.
 
-**The very first time** it downloads the mods of our server, about 750 MB. Skyrim may close and open once by itself before that. A bar at the top of the screen shows how long the download takes. When it says **Update ready**, close Skyrim (hold **Alt** and press **F4**) and double click the icon on your desktop again. You need about 3 GB of free space on the disk Skyrim is on.
+**The very first time** it downloads the mods of our server, about 750 MB. Skyrim may close and open once by itself before that. A bar at the top of the screen shows how long the download takes. When it says **Update ready**, close Skyrim (hold **Alt** and press **F4**) and double click the icon on your desktop again. If it asks for your name and password, type the same ones. You need about 3 GB of free space on the disk Skyrim is on.
 
 Then you make your character. (Does the face look strange? Pick another race once, then yours again.) When you like it, press **R**, click **Ok**, type a name and press Enter. Now you're in the world with everybody.
 
