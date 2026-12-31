@@ -10,17 +10,13 @@ You need Skyrim **Special Edition** from Steam, and Windows 10 or 11.
 
 If your browser says the file isn't downloaded often: click **Keep**. (In Edge: the three dots next to it, **Keep**, **Show more**, **Keep anyway**.)
 
-### 2. Open it and click Install
+### 2. Open it
 
 A blue window says "Windows protected your PC"? Click **More info**, then **Run anyway**. It says that because Windows doesn't know who made this.
 
 <img src="Installer/pictures/warning.png" width="720" alt="The blue window: first click More info, then Run anyway">
 
-Then this opens. Click **Install**:
-
-<img src="Installer/pictures/install.png" width="480" alt="The installer with the Install button marked">
-
-It finds Skyrim by itself. When it's done, click **Finish**.
+That's the only click. It finds Skyrim, installs in about a minute, puts **Skyrim Together** on your desktop and starts it.
 
 ### 3. Make up a name and a password
 

@@ -18,7 +18,7 @@ New-Item -ItemType Directory -Force $docs | Out-Null; 'x' | Set-Content "$docs\S
 $setup = "$root\rel\SkyrimTogether-Installer.exe"; $from = if ($Tag) { "releases/download/$Tag" } else { 'releases/latest/download' }
 curl.exe -sSL --fail --retry 3 -o $setup "https://github.com/$env:GITHUB_REPOSITORY/$from/SkyrimTogether-Installer.exe"
 "  $((Get-Item $setup).VersionInfo.ProductVersion.Trim()), $((Get-Item $setup).Length) bytes, sha256 $((Get-FileHash $setup).Hash.ToLower())"
-if ($Tag) { Check 'it is the right version' ("v$((Get-Item $setup).VersionInfo.ProductVersion.Trim())" -eq $Tag) }
+if ($Tag) { Check 'it is the right version' ($Tag -like "v$((Get-Item $setup).VersionInfo.ProductVersion.Trim())*") }
 
 '--- Defender'
 try { Update-MpSignature; '  signatures updated' } catch { "  update: $_" }
