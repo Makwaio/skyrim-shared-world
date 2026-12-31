@@ -126,11 +126,16 @@ var
   Found: String;      // the Skyrim folder
   Searched: Boolean;
   Missing: String;    // what was gone right after installing
+  Timer: LongWord;    // presses the button of "Ready to Install"
 
 function CreateFile(Name: String; Access, Share, Security, Disposition, Flags, Template: LongWord): THandle;
   external 'CreateFileW@kernel32.dll stdcall';
 function CloseHandle(Handle: THandle): Boolean;
   external 'CloseHandle@kernel32.dll stdcall';
+function SetTimer(Window, Id, Milliseconds, Callback: LongWord): LongWord;
+  external 'SetTimer@user32.dll stdcall';
+function KillTimer(Window, Id: LongWord): Boolean;
+  external 'KillTimer@user32.dll stdcall';
 
 function IsSkyrim(const Folder: String): Boolean;
 begin
@@ -306,8 +311,20 @@ begin
     Result := IsRightVersion(Found) and HasPermission(Found);
 end;
 
+// With every page before it skipped, Inno still shows "Ready to Install" (DisableReadyPage or not). It can't be pressed
+// while the window is being made, so a moment later.
+procedure PressInstall(Window, Msg, Id, Time: LongWord);
+begin
+  if (WizardForm.CurPageID <> wpReady) or not WizardForm.NextButton.Visible then
+    Exit;
+  KillTimer(0, Timer);
+  WizardForm.NextButton.OnClick(WizardForm.NextButton);
+end;
+
 procedure InitializeWizard;
 begin
+  if (Found <> '') and not WizardSilent then
+    Timer := SetTimer(0, 0, 100, CreateCallback(@PressInstall));
   WizardForm.WelcomeLabel2.Caption := 'This puts Skyrim Together into your Skyrim. After that you play in one world with your friends.' + #13#10#13#10 + 'We couldn''t find Skyrim by ourselves. You need Skyrim Special Edition from Steam, installed on this PC. The old Skyrim doesn''t work.' + #13#10#13#10 + 'If you have it, click Next and show us where it is.';
 end;
 
@@ -322,9 +339,6 @@ end;
 
 procedure CurPageChanged(PageID: Integer);
 begin
-  // With every page before it skipped, Inno still shows "Ready to Install": press its button
-  if (PageID = wpReady) and (Found <> '') and not WizardSilent then
-    WizardForm.NextButton.OnClick(WizardForm.NextButton);
   if PageID = wpSelectDir then
     WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall);
   if (PageID = wpFinished) and (Missing <> '') then begin
