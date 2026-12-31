@@ -17,6 +17,19 @@ struct RequestDodge final : ClientMessage
         kBackFlip, // the second jump of somebody who was moving backwards
         kSideLeft, // of somebody who was moving to their left
         kSideRight,
+        kLeapForward, // no key held: a leap the way they fly
+        kLeapBack,
+        kLeapLeft,
+        kLeapRight,
+        kLeapUp,
+        kDash,   // the forward dash
+        kSlashUp, // the leaping slash: up with the weapon
+        kSlashLand,
+        kDashCut, // a blow cuts the dash short: out of the move at once
+        kSlashSwing, // a two-hander comes down in the leaping slash: to be heard
+        kMapOut,    // no movement of the game: a map comes out of the belt and is opened (MapHands)
+        kScrollOut, // the scroll and the quill of the War Table
+        kPutAway,
         kWayMax
     };
 

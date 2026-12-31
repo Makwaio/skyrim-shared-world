@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <string_view>
@@ -20,15 +21,29 @@ struct BattleGround
         uint32_t Id{}; // the reference
         Point Door;    // outside their house
         bool IsChild{};
+        const char* cpMod{}; // nullptr: the game's own
     };
     struct Box // pieces of the map, 4096 units each
     {
         int8_t MinX{}, MinY{}, MaxX{}, MaxY{};
     };
+    struct Watchman // a guard who has always stood at a village, a farm or a town
+    {
+        const char* cpMod{}; // nullptr: the game's own
+        uint32_t Id{};       // the reference
+        uint8_t Party{};     // 0 and 1: comes and goes with that one of the marks, 2: is always there
+    };
+    struct Watch
+    {
+        uint32_t Marks[2]{}; // what makes them appear and disappear: those of whose land it is in a new game, and those of the other side in the civil war
+        uint32_t AtOnce{};   // how many of them stand there in a new game
+        std::span<const Watchman> Men;
+    };
     struct Room
     {
         uint32_t CellId{};
         Point At;
+        const char* cpMod{};
     };
 
     const char* cpName{};
@@ -52,9 +67,18 @@ struct BattleGround
     std::span<const Box> FieldWays; // what the way from each of the Fields to the gate goes through. None where it never leaves the land between them
     uint32_t Folk{};                // grown-ups who live in it and in its villages
     uint8_t Side{};                 // of BattleSide::All, whose city it is. They come to take it back
+    Point Haven;                    // the door people run to where that isn't at the Shelter, at the end of the attackers' way,
+    const char* cpHaven{};          // and what is behind it
+
+    [[nodiscard]] const Point& Refuge() const noexcept { return cpHaven ? Haven : Shelter; }
+    [[nodiscard]] const char* RefugeName() const noexcept { return cpHaven ? cpHaven : cpTop; }
 
     // The first one is Whiterun, everything that was saved before there were others means that one
     [[nodiscard]] static std::span<const BattleGround> All() noexcept;
+    // The ground of a city, a village, a farm or a town, by its number on the map of BattleRoad. The camps have none
+    [[nodiscard]] static bool Has(size_t aPlace) noexcept;
+    [[nodiscard]] static const BattleGround& Of(size_t aPlace) noexcept; // one that nobody is near to when there is none
+    [[nodiscard]] static Watch WatchOf(size_t aPlace) noexcept; // nobody for a city, those have Garrisons
     // By its name, any case. All().size() when there's no such city
     [[nodiscard]] static size_t Find(std::string_view aName) noexcept;
 };

@@ -6,6 +6,7 @@
 #include <Services/OverlayClient.h>
 #include <Services/TransportService.h>
 #include <Services/NpcTalkService.h>
+#include <Services/BattleService.h>
 #include <Services/UpdateService.h>
 #include <Services/WorldActorsService.h>
 
@@ -127,10 +128,13 @@ void OverlayClient::ProcessRevealPlayersMessage()
 }
 
 void CloseWarTable() noexcept; // InputService.cpp
+void SetWarTyping(bool aIsOn) noexcept;
 
 void OverlayClient::ProcessChatMessage(CefRefPtr<CefListValue> aEventArgs)
 {
     std::string contents = aEventArgs->GetString(1).ToString();
+    if (contents == "!war typing 1" || contents == "!war typing 0") // only for the K key
+        return SetWarTyping(contents.back() == '1');
     // The War Table was closed by its own button. The server hears of it too
     if (contents == "!war shut")
         World::Get().GetRunner().Queue([]() { CloseWarTable(); });
@@ -154,7 +158,10 @@ void OverlayClient::ProcessChatMessage(CefRefPtr<CefListValue> aEventArgs)
 
         // Someone standing in front of the player hears it too
         if (contents[0] != '!' && contents[0] != '/' && messageRequest.MessageType != kPartyChat)
-            World::Get().GetRunner().Queue([contents]() { World::Get().ctx().at<NpcTalkService>().Say(contents); });
+            World::Get().GetRunner().Queue([contents]() {
+                if (!World::Get().ctx().at<BattleService>().IsForCommanders(contents))
+                    World::Get().ctx().at<NpcTalkService>().Say(contents);
+            });
     }
 }
 

@@ -7,6 +7,7 @@
 #include <map>
 #include <optional>
 #include <random>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -35,6 +36,16 @@ struct Captives
         bool AreLed{};           // soldiers don't stay in a city that was only just taken, guards bring them to where their ruler sits
         double LedAfter{10.};
         uint32_t Together{10};   // in one column
+        // What becomes of them. Without the market everything is as it was
+        bool HasMarket{true};
+        double DecideAfter{6.};  // hours until a commander says what they're for
+        double SlaveEarns{2.};   // times as much as the others
+        double WearsOut{120.};   // hours a slave surely stands the work
+        double Dies{0.08};       // of them in a day after that
+        double Price{60.}, MostPrice{300.}; // gold for one, on the market
+        double Arms{0.5};        // part of a soldier's price, to arm one
+        uint32_t InCart{5};      // who sit in one carriage
+        double Trades{10.};      // hours from one time a leader looks at the market to the next
     };
     enum class State : uint8_t
     {
@@ -42,6 +53,13 @@ struct Captives
         kFollows, // a player who takes them along
         kWalks,   // home, free
         kLed,     // on the road to City, between guards
+    };
+    enum class Fate : uint8_t
+    {
+        kNew, // nobody has decided
+        kJail,
+        kSlave,
+        kVillager, // free, and lives there now
     };
     enum class Kind : uint8_t
     {
@@ -62,6 +80,14 @@ struct Captives
         State How{};
         std::string Player; // whom they follow
         double Left{};      // until they're home
+        Fate As{};
+        double Waits{};     // hours since they came into these hands, or since they're free to live there
+        double Slaved{};    // hours of work as a slave
+        uint32_t Offer{};   // on the market, the number in War
+        std::string By;     // who decided it, empty: a commander
+        uint8_t Before{255}; // who sold them, and for how much
+        double Paid{};
+        bool IsDying{};     // somebody with a name: the world has to agree
     };
     enum class Reason : uint8_t
     {
@@ -83,6 +109,8 @@ struct Captives
     [[nodiscard]] Captive* Find(const std::string& acKey) noexcept;
     [[nodiscard]] static uint32_t RoomOf(size_t aPlace) noexcept;
     [[nodiscard]] uint32_t CountAt(size_t aPlace) const noexcept;
+    [[nodiscard]] uint32_t CountSettled(size_t aPlace) const noexcept; // who came as captives and live there now
+    [[nodiscard]] uint32_t CountSlaves(size_t aPlace) const noexcept; // who works there now
     [[nodiscard]] uint32_t CountOf(uint8_t aHolder) const noexcept;
     // People of that city who are captives somewhere
     [[nodiscard]] uint32_t CountAway(size_t aCity) const noexcept;
@@ -94,6 +122,14 @@ struct Captives
     [[nodiscard]] bool MayBeTaken(const Captive& acWho) const noexcept;
     // Whether there was room and they hold such people
     bool Take(Captive aWho, bool aIsRuler = false) noexcept;
+    // A leader in irons: no room or rest is asked about, and while he's kept he neither gets away nor goes home
+    void LockLeader(Captive aWho) noexcept
+    {
+        aWho.Since = 0.;
+        aWho.How = State::kHeld;
+        m_all.push_back(std::move(aWho));
+    }
+    void Keep(const std::string& acKey, bool aIsKept) noexcept { aIsKept ? void(m_kept.insert(acKey)) : void(m_kept.erase(acKey)); }
     // Guards of each city who can watch somebody
     void Pass(double aHours, double aClock, const std::vector<double>& acGuards, std::mt19937& aRandom) noexcept;
     bool Follow(const std::string& acKey, const std::string& acPlayer) noexcept;
@@ -107,6 +143,13 @@ struct Captives
     // To somebody else, who locks them up there
     bool Hand(const std::string& acKey, uint8_t aHolder, size_t aCity) noexcept;
     bool Forget(const std::string& acKey, Reason aWhy) noexcept;
+    // They wear the armor of whoever held them from now on: gone, and nobody hears of it
+    void Drop(const std::string& acKey) noexcept { std::erase_if(m_all, [&](const Captive& acOne) { return acOne.Key == acKey; }); }
+    // Who has to stay where they are because somebody else does something with them
+    void SetBusy(std::set<std::string> aKeys) noexcept { m_busy = std::move(aKeys); }
+    [[nodiscard]] bool IsBusy(const std::string& acKey) const noexcept { return m_busy.count(acKey) != 0; }
+    [[nodiscard]] static const char* NameOf(Fate aFate) noexcept;
+    bool ReadFate(const std::vector<std::string>& acWord) noexcept;
     // The city has a new owner. Those who go free go home, aHours tells how long that takes from there
     template <class Friend, class Hours> void Fall(size_t aCity, uint8_t aOwner, const Friend& acIsFriend, const Hours& acHours) noexcept
     {
@@ -114,10 +157,18 @@ struct Captives
         {
             if (captive.City != aCity || captive.How == State::kWalks || captive.How == State::kLed)
                 continue;
-            if (acIsFriend(captive.Side) || !Holds(aOwner, captive.Is))
+            if (acIsFriend(captive.Side) || (!Holds(aOwner, captive.Is) && captive.As != Fate::kVillager))
                 Free(captive.Key, acHours(captive));
             else
+            {
                 captive.Holder = aOwner;
+                captive.Offer = 0;
+                if (captive.As != Fate::kVillager)
+                {
+                    captive.As = Fate::kNew;
+                    captive.Waits = 0.;
+                }
+            }
         }
     }
 
@@ -135,6 +186,8 @@ struct Captives
     std::vector<Captive> m_all;
     std::vector<Release> m_released;
     std::map<std::string, double> m_takenAt; // hours, whoever has a name
+    std::set<std::string> m_busy;
+    std::set<std::string> m_kept;
     double m_hours{}, m_night{-24.};
     uint32_t m_last{};
 };

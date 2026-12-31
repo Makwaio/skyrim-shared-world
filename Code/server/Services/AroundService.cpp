@@ -70,7 +70,7 @@ bool IsSamePlace(const CellIdComponent& acCell, const GameId& acWorldSpaceId, co
 // Those who only have a body while the server needs them there, or who belong to one player
 bool IsLeftAlone(const CharacterComponent& acCharacter) noexcept
 {
-    return acCharacter.IsPlayerSummon() || NotifySpawnEnemies::IsOurs(acCharacter.SpawnTag);
+    return acCharacter.IsPlayerSummon() || NotifySpawnEnemies::IsOurs(acCharacter.SpawnTag) || acCharacter.SpawnTag.ModId == NotifySpawnEnemies::kCartTag || acCharacter.SpawnTag.ModId == NotifySpawnEnemies::kThiefTag || acCharacter.SpawnTag.ModId == NotifySpawnEnemies::kPartnerTag;
 }
 
 std::string TimeText() noexcept
@@ -426,7 +426,7 @@ void AroundService::Look(Player* apPlayer, const RequestAround& acMessage, const
 
         // How the game that runs them sees them, for what the server itself doesn't know
         const Seen* pTheirs = nullptr;
-        if (!cIsOwner)
+        if (!cIsOwner && pOwner->GetOwner())
         {
             const auto cReport = m_reports.find(pOwner->GetOwner()->GetId());
             if (cReport != m_reports.end() && aNow - cReport->second.At < kFresh)
@@ -497,7 +497,7 @@ void AroundService::Look(Player* apPlayer, const RequestAround& acMessage, const
             const auto& cOwner = view.get<OwnerComponent>(entity);
             const auto& cCell = view.get<CellIdComponent>(entity);
             const Player* pOwner = cOwner.GetOwner();
-            if (!pOwner || acReport.People.count(cId) || IsLeftAlone(cCharacter) || (cCharacter.IsPlayer() && pOwner == apPlayer))
+            if (!pOwner || acReport.People.count(cId) || IsLeftAlone(cCharacter) || (cCharacter.IsPlayer() && pOwner == apPlayer) || m_world.GetCharacterService().HasTakenAway(apPlayer, entity))
                 continue;
             if (!IsNear(cCell, acReport.WorldSpaceId, acReport.CellId, acReport.Center) || !cCell.IsInRange(apPlayer->GetCellComponent(), cCharacter.IsDragon()))
                 continue;

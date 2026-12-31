@@ -1,22 +1,33 @@
 #include <TiltedOnlinePCH.h>
+#include <Services/ModKeys.h>
 
 #include <Services/TerritoryService.h>
 #include <Services/ImguiService.h>
 #include <Services/OverlayService.h>
+#include <Services/PapyrusService.h>
 #include <Services/PartyService.h>
 #include <Services/SharedCharacter.h>
+#include <Services/SharedMapService.h>
 #include <Services/TransportService.h>
 #include <Systems/RenderSystemD3D11.h>
 
 #include <Forms/TESForm.h>
 #include <Games/References.h>
+#include <Games/TES.h>
+#include <PlayerCharacter.h>
 #include <Events/DisconnectedEvent.h>
+#include <Events/ProjectileLaunchedEvent.h>
 #include <Events/UpdateEvent.h>
 #include <Messages/NotifyBattle.h>
 #include <Messages/NotifyChatMessageBroadcast.h>
+#include <Messages/NotifySight.h>
+#include <Messages/RequestSight.h>
 #include <Messages/SendChatMessageRequest.h>
+#include <Structs/BattleLeader.h>
 #include <Structs/BattleMuster.h>
 #include <Structs/BattleRoad.h>
+#include <Structs/LookoutPlaces.h>
+#include <Structs/PlaceSize.h>
 
 #include <BSGraphics/BSGraphicsRenderer.h>
 #include <Games/Skyrim/Interface/IMenu.h>
@@ -28,6 +39,8 @@
 
 #include <imgui.h>
 
+#include "CourierBirds.h"
+#include "GoalWords.h"
 #include "TerritoryPainter.h"
 #include "TerritorySides.h"
 #include "TerritoryMap.inl"
@@ -40,7 +53,9 @@
 #include <cfloat>
 #include <climits>
 #include <cmath>
+#include <map>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <tuple>
 #include <utility>
@@ -48,7 +63,6 @@
 
 namespace
 {
-constexpr int kSwitchKey = 'T';
 constexpr float kFadeIn = 5.f, kRecolor = 3.f; // per second
 constexpr float kStage = 720.f;                // Skyrim's own stage is that high, everything is measured on it
 constexpr float kEm = 1.445f;                  // see BattleBoard
@@ -57,11 +71,13 @@ constexpr uint8_t kNoSide = 0xFF;
 constexpr uint32_t kAllyColor = 0x3F9E4D, kEnemyColor = 0xB02A22, kNeutralColor = 0x8C877C;
 
 constexpr uint8_t kOutside = 0xFE;                          // the side of what isn't Skyrim: a border against every other one
-constexpr float kVillageReach = 27.f, kSeatReach = 34.f;    // how far a place's land goes, in points of the map
+constexpr float kVillageReach = 30.f, kSeatReach = 34.f, kTentsReach = 13.f;    // how far a place's land goes, in points of the map
 constexpr size_t kFarm = 29;                                // the Dragonborn's, it has more land than a village
 constexpr float kFaint = 0.42f;                             // of a flag nobody points at
 // The world says how high the map's camera goes (MNAM in the game's files), and the game draws nothing farther than a fixed distance
 constexpr float kMostHeight = 350000.f, kMapSight = 900000.f;
+// 31/12/2026: closer in with the wheel (the game stops at 50000), and straight from above from the start (the game: 50 degrees)
+constexpr float kLeastHeight = 14000.f, kTilt = 90.f;
 constexpr size_t kCameraData = 0x198;                       // in TESWorldSpace: the lowest camera, the highest, its tilt
 
 struct Rgb
@@ -346,7 +362,10 @@ void __fastcall HookPostDisplay(IMenu* apMenu)
 {
     // The local map has a depth of its own, that isn't the land
     if (!reinterpret_cast<const OpenMap*>(apMenu)->IsLocalMapShown)
+    {
         World::Get().ctx().at<TerritoryService>().PaintLand();
+        World::Get().ctx().at<TerritoryService>().HideMarks(apMenu);
+    }
     RealPostDisplay(apMenu);
 }
 
@@ -387,7 +406,8 @@ const std::vector<const BattleMuster*>& Villages() noexcept
         std::vector<const BattleMuster*> villages;
         for (const BattleMuster& post : BattleMuster::All())
         {
-            if (post.Is == BattleMuster::Kind::kVillage && post.Hold >= BattleRoad::kVillages)
+            const bool cIsSettled = post.Is == BattleMuster::Kind::kVillage || post.Is == BattleMuster::Kind::kTown || post.Is == BattleMuster::Kind::kCity;
+            if (cIsSettled && post.Hold >= BattleRoad::kVillages)
                 villages.push_back(&post);
         }
         return villages;
@@ -400,20 +420,53 @@ TerritoryField::Spot InPoints(float aX, float aY) noexcept
     return {(aX - kMapLeft) / kMapPoint, (aY - kMapBottom) / kMapPoint};
 }
 
-std::vector<TerritoryField::Spot> CityPoints() noexcept
+// acWeights as in TerritoryService::WeighPlaces
+std::vector<TerritoryField::Spot> CityPoints(const std::vector<float>& acWeights) noexcept
 {
     std::vector<TerritoryField::Spot> points;
     for (const TerritoryCity& city : kTerritoryCities)
+    {
         points.push_back(InPoints(city.X, city.Y));
+        if (points.size() <= acWeights.size())
+            points.back().Weight = acWeights[points.size() - 1];
+    }
     return points;
 }
 
-std::vector<TerritoryField::Place> LandOf(const std::vector<const BattleMuster*>& acPlaces) noexcept
+// The wall of the packed city of Lampstair (settlements/designs/lampstair), a little wider than it stands
+constexpr float kLampstairWall[][2]{
+    {-63079, 16709}, {-60889, 16940}, {-56092, 16940}, {-53604, 16940}, {-53191, 15495}, {-52804, 14593}, {-52426, 13930},
+    {-50914, 13656}, {-50072, 12392}, {-50072, 7630}, {-50072, 2448}, {-50817, 1330}, {-55161, 1330}, {-56001, 1820}, {-57168, 1820},
+    {-59592, 1517}, {-59592, 4620}, {-63986, 4620}, {-64686, 5040}, {-72458, 5040}, {-73312, 6534}, {-73312, 7700}, {-73662, 8540},
+    {-73662, 10793}, {-73591, 12631}, {-73444, 15570}, {-72386, 17864}, {-69327, 18266}, {-66761, 18480}, {-65638, 18480},
+    {-63558, 17786}};
+
+std::vector<TerritoryField::Place> LandOf(const std::vector<const BattleMuster*>& acPlaces, const std::vector<float>& acWeights) noexcept
 {
     std::vector<TerritoryField::Place> land;
     for (const BattleMuster* pPlace : acPlaces)
     {
-        land.push_back({InPoints(static_cast<float>(pPlace->Middle.X), static_cast<float>(pPlace->Middle.Y)), pPlace->Hold == kFarm ? kSeatReach : kVillageReach, {}});
+        const size_t cWeight = kTerritoryCities.size() + land.size();
+        land.push_back({InPoints(static_cast<float>(pPlace->Middle.X), static_cast<float>(pPlace->Middle.Y)), pPlace->Hold == kFarm ? kSeatReach : pPlace->Hold >= BattleRoad::kTents && pPlace->Hold < BattleRoad::kTents + 9 ? kTentsReach : kVillageReach, {}});
+        if (cWeight < acWeights.size())
+            land.back().Weight = acWeights[cWeight];
+        // The new places of 57 have their land round the place itself, by its flags, not round the spot where their men gather
+        if (pPlace->Hold >= BattleRoad::kSettlements + 20 && !pPlace->Poles.empty())
+        {
+            float x = 0.f, y = 0.f;
+            for (const BattleGround::Point& cPole : pPlace->Poles)
+                x += static_cast<float>(cPole.X), y += static_cast<float>(cPole.Y);
+            land.back().At = InPoints(x / static_cast<float>(pPlace->Poles.size()), y / static_cast<float>(pPlace->Poles.size()));
+        }
+        for (const BattleMuster::Door& cDoor : pPlace->Doors)
+            land.back().Core.push_back(InPoints(static_cast<float>(cDoor.At.X), static_cast<float>(cDoor.At.Y)));
+        for (const BattleGround::Point& cPole : pPlace->Poles)
+            land.back().Core.push_back(InPoints(static_cast<float>(cPole.X), static_cast<float>(cPole.Y)));
+        if (pPlace->Hold == BattleRoad::kSettlements + 2) // Lampstair
+        {
+            for (const auto& at : kLampstairWall)
+                land.back().Walls.push_back(InPoints(at[0], at[1]));
+        }
         // The Dragonborn's land as it has been drawn for them
         if (pPlace->Hold == kFarm)
         {
@@ -438,12 +491,25 @@ float HeightAt(float aX, float aY) noexcept
     return cLow + (cHigh - cLow) * cUp;
 }
 
-// How high the map's camera goes is part of the world. Raised so far that the wheel goes out until all of Skyrim shows
+// How high the map's camera goes is part of the world. Raised so far that the wheel goes out until all of Skyrim shows, and lowered for a closer look
 void RaiseCamera(TESForm* apWorld) noexcept
 {
     float* const pCamera = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(apWorld) + kCameraData);
-    if (pCamera[0] > 1000.f && pCamera[1] >= pCamera[0] && pCamera[1] < kMostHeight && pCamera[2] > 0.f && pCamera[2] <= 90.f)
-        pCamera[1] = kMostHeight;
+    if (!(pCamera[0] > 1000.f && pCamera[1] >= pCamera[0] && pCamera[1] < kMostHeight && pCamera[2] > 0.f && pCamera[2] <= 90.f))
+        return;
+    spdlog::info("Territories: the map's camera was at {:.0f} to {:.0f}, tilted by {:.0f}", pCamera[0], pCamera[1], pCamera[2]);
+    pCamera[0] = std::min(pCamera[0], kLeastHeight);
+    pCamera[1] = kMostHeight;
+    pCamera[2] = kTilt;
+    // Somebody's settings may not let it look straight down
+    if (Setting* const pSetting = INISettingCollection::Get()->GetSetting("fMapWorldMaxPitch:MapMenu"))
+    {
+        float most = 0.f;
+        std::memcpy(&most, &pSetting->data, sizeof(most));
+        spdlog::info("Territories: it could be tilted up to {:.0f}", most);
+        if (most < kTilt)
+            std::memcpy(&pSetting->data, &kTilt, sizeof(kTilt));
+    }
 }
 
 // Seen from that high up, the far end of the land lies beyond what the game draws. While the world map is open it draws farther
@@ -500,12 +566,19 @@ bool HasPadMoved(uint32_t& aPacket) noexcept
     return pad.wButtons || pad.bLeftTrigger > 30 || pad.bRightTrigger > 30 || cIsPushed(pad.sThumbLX) || cIsPushed(pad.sThumbLY) || cIsPushed(pad.sThumbRX) || cIsPushed(pad.sThumbRY);
 }
 
-// Behind the cities the list of owners goes on with the villages
+// Behind the cities the list of owners goes on with the villages: which place on the map of BattleRoad that is
+constexpr size_t PlaceAt(size_t aIndex) noexcept
+{
+    return aIndex < std::size(kTerritoryCities) ? aIndex : BattleRoad::kVillages + aIndex - std::size(kTerritoryCities);
+}
+
+// The game's own, and whatever was built as large (31/12/2026)
 size_t CountCities(const std::vector<uint8_t>& acOwners, uint8_t aSide) noexcept
 {
-    constexpr size_t cFarmAt = std::size(kTerritoryCities) + kFarm - BattleRoad::kVillages; // the Dragonborn's farm is a city too
-    const size_t cFarm = cFarmAt < acOwners.size() && acOwners[cFarmAt] == aSide;
-    return cFarm + std::count(acOwners.begin(), acOwners.begin() + std::min(acOwners.size(), kTerritoryCities.size()), aSide);
+    size_t count = 0;
+    for (size_t i = 0; i < acOwners.size(); ++i)
+        count += acOwners[i] == aSide && SizeOfPlace(PlaceAt(i)) == PlaceSize::kCity;
+    return count;
 }
 
 bool HasVillage(const std::vector<uint8_t>& acOwners, uint8_t aSide) noexcept
@@ -545,6 +618,7 @@ struct Box
 {
     float Left, Top, Right, Bottom;
 };
+float s_detailsFrom = FLT_MAX; // where the details of the chosen side begin, so that nothing else lies on them
 std::vector<Box> s_written; // the banners of the villages, so that no warning lies on one
 
 float Covered(const Box& acA, const Box& acB) noexcept
@@ -590,19 +664,78 @@ std::string NameOfPlace(const BattleMuster& acPlace) noexcept
 }
 } // namespace
 
+#include "TerritoryCalls.inl"
+
 TerritoryService::TerritoryService(World& aWorld, entt::dispatcher& aDispatcher, TransportService& aTransport, ImguiService& aImgui) noexcept
     : m_world(aWorld)
     , m_transport(aTransport)
     , m_pPainter(std::make_unique<TerritoryPainter>())
+    , m_pBirds(std::make_unique<CourierBirds>(aTransport))
 {
     m_updateConnection = aDispatcher.sink<UpdateEvent>().connect<&TerritoryService::OnUpdate>(this);
     m_disconnectConnection = aDispatcher.sink<DisconnectedEvent>().connect<&TerritoryService::OnDisconnected>(this);
     m_battleConnection = aDispatcher.sink<NotifyBattle>().connect<&TerritoryService::OnBattle>(this);
     m_drawConnection = aImgui.OnDraw.connect<&TerritoryService::OnDraw>(this);
     m_chatConnection = aDispatcher.sink<NotifyChatMessageBroadcast>().connect<&TerritoryService::OnChat>(this);
+    m_sightConnection = aDispatcher.sink<NotifySight>().connect<&TerritoryService::OnSight>(this);
+    m_shotConnection = aDispatcher.sink<ProjectileLaunchedEvent>().connect<&TerritoryService::OnShot>(this);
 }
 
 TerritoryService::~TerritoryService() noexcept = default;
+
+void TerritoryService::OnShot(const ProjectileLaunchedEvent& acEvent) noexcept
+{
+    m_pBirds->Shot(acEvent);
+}
+
+// Every town and village that's finished has its marker on the map and can be travelled to at once (30/12/2026). Some of the city mods hide
+// theirs until somebody walks past, so the game is told to show them
+void TerritoryService::MarkPlaces() noexcept
+{
+    static constexpr struct
+    {
+        const char* cpPlugin;
+        uint32_t Id;
+    } kMarks[]{{"TES Arena Amol.esp", 0x003484},       {"TES Blackmoor.esp", 0x1090FD},        {"TES DunstadGrove.esp", 0x00D7F7},
+               {"Tes Arena Nimalten.esp", 0x014E4E},   {"Tes Arena NorthKeep.esp", 0x004A6F},  {"Tes Granite Hall.esp", 0x01015C},
+               {"Tes Pagran Village.esp", 0x00A229},   {"Tes Vernim Wood.esp", 0x0057AE},      {"TogetherSettlements.esp", 0x001009},
+               {"TogetherSettlements.esp", 0x00900B}, {"TogetherSettlements.esp", 0x02502B},
+               {"TogetherSettlements.esp", 0x04500B}, {"TogetherSettlements.esp", 0x065021}, {"TogetherSettlements.esp", 0x08501A},
+               {"TogetherSettlements.esp", 0x0C5019}, {"TogetherSettlements.esp", 0x0E5008}, {"TogetherSettlements.esp", 0x10501B},
+               {"TogetherSettlements.esp", 0x125009}, {"TogetherSettlements.esp", 0x145009}, {"TogetherSettlements.esp", 0x16501F},
+               {"TogetherSettlements.esp", 0x185009}, {"TogetherSettlements.esp", 0x1A501A}, {"TogetherSettlements.esp", 0x1C5018},
+               {"TogetherSettlements.esp", 0x1E5018}, {"TogetherSettlements.esp", 0x20501A}, {"TogetherSettlements.esp", 0x225021},
+               {"TogetherSettlements.esp", 0x245006}, {"TogetherSettlements.esp", 0x265005}, {"TogetherSettlements.esp", 0x2A5008},
+               {"TogetherSettlements.esp", 0x2C500A}, {"TogetherSettlements.esp", 0x2E500B}, {"TogetherSettlements.esp", 0x305009},
+               {"TogetherSettlements.esp", 0x32500C}, {"TogetherSettlements.esp", 0x34500A}, {"TogetherSettlements.esp", 0x365007},
+               {"TogetherSettlements.esp", 0x38500B}, {"TogetherSettlements.esp", 0x3A5009}, {"TogetherSettlements.esp", 0x3C500A},
+               {"TogetherSettlements.esp", 0x3E500A}, {"TogetherSettlements.esp", 0x405009}, {"TogetherSettlements.esp", 0x425008},
+               {"AnotherOakwood.esp", 0x0014DB}, {"AuroraVillage.esp", 0x003A40}, {"Reich Corigate.esp", 0x00586A},
+               {"Dunpar Wall.esp", 0x006611}, {"Laintar Dale.esp", 0x005A34}, {"WindstadVillage.esp", 0x0DAF2D},
+               {"Labyrinthian - City of Bromjunaar.esp", 0x0043CE}, {"ThanedomValdnhold.esp", 0x09E591}, {"Stonecrest.esp", 0x003409},
+               {"aaaGraniteHill.esp", 0x00465F}, {"Skyrim.esm", 0x05254D}};
+
+    PlayerCharacter* pPlayer = PlayerCharacter::Get(); // GetNiNode isn't const
+    if (m_hasMarked || !m_transport.IsOnline() || !pPlayer || !pPlayer->GetNiNode() || SharedCharacter::IsLoadingScreenUp())
+        return;
+    const void* pFunction = m_world.ctx().at<PapyrusService>().Get("ObjectReference", "AddToMap");
+    if (!pFunction)
+        return; // the game hasn't named it yet
+    m_hasMarked = true;
+    const PapyrusFunction<void, TESObjectREFR, bool> cAddToMap(pFunction);
+    uint32_t marked = 0;
+    for (const auto& mark : kMarks)
+    {
+        const Mod* pMod = ModManager::Get()->GetByName(mark.cpPlugin);
+        const auto* pRef = pMod && pMod->IsLoaded() ? Cast<TESObjectREFR>(TESForm::GetById(pMod->GetFormId(mark.Id))) : nullptr;
+        if (!pRef)
+            continue;
+        cAddToMap(pRef, true);
+        m_ownMarks.insert(pRef->formID);
+        ++marked;
+    }
+    spdlog::info("Territories: {} finished places marked on the map", marked);
+}
 
 void TerritoryService::OnDisconnected(const DisconnectedEvent&) noexcept
 {
@@ -632,6 +765,13 @@ void TerritoryService::OnDisconnected(const DisconnectedEvent&) noexcept
     m_ordered.clear();
     m_pinned = -1;
     m_pinning = 0.f;
+    m_carriers.clear();
+    m_captains.clear();
+    m_leaders.clear();
+    m_sight.clear();
+    m_changes.clear();
+    m_pBirds->Clear();
+    m_hasMarked = false;
     LookFar(false);
 }
 
@@ -645,14 +785,9 @@ template <class T> void ReadWorth(const T& acMessage, auto& aCities, auto& aSide
             if (acFrom.empty())
                 return; // nothing new
             aTo.clear();
+            // Named one by one, so that a field that isn't there stops the build instead of staying 0
             for (const auto& worth : acFrom)
-                {
-                aTo.push_back({worth.People, worth.Captives, worth.GoldPerDay, worth.SoldiersPerDay, worth.Soldiers, worth.MostSoldiers});
-                if constexpr (requires { worth.Gear; })
-                    aTo.back().Gear = worth.Gear;
-                if constexpr (requires { worth.Flags; })
-                    aTo.back().Flags = worth.Flags;
-            }
+                aTo.push_back({worth.People, worth.Captives, worth.GoldPerDay, worth.SoldiersPerDay, worth.Soldiers, worth.MostSoldiers, worth.Gear, worth.Flags, worth.PeopleMost});
         };
         cCopy(acMessage.CityWorth, aCities);
         cCopy(acMessage.SideWorth, aSides);
@@ -771,11 +906,32 @@ void TerritoryService::OnBattle(const NotifyBattle& acMessage) noexcept
 {
     const auto cNow = Clock::now();
     std::scoped_lock _(m_lock);
+    m_pBirds->Hear(acMessage);
+    const std::vector<Worth> cBefore = m_cities;
     ReadWorth(acMessage, m_cities, m_sides, m_treasuries);
+    MarkChanges(cBefore);
+    m_carriers.clear();
+    for (const auto& carrier : acMessage.Carriers)
+    {
+        if (carrier.Is == NotifyBattle::Carrier::kFlies)
+            m_carriers.push_back({carrier.What, carrier.Side, carrier.From, carrier.To, carrier.IsAround, static_cast<float>(std::max(carrier.All, 1u)), cNow + std::chrono::seconds(carrier.Seconds), {static_cast<float>(carrier.X), static_cast<float>(carrier.Y), static_cast<float>(carrier.Z)},
+                                  {static_cast<float>(carrier.ToX), static_cast<float>(carrier.ToY), static_cast<float>(carrier.ToZ)}});
+    }
+    m_leaders.clear();
+    for (const auto& leader : acMessage.Leaders)
+    {
+        if (leader.Side < BattleLeader::kCount)
+            m_leaders.push_back({leader.Side, leader.Is, static_cast<float>(leader.X), static_cast<float>(leader.Y), leader.Minutes});
+    }
+    m_captains.clear();
+    for (const auto& captain : acMessage.Captains)
+        m_captains.push_back({captain.Is, captain.To, static_cast<float>(captain.X), static_cast<float>(captain.Y), captain.Men, Clean(captain.Name.c_str())});
     ReadNames(acMessage, m_names, m_feelings, m_standings);
     ReadFights(acMessage, m_fights);
     ReadSeats(acMessage, m_seats);
     ReadPoles(acMessage, m_poles, m_sworn, m_wishes);
+    ReadCalls(acMessage);
+    s_goals.assign(acMessage.Goals.begin(), acMessage.Goals.end());
     Read(
         acMessage,
         [&](const auto& acOwners) {
@@ -791,6 +947,24 @@ void TerritoryService::OnBattle(const NotifyBattle& acMessage) noexcept
             AddTrail(trail.Side, trail.Done, {trail.Places.begin(), trail.Places.end()}, ReadAhead(trail));
     }
     SortThreats();
+}
+
+// Whoever watches a place sees at once that somebody died there
+void TerritoryService::MarkChanges(const std::vector<Worth>& acBefore) noexcept
+{
+    constexpr auto kAddsUp = std::chrono::seconds(6);
+    const auto cNow = Clock::now();
+    m_changes.resize(m_cities.size());
+    for (size_t i = 0; i < m_cities.size() && acBefore.size() == m_cities.size(); ++i)
+    {
+        const std::array<int, 2> cBy{static_cast<int>(m_cities[i].People) - static_cast<int>(acBefore[i].People), static_cast<int>(m_cities[i].Soldiers) - static_cast<int>(acBefore[i].Soldiers)};
+        for (size_t which = 0; which < cBy.size(); ++which)
+        {
+            Change& change = m_changes[i][which];
+            if (cBy[which])
+                change = {cNow - change.At < kAddsUp ? change.By + cBy[which] : cBy[which], cNow};
+        }
+    }
 }
 
 // Whoever arrives first is written next to the city, the others above
@@ -1007,6 +1181,12 @@ void TerritoryService::Choose(int aStep) noexcept
 
 void TerritoryService::OnUpdate(const UpdateEvent&) noexcept
 {
+    m_pBirds->Update();
+    {
+        std::scoped_lock calls(m_lock);
+        CallKeys(m_transport);
+    }
+    MarkPlaces();
     // The colors are for Skyrim only, not for Solstheim
     const OpenMap* const pMap = m_transport.IsOnline() && SharedCharacter::IsMenuOpen("MapMenu") ? FindMap() : nullptr;
     const bool cIsOpen = pMap && pMap->pWorld && pMap->pWorld == TESForm::GetById(0x3C);
@@ -1027,10 +1207,14 @@ void TerritoryService::OnUpdate(const UpdateEvent&) noexcept
     m_isCovered = cIsCovered;
     if (cIsOpen)
         m_marked = FindMarked(*pMap);
-    m_isOnMark = cIsOpen && pMap->Chosen >= 0;
+    // One that the colors have replaced isn't there
+    const auto cIsLeftOut = [&](size_t aMark) { return cIsOpen && m_areMarksHidden && aMark < m_otherMarks.size() && m_otherMarks[aMark]; };
+    m_isOnMark = cIsOpen && pMap->Chosen >= 0 && !cIsLeftOut(static_cast<size_t>(pMap->Chosen));
     s_marks.clear();
     for (uint32_t i = 0; cIsOpen && pMap->pMarks && i < std::min(pMap->MarksCount, 2048u); ++i)
     {
+        if (cIsLeftOut(i))
+            continue;
         if (const TESObjectREFR* const pMark = TESObjectREFR::GetByHandle(pMap->pMarks[i].Reference))
             s_marks.push_back(pMark->position);
     }
@@ -1050,6 +1234,9 @@ void TerritoryService::OnUpdate(const UpdateEvent&) noexcept
         m_strength = m_glow = m_pointing = m_pinning = 0.f;
         m_pinned = -1;
         m_answer.clear();
+        m_areMarksHidden = false; // the map is a new one
+        m_nextMarks = {};
+        m_otherMarks.clear();
         m_held.clear();
         m_isPressed = false;
         m_lit = {};
@@ -1057,12 +1244,13 @@ void TerritoryService::OnUpdate(const UpdateEvent&) noexcept
         m_lastPaint = {};
     }
     m_isOpen = cIsOpen;
+    AskForSight();
     if (!CanShow() || m_isCovered)
     {
         m_wasDown.fill(true); // a key that is held while the map opens wasn't meant for it
         return;
     }
-    static constexpr int s_keys[] = {kSwitchKey, VK_UP, VK_DOWN};
+    const int s_keys[] = {ModKeys::Code(ModKeys::kMapColors), VK_UP, VK_DOWN};
     for (size_t i = 0; i < m_wasDown.size(); ++i)
     {
         const bool cIsDown = IsDown(s_keys[i]);
@@ -1089,11 +1277,31 @@ void TerritoryService::FindPlaces() noexcept
         if (pPlace && pPlace->Is != BattleMuster::Kind::kVillage && std::find(places.begin(), places.end(), pPlace) == places.end())
             places.push_back(pPlace);
     }
-    places.resize(std::min(places.size(), TerritoryField::kIds - TerritoryField::kFirstPlace));
-    if (places == m_places)
+    if (places.size() > TerritoryField::kIds - TerritoryField::kFirstPlace)
+    {
+        static bool s_told;
+        if (!std::exchange(s_told, true))
+            spdlog::warn("Territories: {} places, the map has land for {}", places.size(), TerritoryField::kIds - TerritoryField::kFirstPlace);
+        places.resize(TerritoryField::kIds - TerritoryField::kFirstPlace);
+    }
+    std::vector<float> weights = WeighPlaces(places);
+    if (places == m_places && weights == m_weights)
         return;
     m_places = std::move(places);
-    m_pPainter->SetPlaces(CityPoints(), LandOf(m_places));
+    m_weights = std::move(weights);
+    m_pPainter->SetPlaces(CityPoints(m_weights), LandOf(m_places, m_weights));
+}
+
+// How much land everybody gets: the nine cities, then acPlaces. A farm with two people has its fields, a town the valley around it (31/12/2026)
+std::vector<float> TerritoryService::WeighPlaces(const std::vector<const BattleMuster*>& acPlaces) const noexcept
+{
+    const auto cWeigh = [&](size_t aAt, bool aIsCity) { return TerritoryField::WeightOf(aAt < m_cities.size() ? m_cities[aAt].PeopleMost : 0, aIsCity); };
+    std::vector<float> weights;
+    for (size_t i = 0; i < kTerritoryCities.size(); ++i)
+        weights.push_back(cWeigh(i, true));
+    for (const BattleMuster* const cpPlace : acPlaces)
+        weights.push_back(cpPlace->Hold >= BattleRoad::kVillages ? cWeigh(kTerritoryCities.size() + cpPlace->Hold - BattleRoad::kVillages, false) : 1.f);
+    return weights;
 }
 
 uint8_t TerritoryService::OwnerOfPlace(size_t aIndex) const noexcept
@@ -1135,14 +1343,18 @@ bool TerritoryService::GetLand(Land& aLand) const noexcept
     std::scoped_lock _(m_lock);
     static TerritoryField s_field;
     static std::vector<TerritoryField::Place> s_for;
+    static std::vector<TerritoryField::Spot> s_cities;
     const std::vector<const BattleMuster*>& cPlaces = m_places.empty() ? Villages() : m_places;
-    const std::vector<TerritoryField::Place> cLand = LandOf(cPlaces);
-    if (s_field.Ids.empty() || cLand != s_for)
+    const std::vector<float> cWeights = WeighPlaces(cPlaces);
+    const std::vector<TerritoryField::Place> cLand = LandOf(cPlaces, cWeights);
+    const std::vector<TerritoryField::Spot> cCities = CityPoints(cWeights);
+    if (s_field.Ids.empty() || cLand != s_for || cCities != s_cities)
     {
         if (!s_field.Unpack(kMapRuns, kMapWide, kMapHigh))
             return false;
-        s_field.Divide(CityPoints(), cLand);
+        s_field.Divide(cCities, cLand);
         s_for = cLand;
+        s_cities = cCities;
     }
     aLand.Wide = s_field.Wide, aLand.High = s_field.High;
     aLand.Left = kMapLeft, aLand.Bottom = kMapBottom, aLand.Step = kMapPoint;
@@ -1186,6 +1398,7 @@ void TerritoryService::PaintLand() noexcept
     const bool cIsReady = m_pPainter->Prepare(cRender.GetDevice(), cOwners);
     const std::vector<uint8_t>& cShown = m_pPainter->Shown();
 
+    FindBreaches(cOwners);
     TerritoryPainter::Look look;
     for (size_t i = 0; i < look.Edge.size(); ++i)
     {
@@ -1201,6 +1414,14 @@ void TerritoryService::PaintLand() noexcept
             edge = ToRgb(cBond == Bond::kAlly ? 0xC4F0C8 : cBond == Bond::kEnemy ? 0xFFB9AE : 0xD0CCC2);
             much = cBond == Bond::kNeutral ? 0.7f : 0.95f;
             isEnemy = cBond == Bond::kEnemy;
+        }
+        else if (m_breaches.contains(static_cast<uint8_t>(i)))
+        {
+            // Enemies in the land: it flickers red until they are gone
+            const float cBeat = 0.35f + 0.25f * std::sin(static_cast<float>(ImGui::GetTime()) * 3.5f);
+            const Rgb cRed = ToRgb(kEnemyColor);
+            fill = {fill.R + (cRed.R - fill.R) * cBeat, fill.G + (cRed.G - fill.G) * cBeat, fill.B + (cRed.B - fill.B) * cBeat};
+            edge = ToRgb(0xFF8A78);
         }
         const float cBy = cIsFirst ? 1.f : cSeconds * kRecolor;
         cToward(m_fill[i].R, fill.R, cBy), cToward(m_fill[i].G, fill.G, cBy), cToward(m_fill[i].B, fill.B, cBy), cToward(m_fill[i].A, much, cBy);
@@ -1258,6 +1479,7 @@ void TerritoryService::PaintLand() noexcept
 void TerritoryService::OnDraw() noexcept
 {
     std::scoped_lock _(m_lock);
+    DrawCalls(*ImGui::GetBackgroundDrawList(), ImGui::GetIO().DisplaySize.x, ImGui::GetIO().DisplaySize.y, m_strength > 0.01f && !m_isCovered);
     if (!CanShow() || m_isCovered)
         return;
     const ImVec2 cSize = ImGui::GetIO().DisplaySize;
@@ -1268,14 +1490,234 @@ void TerritoryService::OnDraw() noexcept
     if (m_strength > 0.01f)
         DrawNames(*pList, cSize.x, cSize.y);
     DrawFallen(*pList, cSize.x, cSize.y);
+    if (m_strength > 0.01f)
+    {
+        DrawPosts(*pList, cSize.x, cSize.y);
+        DrawLeaderWays(*pList, cSize.x, cSize.y);
+        DrawPlans(*pList, cSize.x, cSize.y);
+    }
+    DrawSight(*pList, cSize.x, cSize.y);
+    DrawBreaches(*pList, cSize.x, cSize.y);
     DrawRoadFights(*pList, cSize.x, cSize.y);
     DrawThreats(*pList, cSize.x, cSize.y);
+    if (m_strength > 0.01f)
+        DrawLeaders(*pList, cSize.x, cSize.y);
+    DrawCaptains(*pList, cSize.x, cSize.y);
+    DrawCarriers(*pList, cSize.x, cSize.y);
+    DrawGoals(*pList, cSize.x, cSize.y);
     DrawLegend(*pList, cSize.x, cSize.y);
     DrawWorth(*pList, cSize.x, cSize.y);
     Point(cSize.x, cSize.y);
     DrawFight(*pList, cSize.x, cSize.y);
     m_size = {cSize.x, cSize.y};
     DrawLand(*pList, cSize.x, cSize.y);
+}
+
+namespace
+{
+// Where a point of the world is on the map, in pixels
+std::optional<ImVec2> OnMap(float aX, float aY, float aZ, float aWidth, float aHeight) noexcept
+{
+    NiPoint3 at{}, screen{};
+    at.x = aX, at.y = aY, at.z = aZ;
+    if (!HUDMenuUtils::WorldPtToScreenPt3(at, screen) || screen.z < 0.f || screen.x < 0.f || screen.x > 1.f || screen.y < 0.f || screen.y > 1.f)
+        return std::nullopt;
+    return ImVec2(aWidth * screen.x, aHeight * (1.f - screen.y));
+}
+
+std::string PlaceName(size_t aPlace) noexcept
+{
+    if (aPlace < kTerritoryCities.size())
+        return kTerritoryCities[aPlace].cpName;
+    const auto cSpot = FindSpot(aPlace);
+    return cSpot ? std::string(cSpot->Name) : std::string();
+}
+} // namespace
+
+// A crown for the leader of every side: golden where somebody of the player's side or its friends sees him, grey where he was last
+void TerritoryService::DrawLeaders(ImDrawList& aList, float aWidth, float aHeight) const noexcept
+{
+    constexpr uint32_t kWhite = 0xFFFFFF, kPale = 0xE4E1D8, kGold = 0xF2CE72, kGrey = 0xA9A59B;
+    const Pen cPen(aList, aHeight);
+    const float cU = cPen.Unit;
+    const std::array<float, 2> cMouse{m_isPad ? aWidth / 2.f : m_cursor[0] * aWidth, m_isPad ? aHeight / 2.f : m_cursor[1] * aHeight};
+    const LeaderAt* pPointed = nullptr;
+    ImVec2 pointed{};
+    float closest = 16.f * cU;
+    std::vector<ImVec2> drawn;
+    for (const LeaderAt& leader : m_leaders)
+    {
+        const auto cAt = OnMap(leader.X, leader.Y, HeightAt(leader.X, leader.Y), aWidth, aHeight);
+        const bool cIsHere = leader.Is == NotifyBattle::Leader::kHere;
+        const float cAlpha = cAt ? GetRoom(cAt->x / cU, aWidth / cU) * m_strength * (cIsHere ? 1.f : 0.75f) : 0.f;
+        if (cAlpha <= 0.01f)
+            continue;
+        // Above the spot, the game's own mark of a city is there. Two in one city stand next to each other
+        ImVec2 at(cAt->x, cAt->y - 27.f * cU);
+        while (std::any_of(drawn.begin(), drawn.end(), [&](const ImVec2& acOther) { return std::hypot(acOther.x - at.x, acOther.y - at.y) < 21.f * cU; }))
+            at.x += 23.f * cU;
+        drawn.push_back(at);
+        const TerritorySide& side = GetTerritorySide(leader.Side);
+        const auto cCrown = [&](float aGrow, uint32_t aColor) {
+            const uint32_t cInk = ToInk(aColor, cAlpha);
+            const float cHalf = 9.f * cU + aGrow, cTop = at.y - 7.f * cU - aGrow, cBelow = at.y + 6.f * cU + aGrow, cBand = at.y + 1.f * cU - aGrow * 0.5f;
+            aList.AddRectFilled(ImVec2(at.x - cHalf, cBand), ImVec2(at.x + cHalf, cBelow), cInk);
+            for (const float cWay : {-1.f, 0.f, 1.f})
+            {
+                const float cTip = at.x + cWay * cHalf, cFrom = std::max(at.x - cHalf, cTip - 6.f * cU - aGrow), cTo = std::min(at.x + cHalf, cTip + 6.f * cU + aGrow);
+                aList.AddTriangleFilled(ImVec2(cFrom, cBand + 0.5f), ImVec2(cTip, cTop), ImVec2(cTo, cBand + 0.5f), cInk);
+            }
+        };
+        cCrown(2.5f * cU, 0x000000);
+        cCrown(0.f, cIsHere ? kGold : kGrey);
+        // The color of his side on the band
+        aList.AddRectFilled(ImVec2(at.x - 9.f * cU, at.y + 1.5f * cU), ImVec2(at.x + 9.f * cU, at.y + 4.5f * cU), ToInk(side.Fill, cAlpha));
+        if (leader.Is == NotifyBattle::Leader::kDead)
+        {
+            for (const float cWay : {-1.f, 1.f})
+                aList.AddLine(ImVec2(at.x - cWay * 9.f * cU, at.y - 8.f * cU), ImVec2(at.x + cWay * 9.f * cU, at.y + 7.f * cU), ToInk(0xD8483C, cAlpha), 2.4f * cU);
+        }
+        const float cFar = std::hypot(at.x - cMouse[0], at.y - cMouse[1]);
+        if (cFar < closest)
+            closest = cFar, pPointed = &leader, pointed = at;
+    }
+    if (!pPointed)
+        return;
+    const std::string cWho = BattleLeader::All()[pPointed->Side].cpName, cLeads = "Leads the " + PeopleOf(pPointed->Side);
+    std::string where;
+    switch (pPointed->Is)
+    {
+    case NotifyBattle::Leader::kHere: where = "is here right now"; break;
+    case NotifyBattle::Leader::kDead: where = "is dead"; break;
+    case NotifyBattle::Leader::kSeen: where = pPointed->Minutes == 0 ? "was here a moment ago" : pPointed->Minutes < 60 ? fmt::format("was seen here {} min ago", pPointed->Minutes) : fmt::format("was seen here {} h ago", pPointed->Minutes / 60); break;
+    default: where = "lives here, nobody has seen him yet"; break;
+    }
+    where = cLeads + ", " + where;
+    const float cHalf = std::max(cPen.Wide(16.f, cWho), cPen.Wide(15.f, where)) / 2.f + 14.f * cU, cTop = pointed.y - 58.f * cU;
+    cPen.Plate(pointed.x, cHalf, cTop, cTop + 40.f * cU, 0.85f);
+    cPen.Write(16.f, pointed.x, cTop + 16.f * cU, cWho, ToInk(kWhite, 1.f), 0.5f);
+    cPen.Write(15.f, pointed.x, cTop + 34.f * cU, where, ToInk(kPale, 1.f), 0.5f);
+}
+
+// A helmet's worth of a mark at every commander of the player's side, and under it the men he has left. Who points at one reads the rest
+void TerritoryService::DrawCaptains(ImDrawList& aList, float aWidth, float aHeight) const noexcept
+{
+    constexpr uint32_t kWhite = 0xFFFFFF, kPale = 0xE4E1D8, kGold = 0xF2CE72;
+    const Pen cPen(aList, aHeight);
+    const float cU = cPen.Unit;
+    const std::array<float, 2> cMouse{m_isPad ? aWidth / 2.f : m_cursor[0] * aWidth, m_isPad ? aHeight / 2.f : m_cursor[1] * aHeight};
+    const Captain* pPointed = nullptr;
+    ImVec2 pointed{};
+    float closest = 20.f * cU;
+    for (const Captain& captain : m_captains)
+    {
+        const auto cAt = OnMap(captain.X, captain.Y, HeightAt(captain.X, captain.Y), aWidth, aHeight);
+        const float cAlpha = cAt ? GetRoom(cAt->x / cU, aWidth / cU) : 0.f;
+        if (cAlpha <= 0.01f)
+            continue;
+        const TerritorySide& side = GetTerritorySide(m_sworn);
+        const float cR = 7.f * cU, cPoint = 9.f * cU;
+        // A shield: flat above, pointed below
+        const auto cShield = [&](float aGrow, uint32_t aColor, float aMuch) {
+            const float cL = cAt->x - cR - aGrow, cE = cAt->x + cR + aGrow, cT = cAt->y - cR - aGrow, cM = cAt->y + 1.f * cU, cB = cAt->y + cPoint + aGrow;
+            aList.AddRectFilled(ImVec2(cL, cT), ImVec2(cE, cM), ToInk(aColor, aMuch * cAlpha));
+            aList.AddTriangleFilled(ImVec2(cL, cM), ImVec2(cE, cM), ImVec2(cAt->x, cB), ToInk(aColor, aMuch * cAlpha));
+        };
+        cShield(3.f * cU, 0x000000, 0.7f);
+        cShield(1.5f * cU, captain.Name.empty() ? side.Edge : kGold, 1.f);
+        cShield(0.f, side.Fill, 1.f);
+        if (captain.Is == NotifyBattle::Captain::kFights) // two crossed blades
+        {
+            for (const float cWay : {-1.f, 1.f})
+                aList.AddLine(ImVec2(cAt->x - cWay * 4.f * cU, cAt->y - 4.f * cU), ImVec2(cAt->x + cWay * 4.f * cU, cAt->y + 4.f * cU), ToInk(kWhite, cAlpha), 1.6f * cU);
+        }
+        const std::string cMen = Count(captain.Men);
+        if (captain.Men || captain.Name.empty())
+            cPen.Write(15.f, cAt->x, cAt->y + cPoint + 14.f * cU, cMen, ToInk(kWhite, cAlpha), 0.5f);
+        const float cFar = std::hypot(cAt->x - cMouse[0], cAt->y - cMouse[1]);
+        if (cFar < closest)
+            closest = cFar, pPointed = &captain, pointed = *cAt;
+    }
+    if (!pPointed)
+        return;
+    const std::string cWhere = PlaceName(pPointed->To);
+    const std::string cWho = pPointed->Name.empty() ? "Commander of the " + PeopleOf(m_sworn) : pPointed->Name + ", commander";
+    std::string does = fmt::format("{} {}", Count(pPointed->Men), pPointed->Men == 1 ? "man" : "men");
+    if (pPointed->Is == NotifyBattle::Captain::kLeads)
+        does += " in the platoon";
+    else if (!cWhere.empty())
+        does += (pPointed->Is == NotifyBattle::Captain::kFights ? ", fighting at " : pPointed->Is == NotifyBattle::Captain::kPatrols ? ", on patrol at " : ", marching to ") + cWhere;
+    const float cHalf = std::max(cPen.Wide(16.f, cWho), cPen.Wide(15.f, does)) / 2.f + 14.f * cU, cTop = pointed.y - 58.f * cU;
+    cPen.Plate(pointed.x, cHalf, cTop, cTop + 40.f * cU, 0.85f);
+    cPen.Write(16.f, pointed.x, cTop + 16.f * cU, cWho, ToInk(kWhite, 1.f), 0.5f);
+    cPen.Write(15.f, pointed.x, cTop + 34.f * cU, does, ToInk(kPale, 1.f), 0.5f);
+}
+
+// A letter on the road, or a bird above it
+void TerritoryService::DrawCarriers(ImDrawList& aList, float aWidth, float aHeight) const noexcept
+{
+    constexpr uint32_t kWhite = 0xFFFFFF;
+    const Pen cPen(aList, aHeight);
+    const float cU = cPen.Unit;
+    const auto cNow = Clock::now();
+    const std::array<float, 2> cMouse{m_isPad ? aWidth / 2.f : m_cursor[0] * aWidth, m_isPad ? aHeight / 2.f : m_cursor[1] * aHeight};
+    for (const Carrier& carrier : m_carriers)
+    {
+        if (m_sworn >= kTerritorySides.size() || (carrier.Side != m_sworn && GetBond(m_sworn, carrier.Side) != Bond::kAlly))
+            continue; // birds of others are only heard of because they fly past
+        const float cLeft = std::max(0.f, std::chrono::duration<float>(carrier.Arrives - cNow).count()), cPart = std::clamp(1.f - cLeft / carrier.All, 0.f, 1.f);
+        const bool cIsBird = carrier.What == NotifyBattle::Carrier::kBird;
+        std::array<float, 3> at{};
+        if (cIsBird)
+        {
+            for (size_t i = 0; i < at.size(); ++i)
+                at[i] = carrier.Start[i] + (carrier.End[i] - carrier.Start[i]) * cPart;
+            at[2] = HeightAt(at[0], at[1]) + 1500.f;
+        }
+        else if (const BattleRoad* const pRoad = BattleRoad::Of(carrier.From, carrier.To, carrier.IsAround))
+        {
+            const auto cAt = pRoad->At(pRoad->GetLength() * cPart);
+            at = {cAt.X, cAt.Y, cAt.Z};
+        }
+        else
+            continue;
+        const auto cAt = OnMap(at[0], at[1], at[2], aWidth, aHeight);
+        const float cAlpha = cAt ? GetRoom(cAt->x / cU, aWidth / cU) : 0.f;
+        if (cAlpha <= 0.01f)
+            continue;
+        const TerritorySide& side = GetTerritorySide(carrier.Side);
+        if (cIsBird)
+        {
+            // Two wings that beat
+            const float cBeat = std::sin(static_cast<float>(ImGui::GetTime()) * 7.f) * 3.f * cU, cSpan = 11.f * cU;
+            for (const auto& [color, thick] : {std::pair(0x000000u, 5.5f), std::pair(side.Edge, 3.f)})
+            {
+                for (const float cWay : {-1.f, 1.f})
+                {
+                    aList.AddLine(*cAt, ImVec2(cAt->x + cWay * cSpan * 0.55f, cAt->y - 5.f * cU - cBeat), ToInk(color, cAlpha), thick * cU);
+                    aList.AddLine(ImVec2(cAt->x + cWay * cSpan * 0.55f, cAt->y - 5.f * cU - cBeat), ImVec2(cAt->x + cWay * cSpan, cAt->y - cBeat * 0.3f), ToInk(color, cAlpha), thick * 0.8f * cU);
+                }
+            }
+        }
+        else
+        {
+            // An envelope with a seal in the color of the side
+            const ImVec2 cCorner(cAt->x - 10.f * cU, cAt->y - 6.5f * cU), cEnd(cAt->x + 10.f * cU, cAt->y + 6.5f * cU);
+            aList.AddRectFilled(ImVec2(cCorner.x - 2.f * cU, cCorner.y - 2.f * cU), ImVec2(cEnd.x + 2.f * cU, cEnd.y + 2.f * cU), ToInk(0x000000, 0.7f * cAlpha));
+            aList.AddRectFilled(cCorner, cEnd, ToInk(0xE6D9B8, cAlpha));
+            aList.AddLine(cCorner, ImVec2(cAt->x, cAt->y + 1.5f * cU), ToInk(0x6B5A3A, cAlpha), 1.3f * cU);
+            aList.AddLine(ImVec2(cEnd.x, cCorner.y), ImVec2(cAt->x, cAt->y + 1.5f * cU), ToInk(0x6B5A3A, cAlpha), 1.3f * cU);
+            aList.AddCircleFilled(ImVec2(cAt->x, cAt->y + 1.5f * cU), 3.2f * cU, ToInk(side.Fill, cAlpha));
+        }
+        cPen.Write(14.f, cAt->x, cAt->y + 22.f * cU, ToClock(static_cast<int>(std::ceil(cLeft))), ToInk(kWhite, cAlpha), 0.5f);
+        if (std::hypot(cAt->x - cMouse[0], cAt->y - cMouse[1]) > 16.f * cU)
+            continue;
+        const std::string cTo = PlaceName(carrier.To);
+        const std::string cText = cIsBird ? "A commander's bird, on its way to your leader" : carrier.What == NotifyBattle::Carrier::kLetter ? "Your courier to " + cTo : "Courier with orders" + (cTo.empty() ? std::string() : " for " + cTo);
+        const float cTop = cAt->y - 40.f * cU;
+        cPen.Plate(cAt->x, cPen.Wide(15.f, cText) / 2.f + 14.f * cU, cTop, cTop + 22.f * cU, 0.85f);
+        cPen.Write(15.f, cAt->x, cTop + 16.f * cU, cText, ToInk(kWhite, 1.f), 0.5f);
+    }
 }
 
 // Where every army has walked, in the color of its side, with the places it went through. An army that is no more leaves none
@@ -1399,9 +1841,12 @@ void TerritoryService::DrawNames(ImDrawList& aList, float aWidth, float aHeight)
     }
     const auto& cMiddles = m_pPainter->Middles();
     const std::vector<uint8_t> cOwners = ListOwners();
-    // The places first, so that the flag of a hold lies on top
-    for (size_t n = 0; n < m_places.size() + kTerritoryCities.size(); ++n)
+    // Where names are written already. The holds are measured first, then come the places, then the holds themselves, so that their flags lie on top
+    std::vector<Box> names;
+    for (size_t turn = 0; turn < m_places.size() + 2 * kTerritoryCities.size(); ++turn)
     {
+        const bool cMeasures = turn < kTerritoryCities.size();
+        const size_t n = cMeasures ? m_places.size() + turn : turn - kTerritoryCities.size();
         const bool cIsHold = n >= m_places.size();
         const size_t id = cIsHold ? n - m_places.size() : TerritoryField::kFirstPlace + n;
         if (id >= TerritoryField::kIds || cMiddles[id].X < 0.f)
@@ -1416,11 +1861,14 @@ void TerritoryService::DrawNames(ImDrawList& aList, float aWidth, float aHeight)
         if (!HUDMenuUtils::WorldPtToScreenPt3(at, side))
             continue;
         const float cReach = std::hypot((side.x - screen.x) * aWidth, (side.y - screen.y) * aHeight) / cPen.Unit;
-        const float cSize = cIsHold ? std::clamp(cReach * 0.24f, 14.f, 24.f) : std::clamp(cReach * 0.45f, 11.f, 16.f);
-        const float cSeen = cIsHold ? std::clamp((cReach - 22.f) / 20.f, 0.f, 1.f) * std::clamp((520.f - cReach) / 160.f, 0.f, 1.f) : std::clamp((cReach - 9.f) / 8.f, 0.f, 1.f);
+        const bool cIsGrown = !cIsHold && SizeOfPlace(m_places[n]->Hold) == PlaceSize::kCity; // a city that was built, seen from farther away
+        const float cSize = cIsHold ? std::clamp(cReach * 0.24f, 14.f, 24.f) : cIsGrown ? std::clamp(cReach * 0.55f, 13.f, 20.f) : std::clamp(cReach * 0.45f, 11.f, 16.f);
+        const float cSeen = cIsHold ? std::clamp((cReach - 22.f) / 20.f, 0.f, 1.f) * std::clamp((520.f - cReach) / 160.f, 0.f, 1.f) : std::clamp((cReach - (cIsGrown ? 5.f : 9.f)) / 8.f, 0.f, 1.f);
         // Faint, so that the map stays readable, and in full for the land under the pointer, however far out the map is
         const float cLit = m_lit[id];
         const float cAlpha = m_strength * std::max(cSeen, cLit) * (kFaint + (1.f - kFaint) * cLit) * GetRoom(aWidth * screen.x / cPen.Unit, aWidth / cPen.Unit);
+        // The flag stays faint. What is written under it doesn't, nobody can read a number that hardly shows
+        const float cClear = std::min(1.f, cAlpha / (kFaint + (1.f - kFaint) * cLit) * std::max(0.85f, cLit));
         if (cAlpha <= 0.01f)
             continue;
 
@@ -1437,24 +1885,65 @@ void TerritoryService::DrawNames(ImDrawList& aList, float aWidth, float aHeight)
         const float cUp = cSize * cPen.Unit, cSmall = std::max(11.f, cSize * 0.66f);
         const std::string cWho = Upper(NameOf(cOwner));
         const float cName = cPen.Wide(cSize, cWho) / 2.f, cLine = cPen.Wide(cSmall, below) / 2.f;
+        // The flag itself right in the middle of its land, both lines under it (31/12/2026)
+        constexpr float kFlagWide = 0.6f, kFlagHigh = 0.85f, kToLine = 1.53f; // half of it, and from its middle down to the first line
         float cX = aWidth * screen.x, cY = aHeight * (1.f - screen.y);
-        // In the middle of its land. Only when a mark of the game stands right there, the flag steps up above it
+        // When a mark of the game stands there it steps aside, no farther than it has to
         for (const Box& mark : marks)
         {
-            const float cAcross = (mark.Left + mark.Right) / 2.f - cX, cDown = (mark.Top + mark.Bottom) / 2.f - cY;
-            if (std::abs(cAcross) < 0.9f * cUp && std::abs(cDown) < 0.6f * cUp)
-            {
-                cY = mark.Top - 1.3f * cUp;
-                break;
-            }
+            const float cAcross = cX - (mark.Left + mark.Right) / 2.f, cDown = cY - (mark.Top + mark.Bottom) / 2.f;
+            const float cPushX = 11.f * cPen.Unit + kFlagWide * cUp - std::abs(cAcross), cPushY = 13.f * cPen.Unit + kFlagHigh * cUp - std::abs(cDown);
+            if (cPushX <= 0.f || cPushY <= 0.f)
+                continue;
+            if (cPushX <= cPushY)
+                cX += cAcross < 0.f ? -cPushX : cPushX;
+            else
+                cY += cDown < 0.f ? -cPushY : cPushY;
+            break;
+        }
+        cY += kToLine * cUp;
+        // How many are there and how many belong there: 44/46 when two are dead or carried off, 65/51 when slaves work there too (31/12/2026)
+        const size_t cCounts = cIsHold ? id : m_places[n]->Hold >= BattleRoad::kVillages ? kTerritoryCities.size() + m_places[n]->Hold - BattleRoad::kVillages : m_cities.size();
+        const Worth cWorth = cCounts < m_cities.size() ? m_cities[cCounts] : Worth{};
+        const std::string cFolk = cWorth.PeopleMost || cWorth.People ? fmt::format("{}/{}", cWorth.People, cWorth.PeopleMost) : std::string();
+        const float cFolkWide = cFolk.empty() ? 0.f : cPen.Wide(cSmall, cFolk) + 0.95f * cSmall * cPen.Unit;
+        // A hold and the place under the pointer say whose they are, every other place only what it is called: its color and flag say the rest
+        const bool cSaysWho = cIsHold || cLit > 0.5f;
+        const float cHalfText = std::max({cSaysWho ? cName : 0.f, cLine, cFolkWide / 2.f});
+        const float cFolkDown = (cSaysWho ? cSize * 1.15f : cSize * 0.35f) + cSmall * 1.05f, cTextDown = cFolkDown + (cFolk.empty() ? 0.f : cSmall);
+        const Box text{cX - cHalfText, cY + cSize * 0.35f * cPen.Unit, cX + cHalfText, cY + cTextDown * cPen.Unit};
+        if (cMeasures)
+        {
+            names.push_back(text);
+            continue;
         }
         cPen.Banner(cX, cY - cSize * 2.35f * cPen.Unit, cSize * 1.15f, cOwner, cAlpha);
-        cPen.Write(cSize, cX, cY + cSize * 0.35f * cPen.Unit, cWho, ToInk(ink, cAlpha), 0.5f);
-        cPen.Write(cSmall, cX, cY + cSize * 1.15f * cPen.Unit, below, ToInk(0xFFFFFF, 0.85f * cAlpha), 0.5f);
+        bool isClear = true;
+        if (!cIsHold && cLit <= 0.5f)
+            for (const Box& other : names)
+                isClear = isClear && (text.Right < other.Left || text.Left > other.Right || text.Bottom < other.Top || text.Top > other.Bottom);
+        if (isClear)
+        {
+            if (cSaysWho)
+                cPen.Write(cSize, cX, cY + cSize * 0.35f * cPen.Unit, cWho, ToInk(ink, cAlpha), 0.5f);
+            cPen.Write(cSmall, cX, cY + cSize * (cSaysWho ? 1.15f : 0.35f) * cPen.Unit, below, ToInk(cSaysWho || m_chosen < 0 ? 0xFFFFFF : ink, 0.9f * cClear), 0.5f);
+            if (!cFolk.empty())
+            {
+                // Head and shoulders, then the numbers
+                const uint32_t cFolkInk = ToInk(cWorth.People < cWorth.PeopleMost ? 0xFFB9A8 : cWorth.People > cWorth.PeopleMost ? 0xB4ECB9 : 0xE9E4D6, cClear);
+                const float cS = cSmall * cPen.Unit, cFrom = cX - cFolkWide / 2.f, cFoot = cY + cFolkDown * cPen.Unit;
+                aList.AddCircleFilled(ImVec2(cFrom + 0.33f * cS, cFoot - 0.56f * cS), 0.17f * cS, cFolkInk, 12);
+                aList.PathArcTo(ImVec2(cFrom + 0.33f * cS, cFoot), 0.32f * cS, 3.14159f, 6.28318f, 12);
+                aList.PathFillConvex(cFolkInk);
+                cPen.Write(cSmall, cFrom + 0.95f * cS, cFoot, cFolk, cFolkInk);
+            }
+            if (!cIsHold)
+                names.push_back(text);
+        }
         if (!cIsHold && cAlpha > 0.2f)
         {
-            const float cHalf = std::max({0.65f * cUp, cName, cLine});
-            s_written.push_back({cX - cHalf, cY - 2.45f * cUp, cX + cHalf, cY + 1.3f * cUp});
+            const float cHalf = std::max(0.65f * cUp, isClear ? cHalfText : 0.f);
+            s_written.push_back({cX - cHalf, cY - 2.45f * cUp, cX + cHalf, isClear ? text.Bottom : cY + 0.3f * cUp});
         }
     }
 }
@@ -1578,7 +2067,7 @@ void TerritoryService::DrawLegend(ImDrawList& aList, float aWidth, float aHeight
     const float cU = cPen.Unit, cLeft = 40.f * cU, cAlpha = m_strength;
     // Always there, so that everybody finds it
     const float cFoot = 612.f * cU;
-    const float cWide = cPen.Key(cLeft, cFoot, "T", 1.f);
+    const float cWide = cPen.Key(cLeft, cFoot, ModKeys::NameOf(ModKeys::Code(ModKeys::kMapColors)).c_str(), 1.f);
     cPen.Write(16.f, cLeft + cWide + 7.f * cU, cFoot, m_isOn ? "Hide territories" : "Territories", IM_COL32(255, 255, 255, 235));
     if (cAlpha < 0.01f)
         return;
@@ -1643,6 +2132,7 @@ void TerritoryService::DrawLegend(ImDrawList& aList, float aWidth, float aHeight
 // What the chosen side is worth: how many people, what they earn, and how many soldiers that makes
 void TerritoryService::DrawWorth(ImDrawList& aList, float aWidth, float aHeight) const noexcept
 {
+    s_detailsFrom = FLT_MAX;
     if (m_strength < 0.01f || m_pinning > 0.99f || m_chosen < 0 || static_cast<size_t>(m_chosen) >= m_sides.size())
         return; // the panel of a piece of land takes its place
     const Pen cPen(aList, aHeight);
@@ -1652,13 +2142,35 @@ void TerritoryService::DrawWorth(ImDrawList& aList, float aWidth, float aHeight)
     constexpr float kTop = 74.f;
     constexpr uint32_t kWhite = 0xFFFFFF, kPale = 0xE4E1D8, kGrey = 0xC9C5BB, kGold = 0xF2CE72;
 
-    std::vector<size_t> cities;
-    for (size_t i = 0; i < m_owners.size() && i < m_cities.size() && i < kTerritoryCities.size(); ++i)
+    // Its cities, and beside them its towns and settlements (31/12/2026)
+    struct Group
     {
-        if (m_owners[i] == cSide)
-            cities.push_back(i);
+        const char* cpName;
+        PlaceSize Size;
+        float High, Text; // of a row
+        std::vector<size_t> Places;
+    };
+    std::array<Group, 3> groups{{{"CITIES", PlaceSize::kCity, 23.f, 17.f, {}}, {"TOWNS", PlaceSize::kTown, 20.f, 16.f, {}}, {"SETTLEMENTS", PlaceSize::kSettlement, 18.f, 15.f, {}}}};
+    uint32_t camps = 0;
+    for (size_t i = 0; i < m_owners.size() && i < m_cities.size(); ++i)
+    {
+        if (m_owners[i] != cSide)
+            continue;
+        const size_t cPlace = PlaceAt(i);
+        const BattleMuster* const cpPost = i < kTerritoryCities.size() ? nullptr : BattleMuster::At(cPlace);
+        if (i >= kTerritoryCities.size() && (!cpPost || cpPost->Is == BattleMuster::Kind::kCamp || cpPost->Is == BattleMuster::Kind::kHome))
+        {
+            camps += cpPost != nullptr;
+            continue;
+        }
+        for (Group& group : groups)
+        {
+            if (group.Size == SizeOfPlace(cPlace))
+                group.Places.push_back(i);
+        }
     }
-    std::stable_sort(cities.begin(), cities.end(), [&](size_t aLeft, size_t aRight) { return m_cities[aLeft].People > m_cities[aRight].People; });
+    for (Group& group : groups)
+        std::stable_sort(group.Places.begin(), group.Places.end(), [&](size_t aLeft, size_t aRight) { return m_cities[aLeft].People > m_cities[aRight].People; });
 
     // Whatever the server doesn't count yet isn't shown at all, for no side
     const auto cAny = [&](uint32_t Worth::*apField) {
@@ -1675,39 +2187,39 @@ void TerritoryService::DrawWorth(ImDrawList& aList, float aWidth, float aHeight)
         uint32_t Color;
     };
     std::vector<Column> chain{{"PEOPLE", "PEOPLE", &Worth::People, kWhite}}, columns = chain;
-    if (cHasCaptives)
+    // Gold and soldiers of the others the server keeps to itself (31/12/2026)
+    const bool cIsSecret = !cWorth.Gold && !cWorth.Soldiers && !cWorth.NewSoldiers && !(m_sworn < kTerritorySides.size() && (cSide == m_sworn || GetBond(m_sworn, cSide) == Bond::kAlly));
+    if (cHasCaptives && !cIsSecret)
         columns.push_back({"CAPTIVES", "CAPTIVES", &Worth::Captives, kPale});
-    if (cHasGold)
+    if (cHasGold && !cIsSecret)
     {
         chain.push_back({"GOLD", "GOLD EARNED", &Worth::Gold, kGold});
         columns.push_back(chain.back());
     }
-    chain.push_back({"SOLDIERS", "NEW SOLDIERS", &Worth::NewSoldiers, kWhite});
-    columns.push_back(chain.back());
+    if (!cIsSecret)
+    {
+        chain.push_back({"SOLDIERS", "NEW SOLDIERS", &Worth::NewSoldiers, kWhite});
+        columns.push_back(chain.back());
+    }
 
     std::vector<std::tuple<const char*, std::string, uint32_t>> lines;
-    if (cHasCaptives)
-        lines.emplace_back("Captives among them", Count(cWorth.Captives), kWhite);
-    // What the cities don't earn, their homeland sends
+    if (cIsSecret)
+        lines.emplace_back("Gold and soldiers", "unknown, send spies", kGrey);
+    if (cHasCaptives && !cIsSecret)
+        lines.emplace_back("Captives", Count(cWorth.Captives), kWhite);
+    // What its places don't earn, their homeland sends
     uint32_t earned = 0;
-    for (const size_t cCity : cities)
-        earned += m_cities[cCity].Gold;
-    // Its villages and farms, all of them together
-    uint32_t villages = 0, folk = 0;
-    for (size_t i = kTerritoryCities.size(); i < m_owners.size() && i < m_cities.size(); ++i)
-    {
-        if (m_owners[i] == cSide)
-            ++villages, folk += m_cities[i].People, earned += m_cities[i].Gold;
-    }
-    if (villages)
-        lines.emplace_back("Villages and farms", fmt::format("{} with {} people", villages, Count(folk)), kWhite);
+    for (size_t i = 0; i < m_owners.size() && i < m_cities.size(); ++i)
+        earned += m_owners[i] == cSide ? m_cities[i].Gold : 0;
+    if (camps)
+        lines.emplace_back("War camps", Count(camps), kWhite);
     if (cWorth.Gold > earned)
         lines.emplace_back("From home", Count(cWorth.Gold - earned) + " gold", kGold);
     if (cWorth.MostSoldiers || cWorth.Soldiers)
         lines.emplace_back("Army", cWorth.MostSoldiers ? Count(cWorth.Soldiers) + " of " + Count(cWorth.MostSoldiers) : Count(cWorth.Soldiers), kWhite);
     if (cWorth.Gear)
         lines.emplace_back("Gear", Count(cWorth.Gear) + " of 4", kWhite);
-    if (cHasTreasury && cSide < m_treasuries.size())
+    if (cHasTreasury && !cIsSecret && cSide < m_treasuries.size())
         lines.emplace_back("Treasury", Count(m_treasuries[cSide]) + " gold", kGold);
     if (cSide < m_standings.size() && m_standings[cSide])
     {
@@ -1715,8 +2227,17 @@ void TerritoryService::DrawWorth(ImDrawList& aList, float aWidth, float aHeight)
         lines.emplace_back("Your standing", Signed(cValue), cValue > 0 ? 0x7FE08C : cValue < 0 ? 0xFF6A5C : kWhite);
     }
 
-    const float cBottom = kTop + 114.f + 22.f * static_cast<float>(lines.size()) + (cities.empty() ? 0.f : 38.f + 24.f * static_cast<float>(cities.size()));
-    cPen.Dim(aWidth, cLeft, cLeft - 110.f * cU, kTop * cU, cBottom * cU, cAlpha);
+    // The small ones by twos, with nothing but their people. Under the cities as long as that fits, otherwise in a column of their own beside them
+    constexpr float kFoot = 628.f, kHead = 38.f, kApart = 30.f, kWide = 300.f, kSmallWide = 262.f, kGap = 16.f;
+    const auto cRows = [&](size_t aGroup) { return aGroup ? (groups[aGroup].Places.size() + 1) / 2 : groups[aGroup].Places.size(); };
+    const auto cHigh = [&](size_t aGroup) { return cRows(aGroup) ? kHead + groups[aGroup].High * static_cast<float>(cRows(aGroup)) : 0.f; };
+    const float cListed = kTop + 114.f + 22.f * static_cast<float>(lines.size()), cSmall = cHigh(1) + cHigh(2);
+    const bool cIsBeside = cSmall > 0.f && cListed + cHigh(0) + cSmall > kFoot;
+    const float cTight = cIsBeside ? std::min(1.f, (kFoot - kTop) / cSmall) : 1.f;
+    const float cBottom = cIsBeside ? std::max(cListed + cHigh(0), kTop + cSmall * cTight) : cListed + cHigh(0) + cSmall;
+    const float cEdge = cIsBeside ? cLeft - (kSmallWide + kApart) * cU : cLeft;
+    s_detailsFrom = cEdge / cU;
+    cPen.Dim(aWidth, cEdge, cEdge - 60.f * cU, kTop * cU, cBottom * cU, cAlpha);
     cPen.Banner(cLeft + 13.f * cU, (kTop - 2.f) * cU, 20.f, cSide, cAlpha);
     const std::string cName = Upper(NameOf(cSide));
     const float cBegin = cLeft + 34.f * cU;
@@ -1744,22 +2265,57 @@ void TerritoryService::DrawWorth(ImDrawList& aList, float aWidth, float aHeight)
         cPen.Write(17.f, cRight, y * cU, text, ToInk(color, cAlpha), 1.f);
         y += 22.f;
     }
-    if (cities.empty())
-        return;
-    cPen.Rule(cLeft, cRight, (y - 6.f) * cU, cAlpha);
-    y += 16.f;
-    const auto cEnd = [&](size_t aColumn) { return cRight - static_cast<float>(columns.size() - 1 - aColumn) * 55.f * cU; };
-    for (size_t i = 0; i < columns.size(); ++i)
-        cPen.Write(13.f, cEnd(i), y * cU, columns[i].cpName, ToInk(kGrey, cAlpha), 1.f);
-    for (const size_t cCity : cities)
+    const auto cNameAt = [&](size_t aIndex) { return aIndex < kTerritoryCities.size() ? std::string(kTerritoryCities[aIndex].cpName) : NameOfPlace(*BattleMuster::At(PlaceAt(aIndex))); };
+    if (!groups[0].Places.empty())
     {
-        y += 23.f;
-        cPen.Write(17.f, cLeft, y * cU, kTerritoryCities[cCity].cpName, ToInk(kWhite, cAlpha));
+        const auto cEnd = [&](size_t aColumn) { return cRight - static_cast<float>(columns.size() - 1 - aColumn) * 55.f * cU; };
+        cPen.Rule(cLeft, cRight, (y - 6.f) * cU, cAlpha);
+        y += 16.f;
+        cPen.Write(13.f, cLeft, y * cU, groups[0].cpName, ToInk(kGrey, cAlpha));
         for (size_t i = 0; i < columns.size(); ++i)
+            cPen.Write(13.f, cEnd(i), y * cU, columns[i].cpName, ToInk(kGrey, cAlpha), 1.f);
+        for (const size_t cIndex : groups[0].Places)
         {
-            const uint32_t cNumber = m_cities[cCity].*columns[i].pField;
-            cPen.Write(17.f, cEnd(i), y * cU, cNumber ? Count(cNumber) : "-", ToInk(columns[i].Color, cAlpha), 1.f);
+            y += groups[0].High;
+            const std::string cCalled = cNameAt(cIndex);
+            cPen.Write(cPen.Fit(groups[0].Text, cCalled, cEnd(0) - cPen.Wide(groups[0].Text, "000") - 8.f * cU - cLeft), cLeft, y * cU, cCalled, ToInk(kWhite, cAlpha));
+            for (size_t i = 0; i < columns.size(); ++i)
+            {
+                const uint32_t cNumber = m_cities[cIndex].*columns[i].pField;
+                cPen.Write(groups[0].Text, cEnd(i), y * cU, cNumber ? Count(cNumber) : "-", ToInk(columns[i].Color, cAlpha), 1.f);
+            }
         }
+        y += 22.f;
+    }
+    if (cIsBeside)
+    {
+        // The middle of the map is full of names, more dark behind so that these can be read
+        aList.AddRectFilled(ImVec2(cEdge - 12.f * cU, (kTop - 8.f) * cU), ImVec2(cEdge + (kSmallWide + 12.f) * cU, (kTop + cSmall * cTight - 4.f) * cU), ToInk(0x000000, 0.5f * cAlpha), 4.f * cU);
+        y = kTop + 6.f;
+    }
+    const float cFrom = cEdge, cTo = cEdge + (cIsBeside ? kSmallWide : kWide) * cU, cHalf = (cTo - cFrom - kGap * cU) / 2.f;
+    for (size_t g = 1; g < groups.size(); ++g)
+    {
+        const std::vector<size_t>& cPlaces = groups[g].Places;
+        if (cPlaces.empty())
+            continue;
+        uint32_t folk = 0;
+        for (const size_t cIndex : cPlaces)
+            folk += m_cities[cIndex].People;
+        cPen.Rule(cFrom, cTo, (y - 6.f * cTight) * cU, cAlpha);
+        y += 16.f * cTight;
+        cPen.Write(13.f, cFrom, y * cU, fmt::format("{} {}", cPlaces.size(), cPlaces.size() == 1 ? std::string(groups[g].cpName, std::strlen(groups[g].cpName) - 1) : std::string(groups[g].cpName)), ToInk(kGrey, cAlpha));
+        cPen.Write(13.f, cTo, y * cU, Count(folk) + " PEOPLE", ToInk(kGrey, cAlpha), 1.f);
+        const float cText = groups[g].Text * std::max(0.8f, cTight);
+        for (size_t i = 0; i < cPlaces.size(); ++i)
+        {
+            const float cX = cFrom + (i < cRows(g) ? 0.f : cHalf + kGap * cU), cY = (y + groups[g].High * cTight * static_cast<float>(i % cRows(g) + 1)) * cU;
+            const std::string cCalled = cNameAt(cPlaces[i]);
+            const uint32_t cFolk = m_cities[cPlaces[i]].People;
+            cPen.Write(cPen.Fit(cText, cCalled, cHalf - cPen.Wide(cText, "00") - 6.f * cU), cX, cY, cCalled, ToInk(kWhite, cAlpha));
+            cPen.Write(cText, cX + cHalf, cY, cFolk ? Count(cFolk) : "-", ToInk(kPale, cAlpha), 1.f);
+        }
+        y += (groups[g].High * static_cast<float>(cRows(g)) + 22.f) * cTight;
     }
 }
 
@@ -1873,11 +2429,11 @@ void TerritoryService::DrawFight(ImDrawList& aList, float aWidth, float aHeight)
     const float cHigh = 62.f + DrawParties(aList, aHeight, m_pointed, 0.f, 1000.f, 0.f, 0.f) + 10.f;
 
     // Beside the mark and below its name. Where that doesn't fit, above it and beside the countdown
-    const float cStageWide = aWidth / cU, cMarkX = (*cPlace)[0] / cU, cMarkY = (*cPlace)[1] / cU;
+    const float cStageWide = std::min(aWidth / cU, s_detailsFrom), cMarkX = (*cPlace)[0] / cU, cMarkY = (*cPlace)[1] / cU;
     float top = cMarkY + 24.f, aside = 40.f;
     if (top + cHigh > 632.f)
         top = std::max(8.f, std::min(cMarkY - 24.f, 632.f) - cHigh), aside = 135.f;
-    const float cLeftEdge = cMarkX + aside + kWide < cStageWide - 12.f ? cMarkX + aside : std::max(8.f, cMarkX - aside - kWide);
+    const float cLeftEdge = cMarkX + aside + kWide < cStageWide - 12.f ? cMarkX + aside : std::max(8.f, std::min(s_detailsFrom - kWide, cMarkX - aside - kWide + (s_detailsFrom < cMarkX + aside + kWide ? 60.f : 0.f)));
     const float cLeft = (cLeftEdge + kEdge) * cU, cRight = (cLeftEdge + kWide - kEdge) * cU;
     cPen.Frame(cLeftEdge * cU, top * cU, (cLeftEdge + kWide) * cU, (top + cHigh) * cU, cAlpha);
 
@@ -1975,13 +2531,15 @@ float TerritoryService::DrawParties(ImDrawList& aList, float aHeight, const Figh
 }
 
 #include "TerritoryPanel.inl"
+#include "TerritorySight.inl"
+#include "TerritoryGoals.inl"
 
 void TerritoryService::Test(const std::string& acLine) noexcept
 {
     std::istringstream words(acLine);
     std::string skip, what;
     words >> skip >> what;
-    if (TestPanel(what, words))
+    if (TestPanel(what, words) || m_pBirds->Test(what))
         return;
     if (what == "battle") // the city or 255, x, y, z, and for every side: which one, 1 if it attacks, soldiers, how many it sent, seconds. Alone: none
     {

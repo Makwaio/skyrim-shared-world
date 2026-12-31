@@ -4,6 +4,7 @@
 #include <World.h>
 #include <Events/PapyrusFunctionRegisterEvent.h>
 #include <Services/PapyrusService.h>
+#include <Services/NpcTalkService.h>
 #include <Forms/TESForm.h>
 #include <Misc/GameVM.h>
 #include <Actor.h>
@@ -21,12 +22,28 @@ TBindEverythingToScript* RealBindEverythingToScript = nullptr;
 TSignaturesMatch* RealSignaturesMatch = nullptr;
 TCompareVariables* RealCompareVariables = nullptr;
 
+// "Take me to jail" in the talk with a guard: they walk there with their hands bound (NpcTalkService::GiveUpTo). Only what scripts call
+// comes through here, our own calls have the game's function
+using TSendPlayerToJail = void(__fastcall*)(BSScript::IVirtualMachine*, uint32_t, const TESFaction*, bool, bool);
+static TSendPlayerToJail s_sendPlayerToJail = nullptr;
+static void __fastcall ToJailLedOff(BSScript::IVirtualMachine* apMachine, uint32_t aStack, const TESFaction* apFaction, bool aTakesAll, bool aIsReal)
+{
+    if (aIsReal && World::Get().ctx().contains<NpcTalkService>() && World::Get().ctx().at<NpcTalkService>().GiveUpTo(0))
+        return;
+    s_sendPlayerToJail(apMachine, aStack, apFaction, aTakesAll, aIsReal);
+}
+
 void TP_MAKE_THISCALL(HookRegisterPapyrusFunction, BSScript::IVirtualMachine, NativeFunction* apFunction)
 {
     // At once, not through the runner: that one only starts with the first frame in the world, and while the first save is
     // still loading somebody may already use a door
     const PapyrusFunctionRegisterEvent cEvent(apFunction->functionName.AsAscii(), apFunction->typeName.AsAscii(), apFunction->functionAddress);
     World::Get().ctx().at<PapyrusService>().HandlePapyrusFunctionEvent(cEvent);
+    if (!std::strcmp(apFunction->functionName.AsAscii(), "SendPlayerToJail") && !std::strcmp(apFunction->typeName.AsAscii(), "Faction") && apFunction->functionAddress != reinterpret_cast<void*>(&ToJailLedOff))
+    {
+        s_sendPlayerToJail = reinterpret_cast<TSendPlayerToJail>(apFunction->functionAddress);
+        apFunction->functionAddress = reinterpret_cast<void*>(&ToJailLedOff);
+    }
 
     TiltedPhoques::ThisCall(RealRegisterPapyrusFunction, apThis, apFunction);
 }

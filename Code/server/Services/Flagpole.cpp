@@ -31,6 +31,13 @@ bool Flagpole::Stand(const Rules& acRules, std::span<const Crowd> acCrowds, doub
         cFalls(aSeconds / std::max(acRules.Drops, 1.));
         return false;
     }
+    if (first.Men < (first.Least ? first.Least : acRules.Least))
+    {
+        // Too few to raise one. But when there's nobody else, what others have done to their own comes to nothing
+        if (first.Side == Side && !cOthers)
+            cFalls(aSeconds / std::max(acRules.Drops, 1.));
+        return false;
+    }
     double done = PaceOf(acRules, first.Men > cOthers ? first.Men - cOthers : 0) * (Side == kNobody ? 2. : 1.) * aSeconds;
     if (Raises != kNobody && Raises != first.Side)
     {

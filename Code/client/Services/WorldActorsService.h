@@ -29,6 +29,11 @@ struct WorldActorsService
 
     // What the server called this actor, when it's one of its extra enemies
     [[nodiscard]] GameId GetSpawnTag(uint32_t aFormId) const noexcept;
+    // Where a guard of the slaves was put down, he stays there. Nothing for everybody else
+    [[nodiscard]] std::optional<NiPoint3> GetPostOf(uint32_t aFormId) const noexcept;
+
+    // Its body is on the way to another place and only out of sight for a moment
+    [[nodiscard]] bool IsLaying(uint32_t aFormId) const noexcept;
 
     // The game's own gift menu, for another player's character
     void OpenGiveMenu(uint32_t aActorId) noexcept;
@@ -107,9 +112,17 @@ struct WorldActorsService
     Vector<PendingSpawn> m_spawns;
     Vector<PendingKill> m_kills;
     Vector<Laying> m_laying;
+    struct ToldPlace // where a body belongs, and how often this game was told so
+    {
+        NiPoint3 Position{};
+        TimePoint Since{};
+        uint32_t Times{};
+    };
+    std::map<uint32_t, ToldPlace> m_toldPlaces;
     std::map<uint32_t, bool> m_back; // brought back, not seen alive in this game yet: form id, only if the game cleared the body away
     TimePoint m_lastBack{};
     std::map<uint32_t, GameId> m_spawned; // form id in this game, tag
+    std::map<uint32_t, NiPoint3> m_mineGuards; // where they stand
     TimePoint m_lastCheck{};
     TimePoint m_lastPlacing{};
 

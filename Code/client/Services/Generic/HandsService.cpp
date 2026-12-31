@@ -1,7 +1,17 @@
 #include <TiltedOnlinePCH.h>
+#include <Services/ModKeys.h>
 
+#include <Services/BattleService.h>
+#include <Services/CapeCloth.h>
+#include <Services/ClawDraw.h>
+#include <Services/WhipRope.h>
 #include <Services/FirstPersonBody.h>
+#include <Services/GateService.h>
 #include <Services/HandsService.h>
+#include <Services/HitFeel.h>
+#include <Services/MapHands.h>
+#include <Services/FeetGuard.h>
+#include <Services/GoreService.h>
 #include <Services/NpcTalkService.h>
 #include <Services/PapyrusService.h>
 #include <Services/SharedCharacter.h>
@@ -28,12 +38,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 
 namespace
 {
 using Clock = std::chrono::steady_clock;
 
-constexpr int kKey = 'U';
 constexpr float kReaches = 190.f;              // so near somebody has to be to be offered a hand
 constexpr float kApart = 52.f;                 // from the middle of one to the middle of the other
 constexpr float kTooFar = 105.f, kTooClose = 20.f; // no arm gets there, or they stand in each other
@@ -97,6 +108,16 @@ void TurnAll(NiAVObject* apObject, const Turn& acTurn, const Vec& acAbout, int a
     for (uint16_t i = 0; pNode && i < pNode->children.length; ++i)
         if (NiAVObject* pChild = pNode->children.data[i])
             TurnAll(pChild, acTurn, acAbout, aDeep + 1);
+}
+
+// The node and all that hangs on it, a piece further
+void ShiftAll(NiAVObject* apObject, const Vec& acBy, int aDeep = 0) noexcept
+{
+    PlacedOf(apObject).At += acBy;
+    NiNode* pNode = aDeep < 24 ? AsNode(apObject) : nullptr;
+    for (uint16_t i = 0; pNode && i < pNode->children.length; ++i)
+        if (NiAVObject* pChild = pNode->children.data[i])
+            ShiftAll(pChild, acBy, aDeep + 1);
 }
 
 Vec Unit(const Vec& acV) noexcept
@@ -317,15 +338,112 @@ float Flat(const NiPoint3& acA, const NiPoint3& acB) noexcept
     return std::hypot(acA.x - acB.x, acA.y - acB.y);
 }
 
+// Skyrim widens the view by a tenth the moment one sprints and takes it back just as suddenly (1.7.104, no setting for it).
+// It works the view out anew for every picture, so what it wants is eased to here, just before the world is drawn.
+// sprint-view.txt next to the program, for trying: the seconds the change takes (0.45), "off" leaves it as the game has it
+float SprintViewSeconds() noexcept
+{
+    static float s_seconds = 0.45f;
+    static Clock::time_point s_next{};
+    const auto cNow = Clock::now();
+    if (cNow < s_next)
+        return s_seconds;
+    s_next = cNow + std::chrono::seconds(1);
+    s_seconds = 0.45f;
+    std::ifstream file(std::filesystem::path(TiltedPhoques::GetPath()) / "sprint-view.txt");
+    if (std::string word; file >> word)
+    {
+        const float cNumber = std::strtof(word.c_str(), nullptr);
+        if (word == "off")
+            s_seconds = 0.f;
+        else if (cNumber > 0.f && cNumber <= 30.f)
+            s_seconds = cNumber;
+    }
+    return s_seconds;
+}
+
+void SoftenSprintView() noexcept
+{
+    static const float* s_pView = nullptr;
+    static Clock::time_point s_before{}, s_sprinted{};
+    static float s_wanted = 0.f, s_shown = 0.f, s_speed = 0.f, s_left = 0.f;
+
+    const auto cNow = Clock::now();
+    const float cDelta = std::clamp(std::chrono::duration<float>(cNow - s_before).count(), 0.f, 0.05f);
+    s_before = cNow;
+
+    auto* pPlayer = PlayerCharacter::Get();
+    auto* pCamera = PlayerCamera::Get();
+    NiNode* pRoot = pCamera ? pCamera->TESCamera::cameraRoot.object : nullptr;
+    NiAVObject* pLens = pRoot && pRoot->children.length ? pRoot->children.data[0] : nullptr;
+    const TESCameraState* pState = pCamera ? pCamera->TESCamera::currentState : nullptr;
+    const float cSeconds = SprintViewSeconds();
+    if (!pPlayer || !pLens || !pState || cSeconds <= 0.f)
+    {
+        s_pView = nullptr;
+        return;
+    }
+    // 1.7.104: of a camera, what it sees: left, right, top, bottom
+    float* pView = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(pLens) + 0x150);
+    const float cRight = pView[1];
+    if (!(cRight > 0.05f && cRight < 20.f))
+        return;
+    // Not what was left there last time: the game has worked it out again
+    if (s_pView != pView || cRight != s_left)
+        s_wanted = cRight;
+    if ((pPlayer->actorState.flags1 >> 8 & 1) != 0)
+        s_sprinted = cNow;
+
+    // Only around a sprint, and only in the two usual views: every other change of the view stays as quick as it was
+    const bool cEases = s_pView == pView && cNow - s_sprinted < std::chrono::seconds(2) &&
+        (pState->id == TESCameraState::kFirstPerson || pState->id == TESCameraState::kThirdPerson);
+    s_pView = pView;
+    if (cEases)
+    {
+        // A spring that doesn't swing: it sets off softly, arrives softly and turns round as softly when the key is let go
+        const float cPull = 5.f / cSeconds, cOff = s_shown - s_wanted, cFade = std::exp(-cPull * cDelta);
+        const float cStep = (s_speed + cPull * cOff) * cDelta;
+        s_speed = (s_speed - cPull * cStep) * cFade;
+        s_shown = s_wanted + (cOff + cStep) * cFade;
+    }
+    else
+    {
+        s_shown = s_wanted;
+        s_speed = 0.f;
+    }
+    if (std::abs(s_shown - cRight) > 0.0002f)
+    {
+        const float cHow = s_shown / cRight;
+        for (int i = 0; i < 4; ++i)
+            pView[i] *= cHow;
+    }
+    s_left = pView[1];
+}
+
 // 1.7.104: what Main::Update calls to have the picture drawn, right after everybody has been moved
 using TDraw = uint64_t(void*);
 TDraw* RealDraw = nullptr;
 
 uint64_t HookDraw(void* apMain)
 {
+    MapHands::Before();
     if (auto* pHands = World::Get().ctx().find<HandsService>())
         pHands->Bend();
+    if (auto* pGates = World::Get().ctx().find<GateService>())
+        pGates->Pose();
+    if (auto* pBattles = World::Get().ctx().find<BattleService>())
+        pBattles->PoseOnLadders();
+    ClawDraw::Pose();
+    SoftenSprintView();
+    FeetGuard::Before();
+    HitFeel::Draw();
+    FeetGuard::Drawn();
     FirstPersonBody::Draw();
+    MapHands::Draw(); // the own body is where the eyes want it now
+    if (auto* pGore = World::Get().ctx().find<GoreService>())
+        pGore->Draw();
+    WhipRope::Draw(); // out of the hand where it is now
+    CapeCloth::Draw(); // last: the capes hang on where everybody is now
     return RealDraw(apMain);
 }
 
@@ -390,7 +508,7 @@ void HandsService::OnHands(const NotifyHands& acMessage) noexcept
     }
     spdlog::info("Hands: {:X} {} {:X}", pWho->formID, cIsOffer ? "holds out a hand to" : pair.IsLed ? "goes along hand in hand with" : "holds the hand of", pWhom->formID);
     if (cIsOffer && pWhom == pPlayer)
-        Utils::ShowHudMessage(fmt::format("{} holds out a hand to you. Press U to take it.", NameOf(pWho)).c_str());
+        Utils::ShowHudMessage(fmt::format("{} holds out a hand to you. Press {} to take it.", NameOf(pWho), ModKeys::NameOf(ModKeys::Code(ModKeys::kHands))).c_str());
     else if (cIsOffer && pWho == pPlayer)
         Utils::ShowHudMessage(fmt::format("You hold out your hand to {}.", NameOf(pWhom)).c_str());
 }
@@ -489,7 +607,7 @@ void HandsService::Lead(Pair& aPair, Actor* apWho, Actor* apWhom) noexcept
 
 void HandsService::UpdateKey() noexcept
 {
-    const bool cIsDown = m_transport.IsOnline() && VoiceService::IsKeyDown(kKey);
+    const bool cIsDown = m_transport.IsOnline() && VoiceService::IsKeyDown(ModKeys::Code(ModKeys::kHands));
     if (cIsDown && !m_isKeyDown)
     {
         static const BSFixedString s_menus[] = {"Dialogue Menu", "InventoryMenu", "MagicMenu", "ContainerMenu", "BarterMenu", "GiftMenu", "MapMenu", "Journal Menu", "Book Menu", "Lockpicking Menu", "FavoritesMenu", "TweenMenu", "Sleep/Wait Menu", "StatsMenu", "MessageBoxMenu"};
@@ -645,4 +763,93 @@ void HandsService::BendPair(Pair& aPair, float aDelta) noexcept
         BendArm(pWhom, theirs, cGrip, cPalm * -1.f, Beside(Unit(cDown - cAcross * kCross), cPalm), cAhead * -1.f + cAcross * 0.35f, cHow, 1.f);
     cKeep(mine, aPair.Bent[0]);
     cKeep(theirs, aPair.Bent[1]);
+}
+
+void HandsService::Hold(Actor* apActor, const glm::vec3& acLeft, const glm::vec3& acRight, const glm::vec3& acShift, float aHow, std::array<float, 3>& aLeftAt) noexcept
+{
+    NiNode* pBody = apActor->GetNiNode();
+    if (!pBody || (apActor == PlayerCharacter::Get() && IsFirstPerson()))
+        return;
+    const Vec& cAt = PlacedOf(pBody).At;
+    if (cAt.x == aLeftAt[0] && cAt.y == aLeftAt[1] && cAt.z == aLeftAt[2])
+        return;
+    const float cHow = std::clamp(aHow, 0.f, 1.f);
+    ShiftAll(pBody, acShift * cHow);
+    const Vec cAhead = Ahead(apActor), cDown{0.f, 0.f, -1.f}, cRightSide{cAhead.y, -cAhead.x, 0.f};
+    for (const bool cIsRight : {false, true})
+    {
+        Arm arm;
+        if (!Find(apActor, cIsRight, arm))
+            continue;
+        const Vec cOut = cIsRight ? cRightSide : cRightSide * -1.f;
+        BendArm(apActor, arm, (cIsRight ? acRight : acLeft) + Vec{0.f, 0.f, 3.f}, cDown, cAhead, cDown - cAhead * 0.5f + cOut * 0.4f, cHow, 0.9f);
+    }
+    aLeftAt = {PlacedOf(pBody).At.x, PlacedOf(pBody).At.y, PlacedOf(pBody).At.z};
+}
+
+void HandsService::Climb(Actor* apActor, const glm::vec3& acLeft, const glm::vec3& acRight, const glm::vec3& acLeftFoot, const glm::vec3& acRightFoot, const glm::vec3& acAhead, float aHow, std::array<float, 3>& aLeftAt) noexcept
+{
+    NiNode* pBody = apActor->GetNiNode();
+    if (!pBody || (apActor == PlayerCharacter::Get() && IsFirstPerson()))
+        return;
+    static BSFixedString s_head("NPC Head [Head]");
+    struct Leg
+    {
+        BSFixedString Thigh, Calf, Foot;
+    };
+    static Leg s_legs[] = {{{"NPC L Thigh [LThg]"}, {"NPC L Calf [LClf]"}, {"NPC L Foot [Lft ]"}}, {{"NPC R Thigh [RThg]"}, {"NPC R Calf [RClf]"}, {"NPC R Foot [Rft ]"}}};
+    Arm arm;
+    if (!Find(apActor, false, arm))
+        return;
+    // Nothing has moved it since the last picture: the game stands still, and he hangs there already
+    if (arm.Wrist.x == aLeftAt[0] && arm.Wrist.y == aLeftAt[1] && arm.Wrist.z == aLeftAt[2])
+        return;
+    const float cHow = std::clamp(aHow, 0.f, 1.f);
+    const Vec cUp{0.f, 0.f, 1.f}, cAhead = Unit(Vec{acAhead.x, acAhead.y, 0.f}), cSide = glm::cross(cAhead, cUp), cOver = glm::cross(cUp, cAhead);
+    NiAVObject* pLegs[2][3]{};
+    Turn level[2]{};
+    for (int i = 0; i < 2; ++i)
+    {
+        pLegs[i][0] = pBody->GetByName(s_legs[i].Thigh), pLegs[i][1] = pBody->GetByName(s_legs[i].Calf), pLegs[i][2] = pBody->GetByName(s_legs[i].Foot);
+        if (!pLegs[i][0] || !pLegs[i][1] || !pLegs[i][2])
+            return;
+        level[i] = PlacedOf(pLegs[i][2]).World;
+    }
+    // As the ladder leans, but looking up
+    constexpr float kLeans = 0.62f, kLooksUp = 0.42f;
+    TurnAll(pBody, About(cOver, kLeans * cHow), Vec{apActor->position.x, apActor->position.y, apActor->position.z});
+    if (NiAVObject* pHead = pBody->GetByName(s_head))
+        TurnAll(pHead, About(cOver, -(kLeans * 0.5f + kLooksUp) * cHow), PlacedOf(pHead).At);
+    for (const bool cIsRight : {false, true})
+    {
+        if (!Find(apActor, cIsRight, arm))
+            continue;
+        const Vec cPalm = Unit(cAhead * 0.7f - cUp * 0.45f), cOut = cIsRight ? cSide : cSide * -1.f;
+        BendArm(apActor, arm, cIsRight ? acRight : acLeft, cPalm, Beside(cUp + cAhead * 0.3f, cPalm), cUp * -0.8f + cOut * 0.6f - cAhead * 0.2f, cHow, 1.25f);
+    }
+    for (int i = 0; i < 2; ++i)
+    {
+        const Vec cHip = PlacedOf(pLegs[i][0]).At, cKnee = PlacedOf(pLegs[i][1]).At, cAnkle = PlacedOf(pLegs[i][2]).At;
+        const float cThigh = glm::distance(cHip, cKnee), cShin = glm::distance(cKnee, cAnkle);
+        if (cThigh < 10.f || cThigh > 90.f || cShin < 10.f || cShin > 90.f)
+            continue;
+        const Vec cGoes = cAnkle + ((i ? acRightFoot : acLeftFoot) - cAnkle) * cHow;
+        const float cFar = std::clamp(glm::distance(cGoes, cHip), std::abs(cThigh - cShin) + 2.f, cThigh + cShin - 0.5f);
+        const Vec cAlong = Unit(cGoes - cHip), cBends = Beside(cAhead + cUp * 0.45f + cSide * (i ? 0.3f : -0.3f), cAlong);
+        const Vec cHas = cKnee - cHip, cWas = cHas - cAlong * glm::dot(cHas, cAlong);
+        const Vec cOff = Beside((glm::length(cWas) > 0.5f ? Unit(cWas) : cBends) * (1.f - cHow) + cBends * cHow, cAlong);
+        const float cCos = std::clamp((cThigh * cThigh + cFar * cFar - cShin * cShin) / (2.f * cThigh * cFar), -1.f, 1.f);
+        const Vec cNew = cHip + cAlong * (cThigh * cCos) + cOff * (cThigh * std::sqrt(1.f - cCos * cCos));
+        TurnAll(pLegs[i][0], Shortest(cKnee - cHip, cNew - cHip), cHip);
+        const Vec cAt = PlacedOf(pLegs[i][1]).At;
+        TurnAll(pLegs[i][1], Shortest(PlacedOf(pLegs[i][2]).At - cAt, cHip + cAlong * cFar - cAt), cAt);
+        // The foot lies on the rung as it stood on the ground: what has been done to it since is taken back
+        const Turn cIs = PlacedOf(pLegs[i][2]).World;
+        Turn back;
+        for (int row = 0; row < 3; ++row)
+            back.Row[row] = {cIs.Row[0][row], cIs.Row[1][row], cIs.Row[2][row]};
+        TurnAll(pLegs[i][2], level[i] * back, PlacedOf(pLegs[i][2]).At);
+    }
+    if (Find(apActor, false, arm))
+        aLeftAt = {arm.Wrist.x, arm.Wrist.y, arm.Wrist.z};
 }

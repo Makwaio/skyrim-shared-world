@@ -6,11 +6,15 @@
 
 #include <Services/WorldActorsService.h>
 #include <Services/WorldMarksService.h>
+#include <Services/GateService.h>
 #include <Services/WorldDropsService.h>
 #include <Services/NpcTalkService.h>
 #include <World.h>
 #include <Services/PapyrusService.h>
 #include <Events/ActivateEvent.h>
+#include <Services/ExecutionService.h>
+#include <Services/PrisonService.h>
+#include <Services/ShackleService.h>
 #include <Events/InventoryChangeEvent.h>
 #include <Events/ScriptAnimationEvent.h>
 #include <Events/LockChangeEvent.h>
@@ -96,6 +100,7 @@ TP_THIS_FUNCTION(TPlayAnimationAndWait, bool, void, uint32_t auiStackID, TESObje
 TP_THIS_FUNCTION(TPlayAnimation, bool, void, uint32_t auiStackID, TESObjectREFR* apSelf, BSFixedString* apEventName);
 TP_THIS_FUNCTION(TRotate, void, TESObjectREFR, float aAngle);
 TP_THIS_FUNCTION(TLockChange, void, TESObjectREFR);
+TP_THIS_FUNCTION(TLaterRef, void*, void, void* apResult);
 TP_THIS_FUNCTION(TSetLeveledCreature, void, TESObjectREFR, TESActorBase* apOriginalBase, TESActorBase* apTemplateBase);
 
 static TActivate* RealActivate = nullptr;
@@ -110,6 +115,8 @@ static TRotate* RealRotateX = nullptr;
 static TRotate* RealRotateY = nullptr;
 static TRotate* RealRotateZ = nullptr;
 static TLockChange* RealLockChange = nullptr;
+static TLaterRef* RealLaterDisable = nullptr;
+static TLaterRef* RealLaterEnable = nullptr;
 static TSetLeveledCreature* RealSetLeveledCreature = nullptr;
 
 #ifdef SAVE_STUFF
@@ -1165,12 +1172,48 @@ bool TP_MAKE_THISCALL(HookActivate, TESObjectREFR, TESObjectREFR* apActivator, u
 {
     Actor* pActivator = Cast<Actor>(apActivator);
 
+    if (pActivator && pActivator == PlayerCharacter::Get())
+    {
+        // A jail's chest gives only their own things back. Nobody mounts with tied hands, and a cart's horse isn't ridden
+        if (PrisonService::OnActivate(apThis))
+            return true;
+        if (const Actor* pTarget = Cast<Actor>(apThis); pTarget && pTarget->IsMount() && (ShackleService::IsSeated(pTarget) || ShackleService::IsBound(pActivator->formID)))
+            return true;
+    }
+
+    // Somebody who is to die can be spared
+    if (pActivator && pActivator == PlayerCharacter::Get() && ExecutionService::IsCondemned(apThis))
+    {
+        World::Get().GetRunner().Queue([cId = apThis->formID]() { World::Get().ctx().at<ExecutionService>().OnCondemned(cId); });
+        return true;
+    }
+
+    // Hands bound by a patrol, and the officer listens: this is the last word (NpcSteel.inl)
+    if (pActivator && pActivator == PlayerCharacter::Get() && NpcTalkService::HearsLastWord(apThis->formID))
+    {
+        World::Get().GetRunner().Queue([cId = apThis->formID]() { World::Get().ctx().at<NpcTalkService>().OnLastWord(cId); });
+        return true;
+    }
+
+    // The block of a city isn't a seat, see ExecutionService
+    if (pActivator && pActivator == PlayerCharacter::Get() && ExecutionService::IsBlock(apThis))
+    {
+        World::Get().GetRunner().Queue([]() { World::Get().ctx().at<ExecutionService>().OnBlock(); });
+        return true;
+    }
+
     // Shared world: another player can't be talked to, but they can be given things
     if (pActivator && pActivator == PlayerCharacter::Get() && apThis->formType == Actor::Type && static_cast<Actor*>(apThis)->GetExtension()->IsRemotePlayer())
     {
         World::Get().GetRunner().Queue([formId = apThis->formID]() { World::Get().ctx().at<WorldActorsService>().OpenGiveMenu(formId); });
         return true;
     }
+
+    // The gates of cities are the guards' business
+    if (const auto cAnswer = GateService::OnActivate(apThis, pActivator); cAnswer == GateService::Answer::kDone)
+        return true;
+    else if (cAnswer == GateService::Answer::kGame)
+        return TiltedPhoques::ThisCall(RealActivate, apThis, apActivator, aUnk1, apObjectToGet, aCount, aDefaultProcessing);
 
     // Exclude books from activation since only reading them removes them from the cell
     // Note: Books are now unsynced 
@@ -1450,10 +1493,36 @@ void TP_MAKE_THISCALL(HookLockChange, TESObjectREFR)
         World::Get().GetRunner().Trigger(LockChangeEvent(apThis->formID, false, 0));
 }
 
+// Scripts' Disable and Enable are done a moment later, and until then the game only keeps the number of the thing. Numbers of
+// things made for a moment are given out again: a package that got one was "disabled" (0x140A42BE6, 30/12)
+static void ForgetIfGone(void* apLater) noexcept
+{
+    auto& rFormId = *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(apLater) + 0x14);
+    TESForm* pForm = rFormId ? TESForm::GetById(rFormId) : nullptr;
+    if (!pForm || Cast<TESObjectREFR>(pForm))
+        return;
+    spdlog::warn("{:X} was to be shown or hidden, but the number belongs to something else now", rFormId);
+    rFormId = 0;
+}
+
+void* TP_MAKE_THISCALL(HookLaterDisable, void, void* apResult)
+{
+    ForgetIfGone(apThis);
+    return TiltedPhoques::ThisCall(RealLaterDisable, apThis, apResult);
+}
+
+void* TP_MAKE_THISCALL(HookLaterEnable, void, void* apResult)
+{
+    ForgetIfGone(apThis);
+    return TiltedPhoques::ThisCall(RealLaterEnable, apThis, apResult);
+}
+
 static TiltedPhoques::Initializer s_objectReferencesHooks(
     []()
     {
         POINTER_SKYRIMSE(TLockChange, s_lockChange, 19512);
+        POINTER_SKYRIMSE(TLaterRef, s_laterDisable, 56113);
+        POINTER_SKYRIMSE(TLaterRef, s_laterEnable, 56110);
         // POINTER_SKYRIMSE(TSetLeveledCreature, s_SetLeveledCreature, 20231);
         POINTER_SKYRIMSE(TRotate, s_rotateX, 19787);
         POINTER_SKYRIMSE(TRotate, s_rotateY, 19788);
@@ -1468,6 +1537,8 @@ static TiltedPhoques::Initializer s_objectReferencesHooks(
         POINTER_SKYRIMSE(TPlayAnimation, s_playAnimation, 56205);
 
         RealLockChange = s_lockChange.Get();
+        RealLaterDisable = s_laterDisable.Get();
+        RealLaterEnable = s_laterEnable.Get();
         // RealSetLeveledCreature = s_SetLeveledCreature.Get();
         RealRotateX = s_rotateX.Get();
         RealRotateY = s_rotateY.Get();
@@ -1482,6 +1553,8 @@ static TiltedPhoques::Initializer s_objectReferencesHooks(
         RealPlayAnimation = s_playAnimation.Get();
 
         TP_HOOK(&RealLockChange, HookLockChange);
+        TP_HOOK(&RealLaterDisable, HookLaterDisable);
+        TP_HOOK(&RealLaterEnable, HookLaterEnable);
         // TP_HOOK(&RealSetLeveledCreature, HookSetLeveledCreature);
         TP_HOOK(&RealRotateX, HookRotateX);
         TP_HOOK(&RealRotateY, HookRotateY);

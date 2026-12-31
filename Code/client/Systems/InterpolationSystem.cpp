@@ -1,6 +1,7 @@
 #include <TiltedOnlinePCH.h>
 
 #include <Systems/InterpolationSystem.h>
+#include <Services/BrawlService.h>
 #include <Components.h>
 
 #include <AI/AIProcess.h>
@@ -8,6 +9,7 @@
 
 #include <Games/References.h>
 #include <World.h>
+#include <Services/ShackleService.h>
 
 namespace
 {
@@ -93,7 +95,7 @@ void InterpolationSystem::Update(Actor* apActor, InterpolationComponent& aInterp
     aInterpolationComponent.Position = position + positionError;
 
     // Don't try to move a null actor
-    if (!apActor)
+    if (!apActor || BrawlService::IsHeld(apActor) || ShackleService::IsSeated(apActor)) // on a cart, or in front of it
         return;
 
     apActor->ForcePosition(aInterpolationComponent.Position);

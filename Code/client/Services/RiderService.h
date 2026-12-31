@@ -73,7 +73,7 @@ private:
         float PlaceX{}, PlaceY{}; // the next one on the way around
         bool IsCharging{}, WasClose{}; // past the enemy with the sword
         float ChargeBest{}; // the closest they came in this charge
-        Clock::time_point NextCharge{}, ChargeEnds{};
+        Clock::time_point NextCharge{}, ChargeEnds{}, CrowdedSince{};
         uint32_t BowId{}; // back into the hand afterwards
         size_t Spot{};            // of the two each of them has in turns, see BattleService::LeadTo
         uint32_t Tries{}, Swings{}, Shots{};

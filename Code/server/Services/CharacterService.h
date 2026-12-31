@@ -52,6 +52,10 @@ struct CharacterService
     void ForgetPose(entt::entity aEntity) const noexcept;
     // The game that should run them doesn't have them: the next one, or nobody, and the first that has them loaded asks for them
     void PassOn(entt::entity aEntity) const noexcept;
+    // Somebody nobody's game has run for a while goes on in this one
+    bool Wake(Player* apPlayer, entt::entity aEntity) const noexcept;
+    // This player's game has cleared the body away, it isn't missing there
+    [[nodiscard]] bool HasTakenAway(const Player* apPlayer, entt::entity aEntity) const noexcept;
 
 protected:
     enum class OwnershipTransferReason : uint8_t
@@ -94,6 +98,9 @@ protected:
     void TransferToNextOwner(entt::entity aEntity, OwnershipTransferReason aReason) const noexcept;
     void HandOverIdle(Player* apFrom) const noexcept;
     void KeepRiders() const noexcept;
+    void OnBodyTakenAway(Player* apPlayer, entt::entity aEntity) const noexcept;
+    bool TakeAwayUnwatched(entt::entity aEntity) const noexcept;
+    void SweepBodies() const noexcept;
     void GiveCloserOnes() const noexcept;
     ActorData BuildActorData(const entt::entity acEntity) const noexcept;
 

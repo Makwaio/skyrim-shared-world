@@ -126,6 +126,8 @@ void ApplyBounties(const Data& acData) noexcept;
 // A new account: strip the character the world came with back to a level 1 nobody, then open the race menu
 void StartWithNewFace() noexcept;
 void ResetForNewCharacter(World& aWorld) noexcept;
+// Their new helmet, once the race menu is closed
+void PutOnStartHelm() noexcept;
 void OpenRaceMenu() noexcept;
 // After the race menu: skills and attributes from the chosen race, starting clothes
 void FinishNewCharacter(World& aWorld) noexcept;

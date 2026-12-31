@@ -4,6 +4,7 @@
 
 #include <Structs/BattleGround.h>
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -42,6 +43,7 @@ struct Battle
         kDead,
         kAway, // not part of it: dead before, or out with a player
         kFights, // took up arms
+        kTaken,  // caught alive: kneels there with bound hands until it's over, or somebody frees them
     };
 
     struct Spot
@@ -59,10 +61,13 @@ struct Battle
         double Patience{180.}; // for players to come back
         double Longest{3600.};
         bool AreWeAttacking{}; // the players are with the attackers, and nobody hunts the people
+        bool ArePeopleIn{};    // unless their leader wants them, alive or dead
+        bool IsByHand{};       // nobody attacks but players and the men they lead: it goes on as long as one of them is there
         uint32_t SmallGroups{}; // this many come in groups of three, they need more room
         uint32_t Storm{8};      // attackers it takes to hold the top of the city
         double Hold{120.};      // and for how long, until it's theirs
         std::optional<Spot> From; // the end of the road they came on. Without it any side
+        std::optional<Spot> Flank; // and of a second army that came to another side of the place
         bool IsSplit{};           // two commanders or more: they split up and come from two sides
         std::vector<Spot> Flags;  // of the place, the main one last. Without any it's whoever holds the top
         std::vector<Flagpole> Poles; // what flies on them as it begins
@@ -78,6 +83,8 @@ struct Battle
         bool IsOutdoors{};
         bool IsInCity{}; // in the city's own world, while it's closed
         bool Answers{true}; // the game isn't hanging or in a menu that stops it
+        std::optional<Side> Which{}; // the side they stand for at the flags. Nothing: whose fight it is
+        uint8_t Third{Flagpole::kNobody}; // capture65: of neither side, then this one's
     };
     struct Fighter
     {
@@ -86,6 +93,7 @@ struct Battle
         Spot At;
         bool IsDead{};
         uint32_t OwnerId{};
+        bool IsExtra{}; // a player leads him: he counts at the flags, but he's none of those the war has sent
     };
     struct Dweller // as many as the ground has, in the same order
     {
@@ -102,6 +110,8 @@ struct Battle
         std::vector<Dweller> People;
         uint32_t Others{}; // around the city besides these, dead or alive
         bool IsCityOpen{};
+        bool IsGateShut{}; // nobody comes in out of nowhere behind it
+        std::vector<std::pair<uint8_t, Spot>> Extras{}; // capture65: soldiers who aren't in the battle, with the side they count for
     };
 
     struct Order
@@ -116,6 +126,8 @@ struct Battle
     void Start(const BattleGround& acGround, const Rules& acRules, uint32_t aSeed, double aNow, const View& acView) noexcept;
     [[nodiscard]] std::vector<Order> Tick(double aNow, const View& acView) noexcept;
     void Stop() noexcept { m_state = State::kIdle; }
+    // The players near it are in a house and the soldiers fight on without them: nobody has left it
+    void StayOn(double aNow) noexcept { m_lastPlayer = aNow; }
 
     [[nodiscard]] State GetState() const noexcept { return m_state; }
     [[nodiscard]] bool IsOn() const noexcept { return m_state == State::kCalled || m_state == State::kFight; }
@@ -130,12 +142,16 @@ struct Battle
     [[nodiscard]] float GetShare() const noexcept { return m_share; }
     // How far the attackers are with taking the city, 1 is all of it
     [[nodiscard]] double GetHold() const noexcept { return m_hold; }
+    // Attackers and defenders in the ring of each flag, the first eight
+    [[nodiscard]] const std::array<std::pair<uint32_t, uint32_t>, 8>& GetAtFlags() const noexcept { return m_atFlags; }
     [[nodiscard]] const std::vector<Flagpole>& GetPoles() const noexcept { return m_poles; }
     [[nodiscard]] const Spot& GetFrom() const noexcept { return m_from; }
     // More of them have come
     void Join(Side aSide, uint32_t aCount) noexcept;
     // One of the people doesn't run any more
     void Arm(size_t aPerson) noexcept;
+    bool Seize(size_t aPerson) noexcept;                    // somebody of the attackers has them
+    void SetFree(size_t aPerson, double aNow) noexcept;     // and they run on
     // No battle, but somebody holds the city: the next ones to stand guard. Not on the same Battle that is fought
     [[nodiscard]] std::optional<Order> Garrison(const BattleGround& acGround, uint32_t aMost, double aNow, const View& acView) noexcept;
     // To be killed
@@ -191,6 +207,7 @@ struct Battle
     std::map<uint32_t, Frames> m_frames; // by player
     float m_share{1.f};                  // of what may fight at once
     double m_nextFit{};
+    std::array<std::pair<uint32_t, uint32_t>, 8> m_atFlags{};
     double m_hold{}, m_watched{};
     std::vector<Flagpole> m_poles;
     Spot m_from; // the side the attackers come from

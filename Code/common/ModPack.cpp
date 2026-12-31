@@ -236,7 +236,7 @@ bool IsAllowed(const std::string& acPath) noexcept
     const size_t cDot = cPath.rfind('.');
     if (cDot == std::string::npos)
         return false;
-    static constexpr const char* kTypes[] = {"esp", "esm", "esl", "bsa", "pex", "psc", "nif", "dds", "hkx", "tri", "wav", "xwm", "fuz", "lip", "swf", "txt", "ini", "json", "xml", "seq", "btr", "bto", "strings", "dlstrings", "ilstrings"};
+    static constexpr const char* kTypes[] = {"esp", "esm", "esl", "bsa", "pex", "psc", "nif", "dds", "hkx", "tri", "wav", "xwm", "fuz", "lip", "tgv", "swf", "txt", "ini", "json", "xml", "seq", "btr", "bto", "strings", "dlstrings", "ilstrings"};
     if (std::none_of(std::begin(kTypes), std::end(kTypes), [&](const char* apType) { return cPath.compare(cDot + 1, std::string::npos, apType) == 0; }))
         return false;
     static constexpr const char* kNever[] = {"skyrim.", "skyrim -", "update.", "dawnguard.", "hearthfires.", "dragonborn.", "_resourcepack", "marketplacetextures", "cc", "skyrimtogether"};
@@ -365,6 +365,12 @@ fs::path PartFile()
 fs::path StageFolder()
 {
     return Folder() / "mods-new";
+}
+
+bool HasStaged() noexcept
+{
+    std::error_code ec;
+    return fs::exists(StageFolder() / "mods.txt", ec);
 }
 
 List Installed()

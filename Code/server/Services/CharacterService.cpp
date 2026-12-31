@@ -14,6 +14,7 @@
 
 #include <Game/OwnerView.h>
 
+#include <Messages/NotifySpawnEnemies.h>
 #include <Messages/AssignCharacterRequest.h>
 #include <Messages/AssignCharacterResponse.h>
 #include <Messages/ServerReferencesMoveRequest.h>
@@ -82,8 +83,12 @@ void CountHandBack(uint32_t aPlayerId, const GameId& acFormId) noexcept
     spdlog::info("Player {:X} keeps losing {:x}:{:06x} ({} times), the others go first for a while", aPlayerId, acFormId.ModId, acFormId.BaseId, entry.Count);
 }
 
+std::map<uint32_t, std::set<uint32_t>> s_takenAwayBy; // A body's server id, the players whose games have cleared it away
+
 void SendAgain(World& aWorld, Player* apPlayer, entt::entity aEntity) noexcept
 {
+    if (aWorld.GetCharacterService().HasTakenAway(apPlayer, aEntity))
+        return;
     constexpr auto kBetween = std::chrono::seconds(4); // a game asks after 5 at the earliest
     static std::map<std::pair<uint32_t, uint32_t>, std::chrono::steady_clock::time_point> s_sentAgain; // Player, server id
 
@@ -169,6 +174,7 @@ void CharacterService::Serialize(World& aRegistry, entt::entity aEntity, Charact
     apSpawnRequest->IsWeaponDrawn = characterComponent.IsWeaponDrawn();
     apSpawnRequest->IsPlayerSummon = characterComponent.IsPlayerSummon();
     apSpawnRequest->PlayerId = characterComponent.PlayerId;
+    apSpawnRequest->Cuts = apSpawnRequest->IsDead ? characterComponent.Cuts : 0;
 
     const auto* pOwnerComponent = aRegistry.try_get<OwnerComponent>(aEntity);
     if (pOwnerComponent)
@@ -234,6 +240,7 @@ void CharacterService::OnUpdate(const UpdateEvent&) const noexcept
     s_nextLook = cNow + std::chrono::seconds(1);
     KeepRiders();
     GiveCloserOnes();
+    SweepBodies();
     for (Player* pPlayer : m_world.GetPlayerManager())
     {
         if (pPlayer->IsPaused())
@@ -311,6 +318,9 @@ void CharacterService::OnAssignCharacterRequest(const PacketEvent<AssignCharacte
         if (itor != std::end(view))
         {
             spdlog::debug("FormId: {:x}:{:x} is already managed", refId.ModId, refId.BaseId);
+            // A game that asks for somebody has them again
+            if (const auto taken = s_takenAwayBy.find(World::ToInteger(*itor)); taken != s_takenAwayBy.end())
+                taken->second.erase(acMessage.pPlayer->GetId());
 
             auto& ownerComponent = view.get<OwnerComponent>(*itor);
             auto& characterComponent = view.get<CharacterComponent>(*itor);
@@ -362,6 +372,14 @@ void CharacterService::OnOwnershipTransferRequest(const PacketEvent<RequestOwner
         return;
     }
 
+    // Whoever runs it, that game doesn't have the body any more. One that lies out of its sight was only unloaded with the place
+    if (message.Reason == OwnershipReleaseReason::TakenAway && view.get<CharacterComponent>(*it).IsDead() && !view.get<CharacterComponent>(*it).IsPlayer() &&
+        acMessage.pPlayer->GetCellComponent().IsInRange(view.get<CellIdComponent>(*it), view.get<CharacterComponent>(*it).IsDragon()))
+    {
+        OnBodyTakenAway(acMessage.pPlayer, cEntity);
+        return;
+    }
+
     auto& ownerComponent = view.get<OwnerComponent>(*it);
     if (ownerComponent.GetOwner() != acMessage.pPlayer || ownerComponent.OwnershipEpoch != message.OwnershipEpoch)
     {
@@ -372,21 +390,29 @@ void CharacterService::OnOwnershipTransferRequest(const PacketEvent<RequestOwner
         return;
     }
 
-    if (message.Reason != OwnershipReleaseReason::Relinquish && message.Reason != OwnershipReleaseReason::DeclineGrant)
+    const bool cIsDeclined = message.Reason == OwnershipReleaseReason::DeclineGrant;
+    if (!cIsDeclined && message.Reason != OwnershipReleaseReason::Relinquish && message.Reason != OwnershipReleaseReason::TakenAway)
     {
         spdlog::warn("Ignored ownership release with invalid reason from player {:X} for actor {:X}", acMessage.pPlayer->GetId(), message.ServerId);
         return;
     }
 
     auto& characterComponent = view.get<CharacterComponent>(*it);
-    if (characterComponent.IsPlayerSummon())
+    if (characterComponent.IsPlayerSummon() || characterComponent.SpawnTag.ModId == NotifySpawnEnemies::kPartnerTag)
     {
         spdlog::info("Removing summon {:X} after player {:X} relinquished ownership", message.ServerId, acMessage.pPlayer->GetId());
         m_world.GetDispatcher().trigger(CharacterRemoveEvent(message.ServerId));
         return;
     }
 
-    if (message.Reason == OwnershipReleaseReason::Relinquish && m_world.ctx().at<BattleService>().IsDone(cEntity))
+    // A horse nobody rides any more: the next game would only have it stand around
+    if (message.Reason == OwnershipReleaseReason::TakenAway && characterComponent.IsMount() && !m_world.all_of<FormIdComponent>(cEntity))
+    {
+        m_world.GetDispatcher().trigger(CharacterRemoveEvent(message.ServerId, true));
+        return;
+    }
+
+    if (!cIsDeclined && m_world.ctx().at<BattleService>().IsDone(cEntity) && !m_world.ctx().at<BattleService>().StaysHere(cEntity))
     {
         m_world.GetDispatcher().trigger(CharacterRemoveEvent(message.ServerId));
         return;
@@ -395,7 +421,7 @@ void CharacterService::OnOwnershipTransferRequest(const PacketEvent<RequestOwner
     if (const auto* pForm = m_world.try_get<FormIdComponent>(cEntity))
         CountHandBack(acMessage.pPlayer->GetId(), pForm->Id);
 
-    if (message.Reason == OwnershipReleaseReason::Relinquish && (message.WorldSpaceId || message.CellId))
+    if (!cIsDeclined && (message.WorldSpaceId || message.CellId))
     {
         const auto* pFormIdComponent = m_world.try_get<FormIdComponent>(cEntity);
         if (pFormIdComponent)
@@ -420,7 +446,7 @@ void CharacterService::OnOwnershipTransferRequest(const PacketEvent<RequestOwner
 
     // A normal release starts a fresh search. A declined grant continues the current
     // search, retaining failed candidates so unloaded clients cannot bounce ownership.
-    if (message.Reason == OwnershipReleaseReason::Relinquish)
+    if (!cIsDeclined)
         ownerComponent.InvalidOwners.clear();
     else
         ownerComponent.FollowAfter = std::chrono::steady_clock::now() + 45s;
@@ -428,6 +454,77 @@ void CharacterService::OnOwnershipTransferRequest(const PacketEvent<RequestOwner
     ownerComponent.InvalidOwners.push_back(acMessage.pPlayer);
 
     TransferToNextOwner(cEntity, OwnershipTransferReason::Relinquish);
+}
+
+bool CharacterService::HasTakenAway(const Player* apPlayer, const entt::entity aEntity) const noexcept
+{
+    const auto it = s_takenAwayBy.find(World::ToInteger(aEntity));
+    if (it == s_takenAwayBy.end() || !apPlayer || !it->second.count(apPlayer->GetId()))
+        return false;
+    const auto* pCharacter = m_world.try_get<CharacterComponent>(aEntity);
+    return pCharacter && pCharacter->IsDead(); // whoever is alive again belongs in every game
+}
+
+// Skyrim clears bodies away by itself when many lie around, and so do the battles. A body used to be handed on to the next game then, which
+// stood it up, cleared it away as well and handed it back (guards of Dawnstar, 29/12 14:33). Now it goes for everybody.
+void CharacterService::OnBodyTakenAway(Player* apPlayer, const entt::entity aEntity) const noexcept
+{
+    s_takenAwayBy[World::ToInteger(aEntity)].insert(apPlayer->GetId());
+    if (TakeAwayUnwatched(aEntity))
+        return;
+    auto& owner = m_world.get<OwnerComponent>(aEntity);
+    if (owner.GetOwner() != apPlayer)
+        return;
+    owner.InvalidOwners.clear();
+    owner.InvalidOwners.push_back(apPlayer);
+    TransferToNextOwner(aEntity, OwnershipTransferReason::Relinquish);
+}
+
+// Somebody whose game still shows the body stands next to it, maybe with a hand in its pockets, or has it in front of them: there it stays
+bool CharacterService::TakeAwayUnwatched(const entt::entity aEntity) const noexcept
+{
+    constexpr float cBeside = 1500.f, cInSight = 5000.f;
+    const auto* pLies = m_world.try_get<MovementComponent>(aEntity);
+    const auto* pCell = m_world.try_get<CellIdComponent>(aEntity);
+    if (!pLies || !pCell)
+        return false;
+    for (const Player* pPlayer : m_world.GetPlayerManager())
+    {
+        if (HasTakenAway(pPlayer, aEntity) || !pPlayer->GetCellComponent().IsInRange(*pCell, false))
+            continue;
+        const auto cCharacter = pPlayer->GetCharacter();
+        const auto* pStands = cCharacter && m_world.valid(*cCharacter) ? m_world.try_get<MovementComponent>(*cCharacter) : nullptr;
+        if (!pStands)
+            continue;
+        const glm::vec3 cTo = glm::vec3(pLies->Position) - glm::vec3(pStands->Position);
+        const float cAway = glm::length(cTo);
+        // Rotation.z is the way they face: 0 is north, clockwise. In front of them: 70 degrees to each side
+        if (cAway < cBeside || (cAway < cInSight && cTo.x * std::sin(pStands->Rotation.z) + cTo.y * std::cos(pStands->Rotation.z) > cAway * 0.34f))
+            return false;
+    }
+    if (!m_world.GetWorldMemoryService().ClearAway(aEntity))
+        return false;
+    const uint32_t cId = World::ToInteger(aEntity);
+    spdlog::info("Body {:X} is cleared away for everybody", cId);
+    s_takenAwayBy.erase(cId);
+    m_world.GetDispatcher().trigger(CharacterRemoveEvent(cId, true));
+    return true;
+}
+
+void CharacterService::SweepBodies() const noexcept
+{
+    std::vector<uint32_t> ids;
+    for (const auto& [id, players] : s_takenAwayBy)
+        ids.push_back(id);
+    for (const uint32_t cId : ids)
+    {
+        const auto cEntity = static_cast<entt::entity>(cId);
+        const auto* pCharacter = m_world.valid(cEntity) ? m_world.try_get<CharacterComponent>(cEntity) : nullptr;
+        if (!pCharacter || !pCharacter->IsDead())
+            s_takenAwayBy.erase(cId);
+        else
+            TakeAwayUnwatched(cEntity);
+    }
 }
 
 void CharacterService::OnOwnershipTransferEvent(const OwnershipTransferEvent& acEvent) const noexcept
@@ -453,6 +550,7 @@ void CharacterService::OnCharacterRemoveEvent(const CharacterRemoveEvent& acEven
 
     NotifyRemoveCharacter response;
     response.ServerId = acEvent.ServerId;
+    response.IsTakenAway = acEvent.IsTakenAway;
 
     for (auto pPlayer : m_world.GetPlayerManager())
         pPlayer->Send(response);
@@ -1202,6 +1300,11 @@ void CharacterService::SendOnceMore(Player* apPlayer, const entt::entity aEntity
     SendAgain(m_world, apPlayer, aEntity);
 }
 
+bool CharacterService::Wake(Player* apPlayer, const entt::entity aEntity) const noexcept
+{
+    return TransferOwnership(apPlayer, aEntity, OwnershipTransferReason::OwnerUnavailable);
+}
+
 void CharacterService::PassOn(const entt::entity aEntity) const noexcept
 {
     TransferToNextOwner(aEntity, OwnershipTransferReason::OwnerUnavailable);
@@ -1279,6 +1382,13 @@ void CharacterService::TransferToNextOwner(const entt::entity aEntity, const Own
     const auto& characterComponent = view.get<CharacterComponent>(*it);
     const auto& cellIdComponent = view.get<CellIdComponent>(*it);
 
+    // A training partner goes with the player who called them
+    if (characterComponent.SpawnTag.ModId == NotifySpawnEnemies::kPartnerTag)
+    {
+        m_world.GetDispatcher().trigger(CharacterRemoveEvent(World::ToInteger(aEntity)));
+        return;
+    }
+
     // A game that stands still, or one that keeps losing them, only when there's no other, but better than nobody: then they'd be gone
     const auto* pForm = m_world.try_get<FormIdComponent>(aEntity);
     for (const int cTurn : {0, 1, 2})
@@ -1286,7 +1396,7 @@ void CharacterService::TransferToNextOwner(const entt::entity aEntity, const Own
         for (Player* pPlayer : m_world.GetPlayerManager())
         {
             const int cIsLater = pForm && IsLeftToOthers(pPlayer->GetId(), pForm->Id) ? 2 : pPlayer->IsPaused() ? 1 : 0;
-            if (pPlayer == ownerComponent.GetOwner() || cIsLater != cTurn)
+            if (pPlayer == ownerComponent.GetOwner() || cIsLater != cTurn || HasTakenAway(pPlayer, aEntity))
                 continue;
 
             if (std::find(ownerComponent.InvalidOwners.begin(), ownerComponent.InvalidOwners.end(), pPlayer) != ownerComponent.InvalidOwners.end())
@@ -1299,6 +1409,14 @@ void CharacterService::TransferToNextOwner(const entt::entity aEntity, const Own
             if (TransferOwnership(pPlayer, aEntity, aReason, false))
                 return;
         }
+    }
+
+    // A soldier whose player has gone into a house waits for them, see BattleSleepers.inl
+    if (m_world.ctx().at<BattleService>().StaysHere(aEntity))
+    {
+        ownerComponent.SetOwner(nullptr);
+        ownerComponent.InvalidOwners.clear();
+        return;
     }
 
     spdlog::debug("Removing actor {:X} after {} because no eligible owner remains", World::ToInteger(aEntity), pReasonName);

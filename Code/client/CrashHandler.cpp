@@ -71,11 +71,40 @@ bool GiveDarkLight(PEXCEPTION_POINTERS apInfo) noexcept
         spdlog::warn("A light vanished while it was drawn with, at {:X}: a dark one takes its place", cAt - s_game);
     return true;
 }
+
+// group65: in a big battle Skyrim walks through the targets and members of a fighting group while another thread moves the list to a bigger
+// place (seen 31/12 with 290 soldiers). The entry it can't read any more counts as nobody, the loop asks for the list anew each time.
+bool SkipMovedGroupList(PEXCEPTION_POINTERS apInfo) noexcept
+{
+    const auto& record = *apInfo->ExceptionRecord;
+    if (record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record.NumberParameters < 2 || record.ExceptionInformation[0] != 0)
+        return false;
+
+    static const uint64_t s_game = reinterpret_cast<uint64_t>(GetModuleHandleA(nullptr));
+    const uint64_t cAt = apInfo->ContextRecord->Rip;
+    if (cAt != s_game + 0x8525E4 && cAt != s_game + 0x852664)
+        return false;
+
+    // mov ecx, [rsi + rax]: the handle of whoever stands there, 0 is nobody
+    const auto* pCode = reinterpret_cast<const uint8_t*>(cAt);
+    if (pCode[0] != 0x8B || pCode[1] != 0x0C || pCode[2] != 0x06)
+        return false;
+    apInfo->ContextRecord->Rcx = 0;
+    apInfo->ContextRecord->Rip += 3;
+
+    static std::atomic<uint32_t> s_count{0};
+    if (++s_count <= 5)
+        spdlog::warn("The list of a fighting group moved while it was read, at {:X}: one entry is skipped", cAt - s_game);
+    return true;
+}
 } // namespace
 
 LONG WINAPI VectoredExceptionHandler(PEXCEPTION_POINTERS pExceptionInfo)
 {
     if (GiveDarkLight(pExceptionInfo))
+        return EXCEPTION_CONTINUE_EXECUTION;
+
+    if (SkipMovedGroupList(pExceptionInfo))
         return EXCEPTION_CONTINUE_EXECUTION;
 
     if (SkipStaleSoundOrder(pExceptionInfo))

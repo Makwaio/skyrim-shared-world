@@ -1,4 +1,5 @@
 #include <TiltedOnlinePCH.h>
+#include <Services/ModKeys.h>
 
 #include <Services/DragonbornService.h>
 #include <Services/CombatMovesService.h>
@@ -7,8 +8,12 @@
 #include <Services/PapyrusService.h>
 #include <Services/SharedCharacter.h>
 #include <Services/SpecialAttackService.h>
+#include <Services/SpecialStride.h>
+#include <Services/HitFeel.h>
+#include <Services/BrawlService.h>
 #include <Services/TransportService.h>
 #include <Services/VoiceService.h>
+#include <Services/WhipClips.h>
 
 #include <Events/DisconnectedEvent.h>
 #include <Events/HealthChangeEvent.h>
@@ -44,7 +49,8 @@ using Clock = std::chrono::steady_clock;
 
 // What is in the plugin
 constexpr const char* kPlugin = "TogetherRelics.esp";
-constexpr uint32_t kFirstWeapon = 0x810, kClaw = 0x818, kBow = 0x819, kFirstLight = 0x850, kDragonHead = 0x870, kBarrage = 0x880, kIceHit = 0x883;
+constexpr float kBesideFirst[3]{2.4f, 0.f, 0.f}; // the dark bow's second arrow on the string, from the first
+constexpr uint32_t kFirstWeapon = 0x810, kWhip = 0x81A, kClaw = 0x818, kBow = 0x819, kFirstLight = 0x850, kDragonHead = 0x870, kBarrage = 0x880, kIceHit = 0x883;
 constexpr uint32_t kFirstSound = 0x8A0;
 // The dragon scimitar and its gilded one
 constexpr const char* kGearPlugin = "TogetherRuneDragon.esp";
@@ -68,9 +74,24 @@ enum Lights : uint8_t
     kSeverCut,
     kZapLight, // lightning on whoever it is meant for
     kSlamLight, // the ground under a jumping blow of a heavy weapon
+    kWheelLight, // the weapon's way round before it
     kLightMax
 };
-constexpr std::array<float, kLightMax> kShines{2.7f, 2.2f, 2.2f, 2.2f, 2.2f, 2.3f, 2.7f, 1.4f, 2.2f, 2.f, 1e6f, 5.8f, 2.2f, 2.2f, 1.5f, 1.1f, 1.2f, 1.4f}; // seconds, until nothing of it is left. The ice stays until somebody stops it
+constexpr std::array<float, kLightMax> kShines{2.7f, 2.2f, 2.2f, 2.5f, 2.2f, 2.3f, 2.7f, 1.4f, 2.2f, 2.f, 1e6f, 5.8f, 2.2f, 2.2f, 1.5f, 1.1f, 1.2f, 2.1f, 0.9f}; // seconds, until nothing of it is left. The ice stays until somebody stops it
+
+// Which of them break the ground, and from what moment on it stays where it was struck (31/12: "The ground break effect from doing the
+// slams needs to actually remain in place to where it was casted"). The others belong to the body
+struct Ground
+{
+    uint8_t Effect;
+    const char* cpModel;
+    float StaysAt;
+};
+constexpr Ground kGrounds[]{
+    {SpecialMove::kJudgement, "together\\relics\\fx_judgement.nif", 1.50f}, {SpecialMove::kWarstrike, "together\\relics\\fx_warstrike.nif", 0.80f}, {SpecialMove::kIceCleave, "together\\relics\\fx_icecleave.nif", 1.20f},
+    {SpecialMove::kPowerstab, "together\\relics\\fx_powerstab.nif", 0.58f}, {SpecialMove::kSmash, "together\\relics\\fx_smash.nif", 0.80f},       {SpecialMove::kQuickSmash, "together\\relics\\fx_quicksmash.nif", 0.22f},
+    {kSlamLight, "together\\relics\\fx_slam.nif", 0.f},
+};
 
 // The sounds in the plugin, all of them the game's own, in this order from kFirstSound
 enum Sound : uint8_t
@@ -98,7 +119,7 @@ enum Sound : uint8_t
     kIceBreak,
     kSoundMax,
     kNoSound = kSoundMax, // only the ground shakes
-    kFadeLong,            // the long boom gets quieter
+    kFadeLong,            // the long boom, or the stomp, gets quieter
     kCutLong              // and stops
 };
 
@@ -124,28 +145,29 @@ constexpr Heard kHeard[]{
     // lightning where the blade cuts (0.55) and into the blade held up (1.12)
     {SpecialMove::kHealing, 0.31f, kRestore, 0.f}, {SpecialMove::kHealing, 0.37f, kSwing, 0.f}, {SpecialMove::kHealing, 0.43f, kSlash, 0.f}, {SpecialMove::kHealing, 0.50f, kThunder, 0.f}, {SpecialMove::kHealing, 0.55f, kNoSound, 0.35f},
     {SpecialMove::kHealing, 0.08f, kCharge, 0.f}, {SpecialMove::kHealing, 1.07f, kThunder, 0.f}, {SpecialMove::kHealing, 1.15f, kNoSound, 0.3f},
-    {SpecialMove::kIceCleave, 0.44f, kSwing, 0.f}, {SpecialMove::kIceCleave, 0.50f, kFrost, 0.f}, {SpecialMove::kIceCleave, 0.52f, kIcicle, 0.f}, {SpecialMove::kIceCleave, 0.62f, kNoSound, 0.3f}, {SpecialMove::kIceCleave, 1.22f, kNoSound, 0.35f},
+    {SpecialMove::kIceCleave, 0.44f, kSwing, 0.f}, {SpecialMove::kIceCleave, 0.50f, kFrost, 0.f}, {SpecialMove::kIceCleave, 0.52f, kIcicle, 0.f}, {SpecialMove::kIceCleave, 0.62f, kNoSound, 0.3f},
+    // the stab into the ground (1.22) and its small shockwave
+    {SpecialMove::kIceCleave, 0.98f, kSwing, 0.f}, {SpecialMove::kIceCleave, 1.02f, kBoomShort, 0.f}, {SpecialMove::kIceCleave, 1.14f, kIceBreak, 0.f}, {SpecialMove::kIceCleave, 1.20f, kBash, 0.f}, {SpecialMove::kIceCleave, 1.22f, kNoSound, 0.65f},
     {SpecialMove::kSacrifice, 0.16f, kBite, 0.f}, {SpecialMove::kSacrifice, 0.42f, kSwing, 0.f}, {SpecialMove::kSacrifice, 0.50f, kAbsorb, 0.f}, {SpecialMove::kSacrifice, 0.60f, kNoSound, 0.2f}, {SpecialMove::kSacrifice, 0.98f, kSlash, 0.f}, {SpecialMove::kSacrifice, 1.10f, kNoSound, 0.2f},
     // the thrust and the fan (0.58)
     {SpecialMove::kPowerstab, 0.38f, kSwing, 0.f}, {SpecialMove::kPowerstab, 0.38f, kBoomShort, 0.f}, {SpecialMove::kPowerstab, 0.52f, kFire, 0.f}, {SpecialMove::kPowerstab, 0.58f, kNoSound, 0.65f}, {SpecialMove::kPowerstab, 0.84f, kNoSound, 0.4f}, {SpecialMove::kPowerstab, 1.22f, kNoSound, 0.3f},
-    // the maul (0.70) and the three bursts that follow (1.20, 1.46, 1.68): the long boom's own beats and the three of the stomp
-    {SpecialMove::kSmash, 0.00f, kStomp, 0.f}, {SpecialMove::kSmash, 0.35f, kCrumble, 0.f}, {SpecialMove::kSmash, 0.36f, kBoomLong, 0.f}, {SpecialMove::kSmash, 0.52f, kSwing, 0.f}, {SpecialMove::kSmash, 0.53f, kBlunt, 0.f},
-    {SpecialMove::kSmash, 0.70f, kNoSound, 1.f}, {SpecialMove::kSmash, 1.20f, kNoSound, 0.6f}, {SpecialMove::kSmash, 1.46f, kNoSound, 0.6f}, {SpecialMove::kSmash, 1.68f, kNoSound, 0.75f},
-    // the long boom swells once more after the last burst: it is let down there, so that no loud moment goes without a hit
-    {SpecialMove::kSmash, 1.82f, kFadeLong, 0.f}, {SpecialMove::kSmash, 2.00f, kCutLong, 0.f},
+    // the maul strikes once (0.80), the second sound is the ground bursting (1.20). What still rolls after that is let down
+    {SpecialMove::kSmash, 0.00f, kStomp, 0.f}, {SpecialMove::kSmash, 0.60f, kSwing, 0.f}, {SpecialMove::kSmash, 0.63f, kBlunt, 0.f}, {SpecialMove::kSmash, 0.78f, kBash, 0.f}, {SpecialMove::kSmash, 0.80f, kNoSound, 0.7f},
+    {SpecialMove::kSmash, 1.00f, kBoomShort, 0.f}, {SpecialMove::kSmash, 1.20f, kNoSound, 1.f}, {SpecialMove::kSmash, 1.36f, kFadeLong, 0.f}, {SpecialMove::kSmash, 1.60f, kCutLong, 0.f},
+    {SpecialMove::kWheelLand, 0.02f, kSwing, 0.f}, // the rest comes from the ground, the moment they land
     {SpecialMove::kQuickSmash, 0.03f, kBoomShort, 0.f}, {SpecialMove::kQuickSmash, 0.05f, kSwing, 0.f}, {SpecialMove::kQuickSmash, 0.06f, kBlunt, 0.f}, {SpecialMove::kQuickSmash, 0.21f, kBash, 0.f}, {SpecialMove::kQuickSmash, 0.23f, kNoSound, 0.7f}, {SpecialMove::kQuickSmash, 0.48f, kNoSound, 0.5f},
     // the four cuts (0.20, 0.44, 0.70, 1.04)
     {SpecialMove::kSliceAndDice, 0.08f, kSlash, 0.f}, {SpecialMove::kSliceAndDice, 0.32f, kSlash, 0.f}, {SpecialMove::kSliceAndDice, 0.58f, kSlash, 0.f}, {SpecialMove::kSliceAndDice, 0.92f, kSlash, 0.f},
     {SpecialMove::kSliceAndDice, 1.02f, kBash, 0.f}, {SpecialMove::kSliceAndDice, 1.04f, kNoSound, 0.3f},
     {SpecialMove::kDragonArrows, 0.f, kRoar, 0.35f}, {SpecialMove::kDragonArrows, 0.02f, kFire, 0.f},
     {SpecialMove::kSever, 0.02f, kSwing, 0.f}, {SpecialMove::kSever, 0.08f, kSlash, 0.f}, {SpecialMove::kSever, 0.10f, kAbsorb, 0.f}, {SpecialMove::kSever, 0.18f, kBash, 0.f}, {SpecialMove::kSever, 0.20f, kNoSound, 0.35f},
+    {SpecialMove::kLash, 0.00f, kSwing, 0.f}, {SpecialMove::kLash, 0.08f, kSlash, 0.f}, {SpecialMove::kLash, 0.17f, kBash, 0.f}, {SpecialMove::kLash, 0.18f, kAbsorb, 0.f}, {SpecialMove::kLash, 0.20f, kNoSound, 0.3f},
     {SpecialMove::kIceBarrage, 0.00f, kCharge, 0.f}, {SpecialMove::kIceBarrage, 0.82f, kIceBreak, 0.f}, {SpecialMove::kIceBarrage, 0.84f, kFrost, 0.f}, {SpecialMove::kIceBarrage, 0.90f, kIceFall, 0.5f},
 };
 constexpr auto kBiteLoud = 440ms; // that long after it is set off
 constexpr float kShakeFull = 250.f, kShakeNone = 1500.f; // from whoever strikes
 constexpr auto kIceAgain = 200ms;
 
-constexpr int kKey = 'Y', kOtherKey = VK_MBUTTON;
 constexpr float kPi = 3.14159265f;
 constexpr float kInFront = 60.f * kPi / 180.f, kAims = 15.f * kPi / 180.f;
 constexpr float kFarAim = 3000.f;
@@ -157,7 +179,8 @@ enum Knocks : uint8_t
     kKneel,
     kDown,
     kGuardBroken,
-    kSlammed // nobody: the ground under a jumping blow, to be seen and heard
+    kSlammed, // nobody: the ground under a jumping blow, to be seen and heard
+    kHurled   // thrown back, also as a block of ice
 };
 constexpr float kBig = 200.f, kThrown = 4.f;          // taller than this stays up, the force as in PushActorAway
 constexpr auto kOnKnees = 2200ms, kGuardDown = 1500ms, kNotAgain = 3000ms;
@@ -168,9 +191,15 @@ constexpr float kWeakArmor = 200.f, kWeakMore = 0.5f;  // without armor a heavy 
 constexpr float kHeavyArmor = 400.f;                   // from here on they are hard to knock over
 constexpr float kDownChance = 0.3f, kDownPower = 0.8f, kBreakChance = 0.35f;
 constexpr auto kCutAgain = 600ms; // one swing cuts on once
-constexpr float kSlamAhead = 100.f, kSlamWide = 240.f, kSlamDamage = 0.5f; // the ground under a jumping blow
+constexpr float kSlamAhead = 97.f, kSlamWide = 270.f, kSlamDamage = 0.5f; // the ground under a jumping blow
+constexpr auto kUntilBurst = 400ms, kBoomBefore = 200ms;  // from the strike to the burst, and how long the boom takes to get loud
+constexpr float kHurls = 11.f;                            // the force, kThrown is what a heavy blow has
+// The slam out of a jump. Drawn back for so long, then down at that speed; the weapon needs the last bit to come round
+constexpr float kDrawsBack = 0.36f, kRises = 260.f, kFalls = 1500.f, kComesRound = 0.20f, kLandsBy = 1.5f, kSlamStamina = 40.f;
+constexpr float kToHavok = 0.0142875f, kAirKeeps = 0.7f; // of the speed a body is given in the air (measured in BrawlService)
 constexpr float kDragonArrow = 1.5f; // of a normal one
 constexpr float kPairOfClaws = 1.15f; // what a claw in each hand adds to every blow of theirs
+constexpr uint32_t kLiesMs = 4000; // of a freeze: fallen out of the ice, before they try to stand
 constexpr auto kHoldAgain = 1s;      // whoever is held by ice: their own mind lets them go now and then
 constexpr auto kRefusedFor = 600ms;
 constexpr float kIceReach = 320.f;   // around whoever it is aimed at: everybody who stands together (the table's 200 is only the least of it)
@@ -181,6 +210,9 @@ constexpr float kBackIn = 0.2f;                  // that long before the end
 struct Frozen
 {
     Clock::time_point Until, NextHold;
+    bool IsSolid = false; // stands as a block of ice and falls when it breaks, not only held
+    Clock::time_point Falls{};
+    bool HasFallen = false;
 };
 struct Broken
 {
@@ -188,15 +220,23 @@ struct Broken
     float Factor;
 };
 std::mutex s_lock; // blows come from any thread
+struct DragonFlight
+{
+    uint32_t Handle;
+    NiPoint3 At{};
+    bool HasFlown = false;
+    Clock::time_point MovedAt = Clock::now();
+};
+Vector<DragonFlight> s_dragons; // the dark bow's dragons in the air
 std::unordered_map<uint32_t, Frozen> s_frozen;
 std::unordered_map<uint32_t, Broken> s_broken;
 std::vector<std::pair<uint32_t, uint32_t>> s_struck; // by and at whom a sword of light landed, to be looked at by the game's own thread
-// A swing of a godsword, the dragon two-hander or the dragon maul that landed
+// A swing of a godsword, the dragon two-hander, a maul or a warhammer that landed
 struct Swung
 {
     uint32_t By, At;
     uint8_t Move; // which of them, by its special attack
-    bool IsPower, IsBlocked;
+    bool IsPower, IsBlocked, IsHammer;
 };
 std::vector<Swung> s_swung; // the lock above
 std::atomic<bool> s_isInMove{false}, s_isArmed{false};
@@ -251,6 +291,47 @@ void Hold(Actor* apActor, bool aHold) noexcept
     }
 }
 
+template <class TType, class... TArgs> void Do(const char* acpType, const char* acpName, const TType* apThis, TArgs... aArgs) noexcept
+{
+    const void* pFunction = World::Get().ctx().at<PapyrusService>().Get(acpType, acpName);
+    if (!pFunction || !apThis)
+        return;
+    const PapyrusFunction<void, TType, TArgs...> cFunction(pFunction);
+    cFunction(apThis, std::move(aArgs)...);
+}
+
+// The game's own ice of the shout Ice Form, over the whole body, and the way it breaks
+constexpr uint32_t kIceSkin = 0xDC20E, kIceShatters = 0xEA51A;
+constexpr float kShatters = 1.5f;
+
+void Crust(Actor* apActor, float aSeconds) noexcept
+{
+    if (const TESForm* pIce = TESForm::GetById(kIceSkin))
+        Do("EffectShader", "Play", pIce, static_cast<TESObjectREFR*>(apActor), aSeconds);
+}
+
+void Uncrust(Actor* apActor) noexcept
+{
+    if (const TESForm* pIce = TESForm::GetById(kIceSkin))
+        Do("EffectShader", "Stop", pIce, static_cast<TESObjectREFR*>(apActor));
+    if (const TESForm* pBreak = TESForm::GetById(kIceShatters))
+        Do("EffectShader", "Play", pBreak, static_cast<TESObjectREFR*>(apActor), kShatters);
+}
+
+// What the shout does to a body: paralyzed and off its feet. In every game, on what each of them has of it
+void Petrify(Actor* apActor, bool aIsSolid) noexcept
+{
+    apActor->SetActorValue(ActorValueInfo::kParalysis, aIsSolid ? 1.f : 0.f);
+    if (aIsSolid && !apActor->actorState.IsKnockedDown()) // whoever flies already keeps flying
+        Do<TESObjectREFR, Actor*, float>("ObjectReference", "PushActorAway", apActor, apActor, 0.f);
+}
+
+// Frozen solid: neither moves nor thinks, in whatever pose the ice caught them
+void Stiffen(Actor* apActor, bool aIsStiff) noexcept
+{
+    Do<Actor, bool>("Actor", "EnableAI", apActor, !aIsStiff);
+}
+
 // 0 while the plugin isn't there
 uint32_t Form(uint32_t aId) noexcept
 {
@@ -277,8 +358,12 @@ bool IsLightSword(const TESForm* apWeapon) noexcept
 // The light a movement plays
 uint8_t LightOf(uint8_t aMove) noexcept
 {
-    return aMove == SpecialMove::kIceBarrage ? kBarrageLight : aMove == SpecialMove::kSever ? kSeverCut : aMove;
+    if (aMove == SpecialMove::kWheelAir || aMove == SpecialMove::kLash)
+        return kLightMax;
+    return aMove == SpecialMove::kIceBarrage ? kBarrageLight : aMove == SpecialMove::kSever ? kSeverCut : aMove == SpecialMove::kWheelLand ? kWheelLight : aMove;
 }
+
+constexpr uint32_t kIsWarhammer = 0x6D930; // a keyword of Skyrim's own
 
 // Which of the relics it is, SpecialMove::kMax if it's none
 uint8_t MoveOf(const TESForm* apWeapon) noexcept
@@ -286,6 +371,8 @@ uint8_t MoveOf(const TESForm* apWeapon) noexcept
     if (IsScimitar(apWeapon))
         return SpecialMove::kSever;
     const uint32_t cFirst = Form(kFirstWeapon);
+    if (cFirst && apWeapon && apWeapon->formID == Form(kWhip))
+        return SpecialMove::kLash;
     return cFirst && apWeapon && apWeapon->formID >= cFirst && apWeapon->formID < cFirst + SpecialMove::kIceBarrage ? static_cast<uint8_t>(apWeapon->formID - cFirst) : SpecialMove::kMax;
 }
 
@@ -306,6 +393,18 @@ bool IsDragon(const Actor* apActor) noexcept
 {
     TESForm* pKeyword = TESForm::GetById(kIsDragon);
     return pKeyword && Ask<bool, TESForm>("Form", "HasKeyword", false, static_cast<const TESForm*>(apActor), pKeyword);
+}
+
+// Mauls and warhammers (29/12: "If you get hit by mauler weapon types you should get ragdolled if your guard isn't up")
+bool IsHammer(const TESForm* apWeapon) noexcept
+{
+    if (!apWeapon)
+        return false;
+    const uint8_t cMove = MoveOf(apWeapon);
+    if (cMove == SpecialMove::kSmash || cMove == SpecialMove::kQuickSmash)
+        return true;
+    TESForm* pKeyword = TESForm::GetById(kIsWarhammer);
+    return pKeyword && Ask<bool, TESForm>("Form", "HasKeyword", false, apWeapon, pKeyword);
 }
 
 // Who may not raise a guard, and until when. Only the game's own thread looks here
@@ -330,7 +429,8 @@ void Sever(Actor* apActor, uint32_t aMs) noexcept
         const PapyrusFunction<void, Actor, BSFixedString*, float> cFunction(pFunction);
         cFunction(apActor, &magnitude, 0.6f);
     }
-    apActor->SendAnimationEvent(&stagger);
+    if (!apActor->actorState.IsBleedingOut())
+        apActor->SendAnimationEvent(&stagger);
     std::erase_if(s_severed, [&](const auto& acOne) { return acOne.first == apActor->formID; });
     s_severed.emplace_back(apActor->formID, Clock::now() + std::chrono::milliseconds(aMs));
 }
@@ -381,6 +481,8 @@ float Height(Actor* apActor) noexcept
 // From where they look, -pi to pi
 void Stagger(Actor* apActor, float aHard) noexcept
 {
+    if (apActor->actorState.IsBleedingOut()) // it would shake them out of dying
+        return;
     BSFixedString magnitude("staggerMagnitude"), stagger("staggerStart");
     if (const void* pFunction = World::Get().ctx().at<PapyrusService>().Get("ObjectReference", "SetAnimationVariableFloat"))
     {
@@ -421,7 +523,15 @@ bool CanBeKnocked(Actor* apActor) noexcept
 // What a heavy blow does to a body, in this game
 void Knock(Actor* apActor, const Actor* apBy, uint8_t aHow) noexcept
 {
-    if (!CanBeKnocked(apActor) || apActor->actorState.IsKnockedDown())
+    if (!CanBeKnocked(apActor))
+        return;
+    if (aHow == kHurled) // whoever is ice already flies as they are
+    {
+        const NiPoint3 cFrom = apBy ? apBy->position : apActor->position;
+        apActor->currentProcess->KnockExplosion(apActor, &cFrom, apBy ? kHurls : 0.f);
+        return;
+    }
+    if (apActor->actorState.IsKnockedDown() || SpecialAttackService::IsFrozen(apActor))
         return;
     if (aHow == kKneel)
     {
@@ -449,6 +559,165 @@ void Knock(Actor* apActor, const Actor* apBy, uint8_t aHow) noexcept
     }
     Stagger(apActor, aHow == kGuardBroken ? 0.8f : 0.55f);
 }
+
+// 1.7.104: a bhkCharacterController on its way through the air, as CombatMovesService knows it
+struct Flight
+{
+    uint8_t pad0[0x200];
+    uint32_t State; // 0 on the ground, 1 jumps, 2 in the air
+    uint8_t pad204[0x218 - 0x204];
+    uint32_t Flags;
+};
+static_assert(offsetof(Flight, Flags) == 0x218);
+constexpr uint32_t kHasGround = 0x700; // of the flags
+
+Flight* FlightOf(const Actor* apActor) noexcept
+{
+    return reinterpret_cast<Flight*>(apActor->currentProcess ? apActor->currentProcess->GetCharController() : nullptr);
+}
+
+bool IsStanding(const Flight* apFlight) noexcept
+{
+    return apFlight && !apFlight->State && (apFlight->Flags & kHasGround);
+}
+
+// 6 reads how fast the body goes in the physics world, 7 sets it. Units a second
+void SetSpeed(Flight* apFlight, float aX, float aY, float aZ) noexcept
+{
+    constexpr float cScale = kToHavok / kAirKeeps;
+    alignas(16) const float cSpeed[4]{aX * cScale, aY * cScale, aZ * cScale, 0.f};
+    using TSet = void(void*, const float*);
+    reinterpret_cast<TSet*>((*reinterpret_cast<void***>(apFlight))[7])(apFlight, cSpeed);
+}
+
+std::array<float, 3> SpeedOf(Flight* apFlight) noexcept
+{
+    alignas(16) float speed[4]{};
+    using TGet = void(void*, float*);
+    reinterpret_cast<TGet*>((*reinterpret_cast<void***>(apFlight))[6])(apFlight, speed);
+    return {speed[0] / kToHavok, speed[1] / kToHavok, speed[2] / kToHavok};
+}
+
+// A movement of ours ends the jump they were in, and they'd sink slowly from there: as if they jumped again, by next to nothing
+void StayInAir(Flight* apFlight) noexcept
+{
+    if (apFlight->State)
+        return;
+    using TJump = void(Flight*, float);
+    POINTER_SKYRIMSE(TJump, s_jump, 78262);
+    s_jump.Get()(apFlight, 1.f);
+    apFlight->State = 1;
+}
+
+// 31/12: the Armadyl godsword's special 'should be able to keep moving forward so that it's like a forward upperward slash'.
+// Which part of their own pace they keep at what moment: wound up, one step in (0.22 to 0.44), off the ground with the cut (0.70 to
+// 1.46), down on the knee until 1.96, up again
+struct Pace
+{
+    float At, Part;
+};
+constexpr Pace kStride[]{{0.f, 1.f}, {0.14f, 0.7f}, {0.24f, 0.45f}, {0.5f, 0.5f}, {0.62f, 0.85f}, {0.7f, 1.f}, {1.38f, 1.f}, {1.5f, 0.4f}, {1.58f, 0.f}, {1.98f, 0.f}, {2.12f, 0.8f}};
+constexpr float kStrideOver = 2.12f;                                     // the body is told to stand at 2.1: whoever still goes on runs from there
+constexpr float kSlowest = 150.f, kFastest = 480.f, kFromStanding = 300.f; // units a second
+std::atomic<float> s_keySide{0.f}, s_keyAhead{0.f};
+std::atomic<bool> s_strides{false};
+
+bool WantsAhead() noexcept
+{
+    return s_keyAhead > 0.3f;
+}
+
+float PartAt(float aAt) noexcept
+{
+    for (size_t i = 1; i < std::size(kStride); ++i)
+        if (aAt < kStride[i].At)
+            return kStride[i - 1].Part + (kStride[i].Part - kStride[i - 1].Part) * (aAt - kStride[i - 1].At) / (kStride[i].At - kStride[i - 1].At);
+    return kStride[std::size(kStride) - 1].Part;
+}
+
+// The game's own push, a new one in every picture: along the ground, up stairs, not through walls. The others see the way as any other
+void Drive(PlayerCharacter* apPlayer, float aSide, float aAhead, float aSpeed) noexcept
+{
+    using TPush = void(void*, const NiPoint3*, float);
+    POINTER_SKYRIMSE(TPush, s_push, 78282);
+    auto* pController = reinterpret_cast<uint8_t*>(FlightOf(apPlayer));
+    if (!pController)
+        return;
+    // It only takes a stronger one than what still runs: the older one ends here (as in CombatMovesService)
+    *reinterpret_cast<float*>(pController + 0x220) = 0.f;
+    std::fill_n(reinterpret_cast<float*>(pController + 0xA0), 4, 0.f);
+    const float cLong = std::hypot(aSide, aAhead);
+    if (aSpeed <= 0.f || cLong <= 0.f)
+        return;
+    const float cSin = std::sin(apPlayer->rotation.z), cCos = std::cos(apPlayer->rotation.z);
+    NiPoint3 way{};
+    way.x = (aSide * cCos + aAhead * cSin) * aSpeed / cLong;
+    way.y = (aAhead * cCos - aSide * cSin) * aSpeed / cLong;
+    s_push.Get()(pController, &way, 0.2f);
+}
+
+// aAt: seconds into that special attack, negative while there is none. True: it is over, they run on
+bool Stride(PlayerCharacter* apPlayer, float aAt, bool aIsPaused) noexcept
+{
+    static Clock::time_point s_last{}, s_placeAt{};
+    static NiPoint3 s_place{}, s_from{};
+    static float s_pace = 0.f, s_own = 0.f, s_speed = 0.f;
+    const auto cNow = Clock::now();
+    const float cStep = std::min(0.1f, std::chrono::duration<float>(cNow - std::exchange(s_last, cNow)).count());
+    if (aAt < 0.f)
+    {
+        s_strides = false;
+        if (const float cFor = std::chrono::duration<float>(cNow - s_placeAt).count(); cFor > 0.08f)
+        {
+            s_pace = cFor < 0.5f ? std::hypot(apPlayer->position.x - s_place.x, apPlayer->position.y - s_place.y) / cFor : 0.f;
+            s_place = apPlayer->position;
+            s_placeAt = cNow;
+        }
+        return false;
+    }
+    Flight* pFlight = apPlayer->GetNiNode() ? FlightOf(apPlayer) : nullptr;
+    if (aIsPaused || !pFlight)
+        return false;
+    const bool cGoes = WantsAhead() && !SpecialAttackService::IsFrozen(apPlayer);
+    if (!s_strides)
+    {
+        if (!cGoes)
+            return false; // whoever stands still is held as ever
+        s_own = s_pace < 40.f ? kFromStanding : std::clamp(s_pace, kSlowest, kFastest);
+        s_speed = aAt < 0.15f ? std::min(s_pace, kFastest) : 0.f;
+        s_from = apPlayer->position;
+        s_strides = true;
+        Hold(apPlayer, false);
+        spdlog::info("Special attack: goes on forward from {:.2f} s, pace {:.0f}, own {:.0f}", aAt, s_pace, s_own);
+    }
+    if (aAt >= kStrideOver && cGoes)
+    {
+        spdlog::info("Special attack: went {:.0f} forward, runs on", std::hypot(apPlayer->position.x - s_from.x, apPlayer->position.y - s_from.y));
+        s_pace = s_speed;
+        return true;
+    }
+    const float cSide = s_keySide, cAhead = std::max(s_keyAhead.load(), 0.3f);
+    float want = cGoes ? s_own * PartAt(aAt) : 0.f;
+    if (want > 0.f) // up to whoever stands there, not through them
+        want *= std::clamp((BrawlService::RoomAhead(cSide, cAhead, 60.f) - 20.f) / 40.f, 0.f, 1.f);
+    s_speed += (want - s_speed) * std::min(1.f, cStep * 16.f);
+    if (s_speed < 6.f)
+        s_speed = 0.f;
+    if (!pFlight->State) // over an edge they fall as they are
+        Drive(apPlayer, cSide, cAhead, s_speed);
+    if (aAt < 0.55f || aAt > 1.5f) // a foot that is down stays on its spot, the next step makes up for it
+        HitFeel::Stand({apPlayer->formID});
+    return false;
+}
+
+// Greatswords 5, battleaxes and warhammers 6: the relics are among them
+bool HoldsTwoHander(const Actor* apActor) noexcept
+{
+    const int32_t cType = Ask<int32_t, Actor, int32_t>("Actor", "GetEquippedItemType", -1, apActor, 1);
+    return cType == 5 || cType == 6;
+}
+
+std::atomic<bool> s_isJumpSlam{false};
 
 float ArmorOf(Actor* apActor) noexcept
 {
@@ -585,15 +854,37 @@ void DressClaws(NiNode* apBody, bool aIsPair) noexcept
     }
 }
 
-// The dark bow shoots two: the second one is part of its model and seen while an arrow is on the string
-void DressBow(NiNode* apBody, bool aShown) noexcept
+// The dark bow shoots two. The game hangs a copy of an arrow from the quiver on the right hand while it is on the string, and takes
+// everything off there when it's let go. So a copy of that copy, a little beside it, lies on the same side of the bow and bends, turns
+// and goes away with it. (The one in the bow's model, TgSecondArrow, went through the middle of the bow and stays hidden)
+void DressBow(NiNode* apBody) noexcept
 {
-    static BSFixedString s_arrow("TgSecondArrow");
-    if (apBody)
+    static BSFixedString s_hand("WEAPON"), s_arrow("Arrow:0");
+    auto* pHand = apBody ? static_cast<NiNode*>(apBody->GetByName(s_hand)) : nullptr;
+    NiAVObject* pFirst = nullptr;
+    int arrows = 0;
+    for (uint16_t i = 0; pHand && i < pHand->children.length; ++i)
     {
-        if (NiAVObject* pArrow = apBody->GetByName(s_arrow))
-            SetShown(pArrow, aShown);
+        NiAVObject* pChild = pHand->children[i];
+        if (pChild && pChild->GetByName(s_arrow))
+        {
+            pFirst = pChild;
+            ++arrows;
+        }
     }
+    if (arrows != 1)
+        return;
+    using TClone = NiAVObject*(NiAVObject*);
+    using TAttach = void(NiNode*, NiAVObject*, bool);
+    POINTER_SKYRIMSE(TClone, s_clone, 70187);
+    NiAVObject* pSecond = s_clone.Get()(pFirst);
+    if (!pSecond)
+        return;
+    // Where a node is in the one above: how it's turned, then the place. In the hand's own measure
+    auto* pAt = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(pSecond) + 0x48 + sizeof(Turn));
+    for (int i = 0; i < 3; ++i)
+        pAt[i] += kBesideFirst[i];
+    (*reinterpret_cast<TAttach***>(pHand))[0x35](pHand, pSecond, true);
 }
 
 bool IsNocked(const Actor* apActor) noexcept
@@ -649,6 +940,17 @@ SpecialAttackService::SpecialAttackService(World& aWorld, entt::dispatcher& aDis
     m_drawConnection = aImgui.OnDraw.connect<&SpecialAttackService::OnDraw>(this);
 }
 
+void SpecialStride::Keys(float aSide, float aAhead) noexcept
+{
+    s_keySide = aSide;
+    s_keyAhead = aAhead;
+}
+
+bool SpecialStride::Takes() noexcept
+{
+    return s_strides;
+}
+
 bool SpecialAttackService::IsFrozen(const Actor* apActor) noexcept
 {
     std::scoped_lock _(s_lock);
@@ -668,7 +970,7 @@ bool SpecialAttackService::IsStiff(const Actor* apActor, uint32_t aAction) noexc
 
 bool SpecialAttackService::IsHeld() noexcept
 {
-    return s_isInMove || IsFrozen(PlayerCharacter::Get());
+    return s_isInMove || BrawlService::IsBusy() || IsFrozen(PlayerCharacter::Get());
 }
 
 void SpecialAttackService::Weigh(const Actor* apVictim, void* apHit) noexcept
@@ -712,20 +1014,52 @@ void SpecialAttackService::Weigh(const Actor* apVictim, void* apHit) noexcept
     {
         const uint8_t cMove = MoveOf(hit.pWeapon);
         Actor* pVictim = const_cast<Actor*>(apVictim);
-        if (cMove <= SpecialMove::kSmash && !pVictim->GetExtension()->IsPlayer())
+        const bool cIsHammer = !pVictim->GetExtension()->IsPlayer() && hit.Total > 0.f && IsHammer(hit.pWeapon);
+        if ((cMove <= SpecialMove::kSmash || cIsHammer) && !pVictim->GetExtension()->IsPlayer())
         {
-            const float cArmor = ArmorOf(pVictim);
-            factor *= 1.f + kWeakMore * std::clamp((kWeakArmor - cArmor) / kWeakArmor, 0.f, 1.f);
+            if (cMove <= SpecialMove::kSmash)
+                factor *= 1.f + kWeakMore * std::clamp((kWeakArmor - ArmorOf(pVictim)) / kWeakArmor, 0.f, 1.f);
             const auto* pBy = TESObjectREFR::GetByHandle(hit.hBy);
             std::scoped_lock _(s_lock);
             if (pBy && !s_blow.IsSwing && s_swung.size() < 16)
-                s_swung.push_back({pBy->formID, pVictim->formID, cMove, (hit.Flags & kPowered) != 0, hit.Blocked > 0.f});
+                s_swung.push_back({pBy->formID, pVictim->formID, cMove, (hit.Flags & kPowered) != 0, hit.Blocked > 0.f, cIsHammer});
         }
     }
     if (factor == 1.f)
         return;
     hit.Total *= factor;
     hit.Physical *= factor;
+}
+
+uint32_t SpecialAttackService::ThrownBy(const void* apHit) noexcept
+{
+    const auto* pHit = static_cast<const HitData*>(apHit);
+    if (!pHit || pHit->Blocked > 0.f || pHit->Total <= 0.f || (pHit->Flags & kBashed) || pHit->hSource || !IsHammer(pHit->pWeapon))
+        return 0;
+    const TESObjectREFR* pBy = TESObjectREFR::GetByHandle(pHit->hBy);
+    return pBy ? pBy->formID : 0;
+}
+
+const Actor* SpecialAttackService::HammerBeside(const Actor* apActor) noexcept
+{
+    const Actor* pBest = nullptr;
+    float best = 350.f;
+    const auto cLook = [&](Actor* apOne)
+    {
+        if (!apOne || apOne == apActor || !apOne->GetNiNode() || apOne->IsDead() || !apOne->actorState.IsWeaponDrawn())
+            return;
+        const float cFar = Far(apOne->position, apActor->position);
+        if (cFar < best && IsHammer(apOne->GetEquippedWeapon(1)))
+        {
+            best = cFar;
+            pBest = apOne;
+        }
+    };
+    cLook(PlayerCharacter::Get());
+    ProcessLists* const pLists = ProcessLists::Get();
+    for (uint32_t i = 0; pLists && i < pLists->highActorHandleArray.length; ++i)
+        cLook(Cast<Actor>(TESObjectREFR::GetByHandle(pLists->highActorHandleArray[i])));
+    return pBest;
 }
 
 bool SpecialAttackService::IsOn() const noexcept
@@ -743,9 +1077,136 @@ void SpecialAttackService::Send(RequestSpecial aRequest) noexcept
     m_transport.Send(aRequest);
 }
 
+// The one sequence of a model of ours, from its start. The game plays it for a light on a body, for one in the world nobody does
+static bool Play(uint8_t* apNode, int aDeep = 0) noexcept
+{
+    if (!apNode)
+        return false;
+    // NiObjectNET: its controllers at 0x18, each has the next one at 0x40. 0x24 of a NiObject: itself, if it is a NiControllerManager
+    for (auto* pController = *reinterpret_cast<uint8_t**>(apNode + 0x18); pController; pController = *reinterpret_cast<uint8_t**>(pController + 0x40))
+    {
+        using TAsManager = uint8_t*(void*);
+        auto* pManager = reinterpret_cast<TAsManager*>((*reinterpret_cast<void***>(pController))[0x24])(pController);
+        void** pSequences = pManager ? *reinterpret_cast<void***>(pManager + 0x50) : nullptr;
+        if (!pSequences || !pSequences[0])
+            continue;
+        using TActivate = bool(void*, uint8_t, bool, float, float, void*, bool);
+        POINTER_SKYRIMSE(TActivate, s_activate, 72463);
+        s_activate.Get()(pSequences[0], 0, true, 1.f, 0.f, nullptr, false);
+        return true;
+    }
+    NiNode* pNode = reinterpret_cast<NiAVObject*>(apNode)->AsNode();
+    for (uint32_t i = 0; pNode && aDeep < 2 && i < pNode->children.length; ++i)
+    {
+        if (Play(reinterpret_cast<uint8_t*>(pNode->children.data[i]), aDeep + 1))
+            return true;
+    }
+    return false;
+}
+
+// A light at a place of the world, as the game itself does it for what a blow throws up. It is gone by itself
+bool SpecialAttackService::Break(Actor* apActor, uint8_t aEffect) noexcept
+{
+    const auto cIt = std::find_if(std::begin(kGrounds), std::end(kGrounds), [&](const Ground& acGround) { return acGround.Effect == aEffect; });
+    if (cIt == std::end(kGrounds) || !apActor || !apActor->GetNiNode() || !apActor->parentCell)
+        return false;
+    KeepGround(cIt->cpModel);
+    const auto* pBody = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(apActor->GetNiNode()) + 0x7C); // how a node is turned in the world, where it is, how large
+    using TSpawn = void*(TESObjectCELL*, float, const char*, const float*, const float*, float, uint32_t, NiAVObject*);
+    POINTER_SKYRIMSE(TSpawn, s_spawn, 30072);
+    void* pEffect = s_spawn.Get()(apActor->parentCell, kShines[aEffect], cIt->cpModel, pBody, pBody + 9, pBody[12], 7, nullptr);
+    if (!pEffect)
+        return false;
+    static_cast<NiRefObject*>(pEffect)->IncRef();
+    const auto cNow = Clock::now();
+    m_broken.push_back({pEffect, apActor->formID, cNow + std::chrono::milliseconds(static_cast<int64_t>(cIt->StaysAt * 1000.f)), cNow + std::chrono::milliseconds(static_cast<int64_t>(kShines[aEffect] * 1000.f)), false, false, false});
+    WatchBroken();
+    spdlog::info("Special attack: ground {} breaks at {:.0f} {:.0f} {:.0f}", aEffect, pBody[9], pBody[10], pBody[11]);
+    return true;
+}
+
+void SpecialAttackService::WatchBroken() noexcept
+{
+    const auto cNow = Clock::now();
+    std::erase_if(m_broken,
+        [&](Broken& arOne)
+        {
+            auto* pObject = *reinterpret_cast<uint8_t**>(static_cast<uint8_t*>(arOne.pEffect) + 0x30); // null while the model is still being fetched
+            Actor* pActor = arOne.HasStayed ? nullptr : Cast<Actor>(TESForm::GetById(arOne.Actor));
+            if (pActor && pActor->GetNiNode())
+            {
+                const auto* pBody = reinterpret_cast<const uint8_t*>(pActor->GetNiNode()) + 0x7C;
+                std::memcpy(static_cast<uint8_t*>(arOne.pEffect) + 0x50, pBody, 12 * sizeof(float));
+                if (pObject)
+                    std::memcpy(pObject + 0x48, pBody, 12 * sizeof(float));
+            }
+            if (pObject && arOne.IsMoving && !arOne.IsShown)
+            {
+                arOne.IsShown = true;
+                *reinterpret_cast<uint32_t*>(pObject + 0xF4) &= ~1u;
+            }
+            if (pObject && !arOne.IsMoving)
+            {
+                arOne.IsMoving = true;
+                const bool cPlays = Play(pObject);
+                spdlog::info("Special attack: the ground's model is there, {:.0f} ms before it's gone, plays {}", std::chrono::duration<float, std::milli>(arOne.Until - cNow).count(), cPlays);
+            }
+            if (cNow >= arOne.StaysAt && pObject)
+                arOne.HasStayed = true;
+            if (cNow < arOne.Until)
+                return false;
+            static_cast<NiRefObject*>(arOne.pEffect)->DecRef();
+            return true;
+        });
+}
+
+// One at a time once somebody is in the world, never let go of again: a few hundred triangles each
+void SpecialAttackService::KeepGrounds() noexcept
+{
+    static size_t s_next = 0;
+    static Clock::time_point s_at{};
+    const auto cNow = Clock::now();
+    if (s_next >= std::size(kGrounds) || cNow < s_at)
+        return;
+    s_at = cNow + 300ms;
+    KeepGround(kGrounds[s_next].cpModel);
+    if (++s_next == std::size(kGrounds))
+        spdlog::info("Special attack: the grounds' models are loaded");
+}
+
+// Hidden, and so is every copy the game makes of it, until its movement runs
+void SpecialAttackService::KeepGround(const char* acpModel) noexcept
+{
+    static std::vector<const char*> s_kept;
+    if (std::find(s_kept.begin(), s_kept.end(), acpModel) != s_kept.end())
+        return;
+    struct Args
+    {
+        uint32_t Nothing{0};
+        uint32_t Detail{3};
+        bool Flags[4]{true, false, true, true};
+    } args;
+    using TDemand = uint32_t(const char*, void**, const Args*);
+    POINTER_SKYRIMSE(TDemand, s_demand, 75782);
+    void* pModel = nullptr; // counted for us
+    const uint32_t cError = s_demand.Get()(acpModel, &pModel, &args);
+    if (cError || !pModel)
+        return spdlog::warn("Special attack: no model {} ({})", acpModel, cError);
+    *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(pModel) + 0xF4) |= 1;
+    s_kept.push_back(acpModel);
+}
+
+void SpecialAttackService::Swish(Actor* apActor) noexcept
+{
+    Hear(apActor, kSwing);
+    spdlog::info("Leap slash: heavy swing of {:X}, {:.0f} high", apActor ? apActor->formID : 0, apActor ? apActor->position.z : 0.f);
+}
+
 void SpecialAttackService::Show(Actor* apActor, uint8_t aEffect) noexcept
 {
-    TESForm* pLight = TESForm::GetById(Form(kFirstLight + aEffect));
+    if (Break(apActor, aEffect))
+        return;
+    TESForm* pLight = aEffect < kLightMax ? TESForm::GetById(Form(kFirstLight + aEffect)) : nullptr;
     if (!pLight || !apActor || !apActor->GetNiNode())
         return;
     Hide(apActor->formID, aEffect);
@@ -829,7 +1290,7 @@ void SpecialAttackService::WatchCues(Clock::duration aPaused) noexcept
             continue;
         if (cCue.Sound == kFadeLong || cCue.Sound == kCutLong)
             Damp(cCue.Actor, cCue.Sound);
-        else if (cCue.Sound == kBoomLong)
+        else if (cCue.Sound == kBoomLong || cCue.Sound == kStomp)
             m_long[cCue.Actor] = Hear(pActor, cCue.Sound);
         else if (cCue.Sound != kNoSound)
             Hear(pActor, cCue.Sound);
@@ -878,9 +1339,10 @@ void SpecialAttackService::WatchLooks() noexcept
                 TESForm* pArrow = apActor->GetEquippedAmmo();
                 isShown = pArrow && apActor->GetItemCountInInventory(pArrow) >= 2;
             }
-            DressBow(apActor->GetNiNode(), isShown);
-            if (cIsOwn)
-                DressBow(OwnBody(pPlayer), isShown);
+            if (isShown)
+                DressBow(apActor->GetNiNode());
+            if (isShown && cIsOwn)
+                DressBow(OwnBody(pPlayer));
         }
     };
     dress(pPlayer);
@@ -907,7 +1369,7 @@ bool SpecialAttackService::Move(Actor* apActor, uint8_t aMove) noexcept
 void SpecialAttackService::OnKey() noexcept
 {
     PlayerCharacter* pPlayer = PlayerCharacter::Get();
-    if (!IsOn() || !pPlayer || m_running || !pPlayer->actorState.IsWeaponFullyDrawn())
+    if (!IsOn() || !pPlayer || m_running || m_fall || !pPlayer->actorState.IsWeaponFullyDrawn())
         return;
     const uint8_t cMove = MoveOf(pPlayer->GetEquippedWeapon(1));
     if (cMove >= SpecialMove::kMax)
@@ -930,6 +1392,147 @@ void SpecialAttackService::OnKey() noexcept
         Begin(cMove);
 }
 
+bool SpecialAttackService::IsClaws(const TESForm* apWeapon) noexcept
+{
+    return MoveOf(apWeapon) == SpecialMove::kSliceAndDice;
+}
+
+bool SpecialAttackService::IsMoving(uint32_t aActor) noexcept
+{
+    const auto* pSelf = World::Get().ctx().find<SpecialAttackService>();
+    return pSelf && std::any_of(pSelf->m_moving.begin(), pSelf->m_moving.end(), [&](const Moving& acOne) { return acOne.Actor == aActor; });
+}
+
+bool SpecialAttackService::IsInMove() noexcept
+{
+    return s_isInMove;
+}
+
+bool SpecialAttackService::IsJumpSlam() noexcept
+{
+    return s_isJumpSlam;
+}
+
+bool SpecialAttackService::StartJumpSlam() noexcept
+{
+    PlayerCharacter* pPlayer = PlayerCharacter::Get();
+    if (!pPlayer || m_running || m_fall || !m_transport.IsOnline() || !pPlayer->GetNiNode() || pPlayer->IsDead() || !pPlayer->actorState.IsWeaponFullyDrawn() || pPlayer->actorState.IsKnockedDown() ||
+        pPlayer->actorState.IsBleedingOut() || IsFrozen(pPlayer) || !HoldsTwoHander(pPlayer))
+        return false;
+    Flight* pFlight = FlightOf(pPlayer);
+    if (!pFlight || (IsStanding(pFlight) && !IsVariable(pPlayer, "bInJumpState")))
+        return false;
+    if (pPlayer->GetActorValue(ActorValueInfo::kStamina) <= 0.f)
+    {
+        using TBlink = void(uint32_t);
+        POINTER_SKYRIMSE(TBlink, s_blink, 52845);
+        s_blink.Get()(ActorValueInfo::kStamina);
+        return false;
+    }
+    const auto cSpeed = SpeedOf(pFlight);
+    if (!Move(pPlayer, SpecialMove::kWheelAir))
+    {
+        spdlog::warn("Ground slam: this body doesn't know {}", kSpecialMoves[SpecialMove::kWheelAir].cpEvent);
+        return false;
+    }
+    if (IsStanding(pFlight)) // the feet touch again already: up at once
+    {
+        StayInAir(pFlight);
+        SetSpeed(pFlight, cSpeed[0], cSpeed[1], kRises);
+    }
+    World::Get().ctx().at<CombatMovesService>().ForgetJump(pPlayer->formID);
+    auto* pCamera = PlayerCamera::Get();
+    const bool cIsFirst = pCamera && pCamera->currentState && pCamera->currentState->id == TESCameraState::kFirstPerson;
+    if (cIsFirst)
+        pCamera->ForceThirdPerson();
+    pPlayer->actorValueOwner.ForceCurrent(ActorValueOwner::ForceMode::DAMAGE, ActorValueInfo::kStamina, -kSlamStamina);
+    m_fall = Fall{Clock::now(), cSpeed[0], cSpeed[1], cIsFirst};
+    s_isInMove = s_isJumpSlam = true;
+    RequestSpecial request{};
+    request.Kind = RequestSpecial::kStart;
+    request.Move = SpecialMove::kWheelAir;
+    Send(request);
+    spdlog::info("Ground slam: drawn back {:.0f} above the ground, speed {:.0f} {:.0f} {:.0f}", pPlayer->position.z - m_groundZ, cSpeed[0], cSpeed[1], cSpeed[2]);
+    return true;
+}
+
+void SpecialAttackService::WatchFall(Clock::duration aPaused) noexcept
+{
+    PlayerCharacter* pPlayer = PlayerCharacter::Get();
+    Flight* pFlight = pPlayer->GetNiNode() ? FlightOf(pPlayer) : nullptr;
+    if (IsStanding(pFlight))
+        m_groundZ = pPlayer->position.z;
+    if (!m_fall)
+        return;
+    m_fall->StartedAt += aPaused;
+    if (aPaused != Clock::duration::zero())
+        return;
+    if (!pFlight || pPlayer->IsDead() || pPlayer->actorState.IsKnockedDown())
+        return End();
+    const auto cNow = Clock::now();
+    const float cPassed = std::chrono::duration<float>(cNow - m_fall->StartedAt).count(), cHigh = pPlayer->position.z - m_groundZ;
+    if (!m_fall->IsComing)
+    {
+        const bool cIsDown = cPassed > 0.1f && IsStanding(pFlight);
+        if (!cIsDown && cPassed < kDrawsBack) // hangs there with the weapon behind the back
+        {
+            StayInAir(pFlight);
+            SetSpeed(pFlight, m_fall->X, m_fall->Y, std::min(std::max(SpeedOf(pFlight)[2], kRises * (1.f - cPassed / kDrawsBack)), kRises));
+            return;
+        }
+        if (!cIsDown && cHigh > kFalls * kComesRound && cPassed < 4.f)
+        {
+            StayInAir(pFlight);
+            SetSpeed(pFlight, m_fall->X, m_fall->Y, -kFalls);
+            return;
+        }
+        Move(pPlayer, SpecialMove::kWheelLand);
+        Show(pPlayer, LightOf(SpecialMove::kWheelLand));
+        Sounds(pPlayer, SpecialMove::kWheelLand);
+        m_running = Running{SpecialMove::kWheelLand, cNow, 0, 0, m_fall->WasFirstPerson};
+        m_fall->IsComing = true;
+        m_fall->StartedAt = cNow;
+        RequestSpecial request{};
+        request.Kind = RequestSpecial::kStart;
+        request.Move = SpecialMove::kWheelLand;
+        Send(request);
+        spdlog::info("Ground slam: comes down from {:.0f} after {:.2f} s", cHigh, cPassed);
+        return;
+    }
+    if (!IsStanding(pFlight) && cPassed < kLandsBy)
+    {
+        StayInAir(pFlight);
+        // Down just as the weapon is. Where the ground is lower than where they jumped, it takes a moment more
+        SetSpeed(pFlight, m_fall->X * 0.6f, m_fall->Y * 0.6f, -std::clamp(cHigh / std::max(kComesRound - cPassed, 0.03f), 500.f, kFalls * 1.3f));
+        return;
+    }
+    m_fall.reset();
+    Hold(pPlayer, true);
+    if (cPassed > kComesRound) // the strike is when they land, never before
+        m_running->StartedAt = cNow - std::chrono::milliseconds(static_cast<int64_t>(kComesRound * 1000.f));
+    spdlog::info("Ground slam: lands after {:.2f} s", cPassed);
+}
+
+bool SpecialAttackService::Spend(uint8_t aMove) noexcept
+{
+    if (!IsOn() || m_running || m_fall)
+        return false;
+    if (Energy() < kSpecialMoves[aMove].Cost)
+    {
+        std::scoped_lock _(m_drawLock);
+        m_bar.RefusedAt = Clock::now();
+        return false;
+    }
+    m_energy = Energy() - kSpecialMoves[aMove].Cost;
+    m_energyAt = Clock::now();
+    RequestSpecial request{};
+    request.Kind = RequestSpecial::kStart;
+    request.Move = aMove;
+    Send(request);
+    spdlog::info("Special attack: {}, {:.0f} left", kSpecialMoves[aMove].cpName, m_energy);
+    return true;
+}
+
 void SpecialAttackService::Begin(uint8_t aMove) noexcept
 {
     PlayerCharacter* pPlayer = PlayerCharacter::Get();
@@ -942,8 +1545,9 @@ void SpecialAttackService::Begin(uint8_t aMove) noexcept
         return;
     }
     // The claws' movement is there for one's own eyes too (the scimitar cuts with its first part), the others only from outside
-    const bool cIsSeen = aMove == SpecialMove::kSliceAndDice || aMove == SpecialMove::kSever;
-    const bool cLeave = cIsFirst && !cIsSeen;
+    const bool cIsSeen = aMove == SpecialMove::kSliceAndDice || aMove == SpecialMove::kSever || aMove == SpecialMove::kLash;
+    const bool cStays = cIsFirst && aMove == SpecialMove::kIceBarrage; // the game's own cast of the hands is what they see (31/12)
+    const bool cLeave = cIsFirst && !cIsSeen && !cStays;
     if (cLeave)
         pCamera->ForceThirdPerson(); // or they'd see nothing of it
     m_energy = Energy() - cMove.Cost;
@@ -951,7 +1555,7 @@ void SpecialAttackService::Begin(uint8_t aMove) noexcept
     m_running = Running{aMove, Clock::now(), 0, 0, cLeave};
     s_isInMove = true;
     // The claws and the scimitar cut fast: they keep the mouse, the game's hold would take it (29/12: "remove mouse lock")
-    if (aMove != SpecialMove::kSliceAndDice && aMove != SpecialMove::kSever)
+    if (!cIsSeen && !cStays && !(aMove == SpecialMove::kJudgement && WantsAhead()))
         Hold(pPlayer, true);
     Show(pPlayer, LightOf(aMove));
     Sounds(pPlayer, aMove);
@@ -965,9 +1569,10 @@ void SpecialAttackService::Begin(uint8_t aMove) noexcept
 void SpecialAttackService::End() noexcept
 {
     PlayerCharacter* pPlayer = PlayerCharacter::Get();
-    const bool cWasFirst = m_running && m_running->WasFirstPerson;
+    const bool cWasFirst = (m_running && m_running->WasFirstPerson) || (m_fall && m_fall->WasFirstPerson);
     m_running.reset();
-    s_isInMove = false;
+    m_fall.reset();
+    s_isInMove = s_isJumpSlam = false;
     if (!pPlayer)
         return;
     if (!IsFrozen(pPlayer))
@@ -1037,7 +1642,7 @@ void SpecialAttackService::KnockAll(Actor* apBy, Actor* apVictim, uint8_t aHow) 
 }
 
 // The heavy blade goes on through: up to two more that stand in the swing are cut, and go over if they wear little
-void SpecialAttackService::CutOn(Actor* apBy, Actor* apFirst, bool aIsPower) noexcept
+void SpecialAttackService::CutOn(Actor* apBy, Actor* apFirst, bool aIsPower, bool aIsHammer) noexcept
 {
     PlayerCharacter* pPlayer = PlayerCharacter::Get();
     ProcessLists* const pLists = ProcessLists::Get();
@@ -1066,7 +1671,7 @@ void SpecialAttackService::CutOn(Actor* apBy, Actor* apFirst, bool aIsPower) noe
         const bool cWearsLittle = ArmorOf(pNext) < kWeakArmor * 1.5f;
         const float cTaken = Hit(apBy, pNext, kCutOn[i] * (aIsPower ? kPowerCut : 1.f), false, true);
         spdlog::info("Heavy blade: goes on into {:X}, takes {:.0f}", pNext->formID, cTaken);
-        KnockAll(apBy, pNext, cWearsLittle && !cGuards ? kDown : kStaggered);
+        KnockAll(apBy, pNext, (cWearsLittle || aIsHammer) && !cGuards ? kDown : kStaggered);
     }
 }
 
@@ -1082,6 +1687,19 @@ void SpecialAttackService::WatchSwung() noexcept
     const auto cNow = Clock::now();
     for (const Swung& cOne : swung)
         m_hitAt[cOne.At] = cNow;
+    // Whoever lies on the ground is left alone until they have been up for a while
+    for (auto it = m_knockedAt.begin(); it != m_knockedAt.end();)
+    {
+        const Actor* pLies = cNow < it->second + 10s ? Cast<Actor>(TESForm::GetById(it->first)) : nullptr;
+        if (!pLies)
+        {
+            it = m_knockedAt.erase(it);
+            continue;
+        }
+        if (cNow < it->second && pLies->actorState.IsKnockedDown())
+            it->second = cNow + kNotAgain;
+        ++it;
+    }
     for (const Swung& cOne : swung)
     {
         Actor* pBy = Cast<Actor>(TESForm::GetById(cOne.By));
@@ -1090,14 +1708,21 @@ void SpecialAttackService::WatchSwung() noexcept
             continue;
         spdlog::info("Heavy blow: {:X} on {:X}, power {}, blocked {}, armor {:.0f}", cOne.By, cOne.At, cOne.IsPower, cOne.IsBlocked, ArmorOf(pVictim));
         auto& again = m_cutAt[cOne.By];
-        if (!cOne.IsBlocked && cNow >= again)
+        if (!cOne.IsBlocked && cNow >= again && cOne.Move <= SpecialMove::kSmash)
         {
             again = cNow + kCutAgain;
-            CutOn(pBy, pVictim, cOne.IsPower);
+            CutOn(pBy, pVictim, cOne.IsPower, cOne.IsHammer);
         }
         if (pVictim->IsDead())
             continue;
         const float cRoll = std::uniform_real_distribution<float>(0.f, 1.f)(m_random);
+        if (cOne.IsHammer && !cOne.IsBlocked)
+        {
+            KnockAll(pBy, pVictim, kDown);
+            continue;
+        }
+        if (cOne.Move > SpecialMove::kSmash)
+            continue;
         if (cOne.IsBlocked)
         {
             if (cOne.IsPower || cRoll < kBreakChance)
@@ -1111,12 +1736,36 @@ void SpecialAttackService::WatchSwung() noexcept
     }
 }
 
-// A jumping blow with one of the heavy ones shakes the ground where it lands: everybody there without a guard goes down
+void SpecialAttackService::Crack(Actor* apActor) noexcept
+{
+    const auto cNow = Clock::now();
+    Show(apActor, kSlamLight);
+    Hear(apActor, kBash);
+    Hear(apActor, kBlunt);
+    m_cues.push_back({apActor->formID, cNow, kNoSound, 0.7f});
+    m_cues.push_back({apActor->formID, cNow + kUntilBurst - kBoomBefore, kBoomShort, 0.f});
+    m_cues.push_back({apActor->formID, cNow + kUntilBurst, kNoSound, 0.95f});
+}
+
+void SpecialAttackService::CrackAll(PlayerCharacter* apPlayer) noexcept
+{
+    Crack(apPlayer);
+    if (const auto cById = ServerIdOf(apPlayer))
+    {
+        RequestSpecial request{};
+        request.Kind = RequestSpecial::kKnock;
+        request.ById = request.TargetId = *cById;
+        request.Amount = kSlammed;
+        Send(request);
+    }
+}
+
+// A jumping blow with one of the heavy ones strikes the ground, and it bursts: everybody there without a guard goes down
 void SpecialAttackService::WatchSlam() noexcept
 {
     PlayerCharacter* pPlayer = PlayerCharacter::Get();
     const uint8_t cMove = MoveOf(pPlayer->GetEquippedWeapon(1));
-    if (cMove > SpecialMove::kSmash || m_running || pPlayer->IsDead() || !m_transport.IsOnline())
+    if (cMove > SpecialMove::kSmash || m_running || m_fall || pPlayer->IsDead() || !m_transport.IsOnline())
     {
         m_isAirSwing = false;
         return;
@@ -1134,21 +1783,26 @@ void SpecialAttackService::WatchSlam() noexcept
     if (cNow < m_slamAt || pPlayer->actorState.IsKnockedDown())
         return;
     m_slamAt = cNow + 1500ms;
+    CrackAll(pPlayer);
+    m_burst = Burst{cNow + kUntilBurst, pPlayer->position.x + std::sin(pPlayer->rotation.z) * kSlamAhead, pPlayer->position.y + std::cos(pPlayer->rotation.z) * kSlamAhead, cMove};
+}
+
+void SpecialAttackService::WatchBurst(Clock::duration aPaused) noexcept
+{
+    if (!m_burst)
+        return;
+    m_burst->At += aPaused;
+    if (Clock::now() < m_burst->At)
+        return;
+    PlayerCharacter* pPlayer = PlayerCharacter::Get();
+    const Burst cBurst = *m_burst;
+    m_burst.reset();
+    if (pPlayer->IsDead() || !m_transport.IsOnline())
+        return;
+    const uint8_t cMove = cBurst.Move;
     NiPoint3 middle = pPlayer->position;
-    middle.x += std::sin(pPlayer->rotation.z) * kSlamAhead;
-    middle.y += std::cos(pPlayer->rotation.z) * kSlamAhead;
-    Show(pPlayer, kSlamLight);
-    Hear(pPlayer, kStomp);
-    Hear(pPlayer, kBoomShort);
-    m_cues.push_back({pPlayer->formID, cNow, kNoSound, 0.7f});
-    if (const auto cById = ServerIdOf(pPlayer))
-    {
-        RequestSpecial request{};
-        request.Kind = RequestSpecial::kKnock;
-        request.ById = request.TargetId = *cById;
-        request.Amount = kSlammed;
-        Send(request);
-    }
+    middle.x = cBurst.X;
+    middle.y = cBurst.Y;
     std::vector<Actor*> found;
     ForOthers(pPlayer,
         [&](Actor* apActor)
@@ -1177,6 +1831,8 @@ void SpecialAttackService::Strike(const Running& acRunning, uint8_t aBlow) noexc
     PlayerCharacter* pPlayer = PlayerCharacter::Get();
     const SpecialMove& cMove = kSpecialMoves[acRunning.Move];
     const SpecialMove::Blow& cBlow = cMove.Hits[aBlow];
+    if (acRunning.Move == SpecialMove::kWheelLand && !aBlow)
+        CrackAll(pPlayer);
     // Where a bursting blow has its middle
     NiPoint3 middle = pPlayer->position;
     middle.x += std::sin(pPlayer->rotation.z) * cBlow.Ahead;
@@ -1237,12 +1893,15 @@ void SpecialAttackService::Strike(const Running& acRunning, uint8_t aBlow) noexc
         if (cId && (request.Amount || acRunning.Move == SpecialMove::kSever))
             Send(request);
         // The ground comes up (godswords: to their knees; two-hander and maul: off their feet)
-        if (cBlow.Area > 0.f && acRunning.Move <= SpecialMove::kSmash && !pVictim->IsDead())
+        const bool cIsWheel = acRunning.Move == SpecialMove::kSmash || acRunning.Move == SpecialMove::kWheelLand;
+        if (cBlow.Area > 0.f && (acRunning.Move <= SpecialMove::kSmash || cIsWheel) && !pVictim->IsDead())
         {
-            if (!cGuards)
+            if (cIsWheel) // the weapon shakes them, the burst throws them
+                KnockAll(pPlayer, pVictim, aBlow && !cGuards ? kDown : kStaggered);
+            else if (acRunning.Move == SpecialMove::kIceCleave)
+                KnockAll(pPlayer, pVictim, cGuards ? kStaggered : kHurled); // the stab into the ground hurls them back (30/12)
+            else if (!cGuards)
                 KnockAll(pPlayer, pVictim, acRunning.Move >= SpecialMove::kPowerstab ? kDown : kKneel);
-            else if (acRunning.Move == SpecialMove::kSmash)
-                KnockAll(pPlayer, pVictim, kStaggered);
         }
     }
 }
@@ -1250,7 +1909,7 @@ void SpecialAttackService::Strike(const Running& acRunning, uint8_t aBlow) noexc
 void SpecialAttackService::OnSpellCast(const SpellCastEvent& acEvent) noexcept
 {
     PlayerCharacter* pPlayer = PlayerCharacter::Get();
-    if (!pPlayer || !IsOn() || m_running || !acEvent.pCaster || acEvent.pCaster->pCasterActor != pPlayer || !acEvent.SpellId || acEvent.SpellId != Form(kBarrage))
+    if (!pPlayer || !IsOn() || m_running || m_fall || !acEvent.pCaster || acEvent.pCaster->pCasterActor != pPlayer || !acEvent.SpellId || acEvent.SpellId != Form(kBarrage))
         return;
     // Whoever is closest to where they look
     const float cUp = -pPlayer->rotation.x;
@@ -1309,6 +1968,63 @@ void SpecialAttackService::Shatter(const Running& acRunning) noexcept
         Send(request);
     }
     spdlog::info("Special attack: the ice reaches {}", found.size());
+}
+
+void SpecialAttackService::OnFlight(const TESObjectREFR* apProjectile, uint32_t aHandle) noexcept
+{
+    if (!apProjectile || !aHandle || !apProjectile->baseForm || apProjectile->baseForm->formID != Form(kDragonHead))
+        return;
+    DragonFlight flight{aHandle};
+    flight.At = apProjectile->position;
+    std::scoped_lock _(s_lock);
+    s_dragons.push_back(flight);
+}
+
+// The dragons go out at the first thing they touch: the ground, a wall, a tree. Otherwise they bounced off stone and tumbled on
+static void WatchFlights() noexcept
+{
+    constexpr auto kRest = std::chrono::milliseconds(60), kNeverLeft = std::chrono::milliseconds(3000);
+    constexpr float kStill = 1.f;
+    Vector<DragonFlight> flights;
+    {
+        std::scoped_lock _(s_lock);
+        if (s_dragons.empty())
+            return;
+        flights.swap(s_dragons);
+    }
+    const auto cNow = Clock::now();
+    for (size_t i = 0; i < flights.size();)
+    {
+        DragonFlight& flight = flights[i];
+        TESObjectREFR* pArrow = TESObjectREFR::GetByHandle(flight.Handle);
+        bool isOver = !pArrow || !pArrow->baseForm || pArrow->baseForm->formID != Form(kDragonHead);
+        if (!isOver)
+        {
+            constexpr size_t kImpacts = 0xA0; // Projectile, 1.7.104: the list of what it has struck, the first one lies in the list itself
+            const bool cHasStruck = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(pArrow) + kImpacts) != nullptr;
+            const NiPoint3 cAt = pArrow->position;
+            const float cX = cAt.x - flight.At.x, cY = cAt.y - flight.At.y, cZ = cAt.z - flight.At.z;
+            if (!cHasStruck && cX * cX + cY * cY + cZ * cZ > kStill * kStill)
+            {
+                flight.At = cAt;
+                flight.HasFlown = true;
+                flight.MovedAt = cNow;
+            }
+            else if (cHasStruck || cNow - flight.MovedAt > (flight.HasFlown ? kRest : kNeverLeft))
+            {
+                if (NiNode* pDragon = pArrow->GetNiNode())
+                    SetShown(pDragon, false);
+                spdlog::info("Special attack: a dragon goes out where it {}, {:.0f} {:.0f} {:.0f}", cHasStruck ? "struck" : "came to rest", cAt.x, cAt.y, cAt.z);
+                isOver = true;
+            }
+        }
+        if (isOver)
+            flights.erase(flights.begin() + i);
+        else
+            ++i;
+    }
+    std::scoped_lock _(s_lock); // new ones may have come meanwhile
+    s_dragons.insert(s_dragons.end(), flights.begin(), flights.end());
 }
 
 bool SpecialAttackService::OnShot(Actor* apShooter, const TESForm* apWeapon, TESForm* apArrow, TESForm*& arDragon) noexcept
@@ -1389,6 +2105,8 @@ void SpecialAttackService::OnNotify(const NotifySpecial& acMessage) noexcept
             Sounds(pBy, acMessage.Move);
         if (!cMove.cpEvent || !pBy || !pBy->GetNiNode() || pBy->IsDead() || pBy == pPlayer)
             break;
+        if (acMessage.Move == SpecialMove::kWheelAir || acMessage.Move == SpecialMove::kWheelLand)
+            World::Get().ctx().at<CombatMovesService>().ForgetJump(pBy->formID);
         const bool cPlays = Move(pBy, acMessage.Move);
         Show(pBy, LightOf(acMessage.Move));
         Sounds(pBy, acMessage.Move);
@@ -1421,6 +2139,13 @@ void SpecialAttackService::OnNotify(const NotifySpecial& acMessage) noexcept
     case NotifySpecial::kHeal:
         if (!pBy)
             break;
+        if (acMessage.Move == SpecialMove::kLash)
+        {
+            Show(pBy, kBloodHealed);
+            if (pBy == pPlayer)
+                Restore(pPlayer, ActorValueInfo::kStamina, static_cast<float>(acMessage.Amount));
+            break;
+        }
         Show(pBy, acMessage.Move == SpecialMove::kSacrifice ? kBloodHealed : kHealed);
         if (acMessage.Move == SpecialMove::kSacrifice)
             Hear(pBy, kSoulTrap);
@@ -1434,9 +2159,12 @@ void SpecialAttackService::OnNotify(const NotifySpecial& acMessage) noexcept
     {
         if (!pTarget || !pTarget->GetNiNode() || pTarget->IsDead() || IsDragon(pTarget) || Ask<bool>("Actor", "IsOnMount", false, static_cast<const Actor*>(pTarget)))
             break;
+        const bool cIsSolid = CanBeKnocked(pTarget);
+        // the last four seconds of it lie on the ground, getting up starts when it is over
+        const uint32_t cStands = acMessage.Ms > kLiesMs + 1000 ? acMessage.Ms - kLiesMs : acMessage.Ms;
         {
             std::scoped_lock _(s_lock);
-            s_frozen[pTarget->formID] = {cNow + std::chrono::milliseconds(acMessage.Ms), cNow};
+            s_frozen[pTarget->formID] = {cNow + std::chrono::milliseconds(acMessage.Ms), cNow, cIsSolid, cNow + std::chrono::milliseconds(cStands), false};
         }
         if (pTarget != pPlayer) // whatever they were in the middle of: a blow would carry them on
         {
@@ -1444,7 +2172,10 @@ void SpecialAttackService::OnNotify(const NotifySpecial& acMessage) noexcept
             pTarget->SendAnimationEvent(&stop);
             pTarget->SendAnimationEvent(&stand);
         }
+        Crust(pTarget, static_cast<float>(cIsSolid ? cStands : acMessage.Ms) / 1000.f);
         Show(pTarget, kIce);
+        if (cIsSolid)
+            Stiffen(pTarget, true);
         if (cNow - m_iceAt > kIceAgain)
         {
             m_iceAt = cNow;
@@ -1452,13 +2183,25 @@ void SpecialAttackService::OnNotify(const NotifySpecial& acMessage) noexcept
         }
         if (pTarget == pPlayer)
             Utils::ShowHudMessage("You are frozen in place!");
-        spdlog::info("Special attack: {:X} is frozen for {} ms", pTarget->formID, acMessage.Ms);
+        spdlog::info("Special attack: {:X} is frozen for {} ms, {}", pTarget->formID, acMessage.Ms, cIsSolid ? "solid" : "on their feet");
         break;
     }
     case NotifySpecial::kBreak:
     {
         if (!pTarget)
             break;
+        if (acMessage.Move == SpecialMove::kLash)
+        {
+            if (!pTarget->GetNiNode() || pTarget->IsDead())
+                break;
+            Show(pTarget, kArmorBreaks);
+            if (pTarget == pPlayer || !pTarget->GetExtension()->IsRemote()) // the game that they belong to takes it
+                pTarget->actorValueOwner.ForceCurrent(ActorValueOwner::ForceMode::DAMAGE, ActorValueInfo::kStamina, -std::min(static_cast<float>(acMessage.Amount), std::max(0.f, pTarget->GetActorValue(ActorValueInfo::kStamina))));
+            if (pTarget == pPlayer)
+                Utils::ShowHudMessage("The whip drains your stamina!");
+            spdlog::info("Special attack: {:X} loses {} stamina", pTarget->formID, acMessage.Amount);
+            break;
+        }
         if (acMessage.Move == SpecialMove::kSever)
         {
             if (!pTarget->GetNiNode() || pTarget->IsDead() || IsDragon(pTarget) || Ask<bool>("Actor", "IsOnMount", false, static_cast<const Actor*>(pTarget)))
@@ -1495,12 +2238,9 @@ void SpecialAttackService::OnNotify(const NotifySpecial& acMessage) noexcept
     case NotifySpecial::kKnock: // a heavy blow in somebody else's game
         if (acMessage.Amount == kSlammed && pBy && pBy->GetNiNode())
         {
-            Show(pBy, kSlamLight);
-            Hear(pBy, kStomp);
-            Hear(pBy, kBoomShort);
-            m_cues.push_back({pBy->formID, cNow, kNoSound, 0.7f});
+            Crack(pBy);
         }
-        else if (pTarget && acMessage.Amount >= kStaggered && acMessage.Amount <= kGuardBroken)
+        else if (pTarget && acMessage.Amount >= kStaggered && (acMessage.Amount <= kGuardBroken || acMessage.Amount == kHurled))
             Knock(pTarget, pBy, static_cast<uint8_t>(acMessage.Amount));
         break;
     case NotifySpecial::kMark:
@@ -1532,8 +2272,9 @@ void SpecialAttackService::OnNotify(const NotifySpecial& acMessage) noexcept
 void SpecialAttackService::WatchIce() noexcept
 {
     const auto cNow = Clock::now();
-    std::vector<uint32_t> thawed;
+    std::vector<std::pair<uint32_t, bool>> thawed;
     std::vector<Actor*> hold;
+    std::vector<Actor*> falls;
     {
         std::scoped_lock _(s_lock);
         std::erase_if(s_broken, [&](const auto& acOne) { return cNow >= acOne.second.Until; });
@@ -1543,11 +2284,16 @@ void SpecialAttackService::WatchIce() noexcept
                 Actor* pActor = Cast<Actor>(TESForm::GetById(aOne.first));
                 if (cNow >= aOne.second.Until || !pActor || !pActor->GetNiNode() || pActor->IsDead())
                 {
-                    thawed.push_back(aOne.first);
+                    thawed.emplace_back(aOne.first, aOne.second.IsSolid);
                     return true;
                 }
+                if (aOne.second.IsSolid && !aOne.second.HasFallen && cNow >= aOne.second.Falls)
+                {
+                    aOne.second.HasFallen = true;
+                    falls.push_back(pActor);
+                }
                 // Somebody else's NPC may become this game's at any moment
-                if (cNow >= aOne.second.NextHold && !pActor->GetExtension()->IsRemote())
+                if (!aOne.second.HasFallen && cNow >= aOne.second.NextHold && !pActor->GetExtension()->IsRemote())
                 {
                     aOne.second.NextHold = cNow + kHoldAgain;
                     hold.push_back(pActor);
@@ -1557,10 +2303,35 @@ void SpecialAttackService::WatchIce() noexcept
     }
     for (Actor* pActor : hold)
         Hold(pActor, true);
-    for (const uint32_t cId : thawed)
+    for (Actor* pActor : falls) // the ice breaks: they drop out of it and lie there a moment
+    {
+        Stiffen(pActor, false);
+        Hold(pActor, false); // nothing may keep them from getting up
+        // A plain fall, no paralysis: that kept them down for long after it ended. The game has them rise about four seconds later
+        if (!pActor->actorState.IsKnockedDown())
+            Do<TESObjectREFR, Actor*, float>("ObjectReference", "PushActorAway", pActor, pActor, 0.f);
+        Hide(pActor->formID, kIce);
+        Uncrust(pActor);
+        if (cNow - m_iceAt > kIceAgain)
+        {
+            m_iceAt = cNow;
+            Hear(pActor, kIceBreak);
+        }
+        spdlog::info("Special attack: the ice around {:X} breaks, down they go", pActor->formID);
+    }
+    for (const auto& [cId, cWasSolid] : thawed)
     {
         Hide(cId, kIce);
         Actor* pActor = Cast<Actor>(TESForm::GetById(cId));
+        if (pActor && cWasSolid)
+        {
+            Stiffen(pActor, false); // also of those who went out of sight: nobody stays stiff for good
+            if (pActor->IsDead() && pActor->GetNiNode() && !pActor->actorState.IsKnockedDown())
+                Do<TESObjectREFR, Actor*, float>("ObjectReference", "PushActorAway", pActor, pActor, 0.f); // no statue of a corpse
+            Petrify(pActor, false);
+        }
+        if (pActor && pActor->GetNiNode())
+            Uncrust(pActor);
         if (pActor && cNow - m_iceAt > kIceAgain)
         {
             m_iceAt = cNow;
@@ -1574,7 +2345,7 @@ void SpecialAttackService::WatchIce() noexcept
 
 void SpecialAttackService::WatchKey() noexcept
 {
-    const bool cIsDown = IsOn() && (VoiceService::IsKeyDown(kKey) || VoiceService::IsKeyDown(kOtherKey));
+    const bool cIsDown = IsOn() && !BrawlService::Takes() && (VoiceService::IsKeyDown(ModKeys::Code(ModKeys::kSpecial)) || VoiceService::IsKeyDown(ModKeys::Code(ModKeys::kWeapon)));
     if (cIsDown && !m_wasDown && !UI::Get()->IsGamePaused())
         OnKey();
     m_wasDown = cIsDown;
@@ -1583,7 +2354,8 @@ void SpecialAttackService::WatchKey() noexcept
 void SpecialAttackService::WatchBar() noexcept
 {
     PlayerCharacter* pPlayer = PlayerCharacter::Get();
-    const uint8_t cMove = IsOn() && pPlayer && pPlayer->GetNiNode() && !pPlayer->IsDead() && pPlayer->actorState.IsWeaponDrawn() ? MoveOf(pPlayer->GetEquippedWeapon(1)) : SpecialMove::kMax;
+    const uint8_t cInHand = IsOn() && pPlayer && pPlayer->GetNiNode() && !pPlayer->IsDead() && pPlayer->actorState.IsWeaponDrawn() ? MoveOf(pPlayer->GetEquippedWeapon(1)) : SpecialMove::kMax;
+    const uint8_t cMove = cInHand == SpecialMove::kMax && IsOn() && BrawlService::Takes() ? static_cast<uint8_t>(SpecialMove::kFists) : cInHand;
     if (cMove != SpecialMove::kDragonArrows)
         s_isArmed = false;
     if (cMove < SpecialMove::kMax && !m_isEnergyKnown)
@@ -1610,11 +2382,18 @@ void SpecialAttackService::OnUpdate(const UpdateEvent&) noexcept
     WatchKey();
     WatchBar();
     WatchIce();
+    if (!UI::Get()->IsGamePaused()) // nothing moves then
+        WatchFlights();
     WatchSevered();
     WatchKneeling();
     WatchStruck();
     WatchSwung();
     WatchSlam();
+    WatchBurst(UI::Get()->IsGamePaused() ? cStep : Clock::duration::zero());
+    WatchFall(UI::Get()->IsGamePaused() ? cStep : Clock::duration::zero());
+    WatchBroken();
+    if (PlayerCharacter* pMe = PlayerCharacter::Get(); pMe && pMe->GetNiNode())
+        KeepGrounds();
     for (size_t i = 0; i < m_lights.size();)
     {
         const Light cLight = m_lights[i];
@@ -1642,12 +2421,17 @@ void SpecialAttackService::OnUpdate(const UpdateEvent&) noexcept
     }
 
     WatchLooks();
+    WhipClips::Update();
     // Who is struck down in the middle of it makes no more noise
     if (pPlayer->IsDead() || pPlayer->actorState.IsKnockedDown())
         Hush(pPlayer->formID);
     WatchCues(UI::Get()->IsGamePaused() ? cStep : Clock::duration::zero());
 
+    if (Stride(pPlayer, m_running && m_running->Move == SpecialMove::kJudgement ? std::chrono::duration<float>(cNow - m_running->StartedAt).count() : -1.f, UI::Get()->IsGamePaused()))
+        return End();
     if (!m_running)
+        return;
+    if (m_fall && !UI::Get()->IsGamePaused()) // still in the air: nothing is struck yet
         return;
     if (UI::Get()->IsGamePaused())
     {
@@ -1671,8 +2455,9 @@ void SpecialAttackService::OnDisconnected(const DisconnectedEvent&) noexcept
     m_isEnergyKnown = false;
     m_energy = 100.f;
     m_energyAt = Clock::now();
-    if (m_running)
+    if (m_running || m_fall)
         End();
+    m_burst.reset();
     m_cues.clear();
     s_severed.clear();
     s_kneeling.clear();
@@ -1728,12 +2513,23 @@ void SpecialAttackService::OnDraw() noexcept
     const int cClear = cIsEnough || cIsRefused ? 225 : 120;
     list.AddText(pFont, cText, ImVec2(cAt.x + cUnit, cAt.y + cUnit), IM_COL32(0, 0, 0, cClear), text.c_str());
     list.AddText(pFont, cText, cAt, bar.IsArmed ? IM_COL32(246, 226, 160, cClear) : IM_COL32(255, 255, 255, cClear), text.c_str());
+    if (BrawlService::IsWrestling()) // which of the two styles the hands are in
+    {
+        constexpr const char* cpStyle = "WRESTLING";
+        const float cSmall = 14.f * cUnit, cWidth = pFont->CalcTextSizeA(cSmall, FLT_MAX, 0.f, cpStyle).x;
+        const ImVec2 cThere(std::floor((cSize.x - cWidth) / 2.f), std::floor(cAt.y - cSmall * 1.2f));
+        list.AddText(pFont, cSmall, ImVec2(cThere.x + cUnit, cThere.y + cUnit), IM_COL32(0, 0, 0, 225), cpStyle);
+        list.AddText(pFont, cSmall, cThere, IM_COL32(214, 92, 60, 240), cpStyle);
+    }
 }
 
 void SpecialAttackService::TestFill() noexcept
 {
     m_energy = 100.f;
     m_energyAt = Clock::now();
+    const PlayerCharacter* pPlayer = PlayerCharacter::Get(); // for tests, in the air: the slam
+    if (const Flight* pFlight = pPlayer ? FlightOf(pPlayer) : nullptr; pFlight && !IsStanding(pFlight))
+        spdlog::info("Ground slam: test, begins {}", StartJumpSlam());
 }
 
 void SpecialAttackService::TestReport() noexcept
@@ -1766,4 +2562,49 @@ void SpecialAttackService::TestReport() noexcept
         if (Far(pPlayer->position, apActor->position) < 1500.f)
             spdlog::info("Special attack: {:X} {:.0f} far, {:.2f} beside, wide {:.0f}, high {:.0f}, enemy {}, frozen {}", apActor->formID, Far(pPlayer->position, apActor->position), Beside(pPlayer, apActor->position), Width(apActor), Height(apActor), IsEnemy(apActor, pPlayer), IsFrozen(apActor));
     });
+}
+
+void SpecialAttackService::Cleave(float aReach, float aCos, float aFactor) noexcept
+{
+    PlayerCharacter* pPlayer = PlayerCharacter::Get();
+    if (!pPlayer || !pPlayer->GetNiNode() || pPlayer->IsDead())
+        return;
+    const float cAheadX = std::sin(pPlayer->rotation.z), cAheadY = std::cos(pPlayer->rotation.z);
+    std::vector<Actor*> found;
+    ForOthers(pPlayer,
+        [&](Actor* apActor)
+        {
+            const float cX = apActor->position.x - pPlayer->position.x, cY = apActor->position.y - pPlayer->position.y;
+            const float cFar = std::sqrt(cX * cX + cY * cY), cNear = cFar - Width(apActor);
+            if (std::abs(apActor->position.z - pPlayer->position.z) < 130.f && cNear <= aReach && (cNear <= 40.f || cX * cAheadX + cY * cAheadY >= aCos * cFar))
+                found.push_back(apActor);
+        });
+    // No boom here: what is heard is the weapon on the ground (CombatMovesService, Thud). A knock of the view only
+    m_cues.push_back({pPlayer->formID, Clock::now(), kNoSound, 0.12f});
+    for (Actor* pVictim : found)
+    {
+        const float cTaken = Hit(pPlayer, pVictim, aFactor, false);
+        if (!pVictim->IsDead())
+            Stagger(pVictim, 0.5f);
+        spdlog::info("Leap slash: hits {:X}, {:.0f} health", pVictim->formID, cTaken);
+    }
+    spdlog::info("Leap slash: lands, {} in reach", found.size());
+}
+
+bool SpecialAttackService::IsFoeAhead(float aReach, float aCos) noexcept
+{
+    PlayerCharacter* pPlayer = PlayerCharacter::Get();
+    if (!pPlayer || !pPlayer->GetNiNode())
+        return false;
+    const float cAheadX = std::sin(pPlayer->rotation.z), cAheadY = std::cos(pPlayer->rotation.z);
+    bool isThere = false;
+    ForOthers(pPlayer,
+        [&](Actor* apActor)
+        {
+            const float cX = apActor->position.x - pPlayer->position.x, cY = apActor->position.y - pPlayer->position.y;
+            const float cFar = std::sqrt(cX * cX + cY * cY);
+            if (std::abs(apActor->position.z - pPlayer->position.z) < 130.f && cFar - Width(apActor) <= aReach && cX * cAheadX + cY * cAheadY >= aCos * cFar)
+                isThere = true;
+        });
+    return isThere;
 }

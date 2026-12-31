@@ -582,6 +582,104 @@ TEST_CASE("Packets", "[encoding.packets]")
         REQUIRE(sendMessage == recvMessage);
     }
 
+    SECTION("RequestExecution")
+    {
+        Buffer buff(1000);
+
+        RequestExecution sendMessage, recvMessage;
+        sendMessage.Kind = RequestExecution::kTest;
+        sendMessage.City = 8;
+        sendMessage.Who = 0x12345678;
+        sendMessage.By = 77;
+
+        Buffer::Writer writer(&buff);
+        sendMessage.Serialize(writer);
+
+        Buffer::Reader reader(&buff);
+
+        uint64_t trash;
+        reader.ReadBits(trash, 8); // pop opcode
+
+        recvMessage.DeserializeRaw(reader);
+
+        REQUIRE(sendMessage == recvMessage);
+    }
+
+    SECTION("NotifyExecution")
+    {
+        Buffer buff(1000);
+
+        NotifyExecution sendMessage, recvMessage;
+        sendMessage.Blocks = 0x1FF;
+        sendMessage.Shows.push_back({4, NotifyExecution::kChop, 1136, 0x12345678, 12, 0, {1, 0, 0xFFFFFFF0, 5}, {{7, 0}, {0xFFFFFFF1, 1}}, {{9, NotifyExecution::kBlocks}}, 600});
+        sendMessage.Shows.push_back({});
+
+        Buffer::Writer writer(&buff);
+        sendMessage.Serialize(writer);
+
+        Buffer::Reader reader(&buff);
+
+        uint64_t trash;
+        reader.ReadBits(trash, 8); // pop opcode
+
+        recvMessage.DeserializeRaw(reader);
+
+        REQUIRE(sendMessage == recvMessage);
+    }
+
+    SECTION("RequestCut")
+    {
+        Buffer buff(1000);
+
+        RequestCut sendMessage, recvMessage;
+        sendMessage.ActorId = 123456;
+        sendMessage.ById = 77;
+        sendMessage.Weapon = 4;
+        sendMessage.IsPower = true;
+        sendMessage.Parts = 0x3FF;
+        sendMessage.Armor = 612;
+        sendMessage.Height = 93;
+        sendMessage.Side = 2;
+        sendMessage.Way = 200;
+
+        Buffer::Writer writer(&buff);
+        sendMessage.Serialize(writer);
+
+        Buffer::Reader reader(&buff);
+
+        uint64_t trash;
+        reader.ReadBits(trash, 8); // pop opcode
+
+        recvMessage.DeserializeRaw(reader);
+
+        REQUIRE(sendMessage == recvMessage);
+    }
+
+    SECTION("NotifyCut")
+    {
+        Buffer buff(1000);
+
+        NotifyCut sendMessage, recvMessage;
+        sendMessage.ActorId = 123456;
+        sendMessage.Parts = 0x201;
+        sendMessage.IsOld = true;
+        sendMessage.Way = 200;
+        sendMessage.Force = 255;
+        sendMessage.Seed = 0xF2345678;
+
+        Buffer::Writer writer(&buff);
+        sendMessage.Serialize(writer);
+
+        Buffer::Reader reader(&buff);
+
+        uint64_t trash;
+        reader.ReadBits(trash, 8); // pop opcode
+
+        recvMessage.DeserializeRaw(reader);
+
+        REQUIRE(sendMessage == recvMessage);
+    }
+
     SECTION("RequestSpecial")
     {
         Buffer buff(1000);

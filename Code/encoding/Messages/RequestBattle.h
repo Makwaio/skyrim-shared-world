@@ -16,9 +16,10 @@ struct RequestBattle final : ClientMessage
     void SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept override;
     void DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept override;
 
-    bool operator==(const RequestBattle& acRhs) const noexcept { return GetOpcode() == acRhs.GetOpcode() && City == acRhs.City && Frames == acRhs.Frames && CityWorld == acRhs.CityWorld; }
+    bool operator==(const RequestBattle& acRhs) const noexcept { return GetOpcode() == acRhs.GetOpcode() && City == acRhs.City && Frames == acRhs.Frames && CityWorld == acRhs.CityWorld && Bird == acRhs.Bird; }
 
     uint8_t City{};     // which of BattleGround::All
     uint8_t Frames{};   // how many a second their game shows
+    uint32_t Bird{};    // this player has shot that one, then the rest means nothing. 0: none
     GameId CityWorld{}; // where the city is in this game, the server has no way to know whether it's open
 };

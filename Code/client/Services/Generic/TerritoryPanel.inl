@@ -119,6 +119,7 @@ void TerritoryService::Select(uint8_t aLand) noexcept
     m_pinned = PlaceOf(aLand) >= BattleRoad::kPlaces || m_pinned == aLand ? -1 : aLand;
     if (m_pinned >= 0)
         m_panelOf = aLand;
+    m_nextSight = {}; // what do they know of it
 }
 
 void TerritoryService::Press(const Button& acButton) noexcept
@@ -253,14 +254,18 @@ float TerritoryService::FillPanel(ImDrawList& aList, float aHeight, float aLeft,
     y += 12.f;
     cPen.Rule(aLeft, aRight, y * cU, aAlpha);
 
+    // Of a place that is neither theirs nor a friend's they only know what somebody has seen there
+    const bool cIsFriends = m_sworn < kTerritorySides.size() && cOwner != kNoSide && (cOwner == m_sworn || GetBond(m_sworn, cOwner) == Bond::kAlly);
+    const bool cIsAnswered = m_knownPlace == cPlace;
+
     // The three that matter
     if (cIsCounted)
     {
         y += 32.f;
         const std::array<std::tuple<const char*, std::string, uint32_t>, 3> cLarge{{
-            {"VILLAGERS", Count(cWorth.People), kWhite},
-            {"GOLD A DAY", Count(cWorth.Gold), kGold},
-            {"SOLDIERS", cWorth.MostSoldiers >= cWorth.Soldiers && cWorth.MostSoldiers ? fmt::format("{}/{}", Count(cWorth.Soldiers), Count(cWorth.MostSoldiers)) : Count(cWorth.Soldiers), kWhite},
+            {"VILLAGERS", cWorth.PeopleMost ? fmt::format("{}/{}", Count(cWorth.People), Count(cWorth.PeopleMost)) : Count(cWorth.People), kWhite},
+            {"GOLD A DAY", !cIsFriends && cOwner != kNoSide && !cWorth.Gold ? std::string("?") : Count(cWorth.Gold), kGold},
+            {"SOLDIERS", !cIsFriends && cOwner != kNoSide ? cIsAnswered ? m_knownSoldiers : std::string("...") : cWorth.MostSoldiers >= cWorth.Soldiers && cWorth.MostSoldiers ? fmt::format("{}/{}", Count(cWorth.Soldiers), Count(cWorth.MostSoldiers)) : Count(cWorth.Soldiers), kWhite},
         }};
         const float cPart = (aRight - aLeft) / 3.f;
         for (size_t i = 0; i < cLarge.size(); ++i)
@@ -269,6 +274,10 @@ float TerritoryService::FillPanel(ImDrawList& aList, float aHeight, float aLeft,
             const float cX = aLeft + cPart * (static_cast<float>(i) + 0.5f);
             cPen.Write(cPen.Fit(25.f, text, cPart - 6.f * cU), cX, y * cU, text, ToInk(color, aAlpha), 0.5f);
             cPen.Write(12.f, cX, (y + 15.f) * cU, cpWhat, ToInk(kGrey, aAlpha), 0.5f);
+            // Somebody died there just now, or has come back
+            const Change cChange = i != 1 && (i == 0 || cIsFriends) && cAt < m_changes.size() ? m_changes[cAt][i / 2] : Change{};
+            if (const float cAge = std::chrono::duration<float>(Clock::now() - cChange.At).count(); cChange.By && cAge < 6.f)
+                cPen.Write(17.f, cX + cPen.Wide(25.f, text) / 2.f + 4.f * cU, (y - 14.f) * cU, Signed(cChange.By), ToInk(cChange.By < 0 ? kRed : 0x7FE08C, std::min(1.f, 6.f - cAge) * aAlpha), 0.5f);
         }
         y += 20.f;
     }
@@ -277,10 +286,32 @@ float TerritoryService::FillPanel(ImDrawList& aList, float aHeight, float aLeft,
         cPen.Write(16.f, aLeft, y * cU, acWhat, ToInk(kPale, aAlpha));
         cPen.Write(cPen.Fit(16.f, acText, aRight - aLeft - cPen.Wide(16.f, acWhat) - 12.f * cU), aRight, y * cU, acText, ToInk(aColor, aAlpha), 1.f);
     };
-    if (cWorth.NewSoldiers)
+    if (cWorth.NewSoldiers && cIsFriends)
         cLine("New soldiers", Count(cWorth.NewSoldiers) + " a day", kWhite);
-    if (cWorth.Captives)
-        cLine("Captives", Count(cWorth.Captives), kWhite);
+    // What their soldiers, couriers, spies and thieves know (31/12/2026)
+    for (const NotifySight::Line& line : cIsAnswered ? m_known : std::vector<NotifySight::Line>{})
+    {
+        using Line = NotifySight::Line;
+        const std::string cWhat = Clean(line.What.c_str()), cSays = Clean(line.Says.c_str());
+        const bool cIsHead = line.Tone >= Line::kHead;
+        const uint32_t cInk = line.Tone == Line::kGold ? kGold : line.Tone == Line::kGreen ? kGreen : line.Tone == Line::kRed ? kRed : line.Tone == Line::kGrey || line.Tone == Line::kHeadGrey ? kGrey : kWhite;
+        if (cIsHead)
+        {
+            y += 9.f;
+            cPen.Rule(aLeft, aRight, y * cU, 0.6f * aAlpha);
+        }
+        y += cIsHead ? 18.f : 18.5f;
+        const std::string cLabel = cIsHead ? Upper(cWhat) : cWhat;
+        const float cLabelSize = cPen.Fit(cIsHead ? 13.f : 15.f, cLabel, cSays.empty() ? aRight - aLeft : 0.6f * (aRight - aLeft));
+        cPen.Write(cLabelSize, aLeft, y * cU, cLabel, ToInk(cIsHead ? kGold : cSays.empty() ? kGrey : kPale, aAlpha));
+        if (!cSays.empty())
+            cPen.Write(cPen.Fit(cIsHead ? 13.f : 15.f, cSays, aRight - aLeft - cPen.Wide(cLabelSize, cLabel) - 12.f * cU), aRight, y * cU, cSays, ToInk(cInk, aAlpha), 1.f);
+    }
+    if (cIsAnswered && !m_known.empty())
+    {
+        y += 9.f;
+        cPen.Rule(aLeft, aRight, y * cU, 0.6f * aAlpha);
+    }
 
     // Its flags. The ones nobody says anything about fly for whoever has the place
     std::vector<Pole> poles;
@@ -322,7 +353,9 @@ float TerritoryService::FillPanel(ImDrawList& aList, float aHeight, float aLeft,
         cLine("Your standing with them", Signed(*m_standings[cOwner]), *m_standings[cOwner] > 0 ? kGreen : *m_standings[cOwner] < 0 ? kRed : kWhite);
     cLine("You serve", !cServes ? "nobody yet" : cIsOwn || cOwner == kNoSide ? NameOf(m_sworn) : fmt::format("{}, {}", NameOf(m_sworn), cBond == Bond::kAlly ? "their ally" : cBond == Bond::kEnemy ? "their enemy" : "neutral to them"),
           !cServes ? kGrey : cIsOwn || cBond == Bond::kAlly ? kGreen : cBond == Bond::kEnemy ? kRed : kWhite);
-    // What their leader is after
+    // Their leader, and what he is after
+    if (cOwner < BattleLeader::kCount)
+        cLine("Their leader", BattleLeader::All()[cOwner].cpName, kWhite);
     std::array<std::string, 3> wants;
     std::array<size_t, 3> many{};
     for (const Wish& wish : m_wishes)
@@ -393,7 +426,7 @@ float TerritoryService::FillPanel(ImDrawList& aList, float aHeight, float aLeft,
     if (!cServes)
     {
         y += 21.f;
-        cPen.Write(14.f, aLeft, y * cU, "Close the map and press K to serve a side.", ToInk(kGold, aAlpha));
+        cPen.Write(14.f, aLeft, y * cU, ("Close the map and press " + ModKeys::NameOf(ModKeys::Code(ModKeys::kWarTable)) + " to serve a side.").c_str(), ToInk(kGold, aAlpha));
     }
     else if (pPlace && pPlace->cpName && cOwner != kNoSide && (cIsOwn || cBond != Bond::kNeutral))
     {
@@ -425,6 +458,24 @@ float TerritoryService::FillPanel(ImDrawList& aList, float aHeight, float aLeft,
         y += 8.f;
         cAdd(aLeft, aRight, kHigh, cIsOurs ? "Send men of my side here" : "Attack with men of my side", fmt::format("!war map send all {}", pPlace->cpName), m_sworn);
         y += kHigh;
+        if (!cIsOurs)
+        {
+            y += 6.f;
+            // First what would come of it, then how many go
+            if (!m_answer.empty() && m_answer.front().rfind("Capture slaves at ", 0) == 0)
+            {
+                const float cThird = (aRight - aLeft - 2.f * cGap) / 3.f;
+                for (int i = 0; i < 3; ++i)
+                {
+                    const int cMen = i == 0 ? 10 : i == 1 ? 20 : 40;
+                    const float cBegins = aLeft + static_cast<float>(i) * (cThird + cGap);
+                    cAdd(cBegins, cBegins + cThird, kHigh, fmt::format("Send {}", cMen), fmt::format("!war map slaves {} {}", cMen, pPlace->cpName), kNoSide);
+                }
+            }
+            else
+                cAdd(aLeft, aRight, kHigh, "Capture slaves...", fmt::format("!war map slaves ask {}", pPlace->cpName), m_sworn);
+            y += kHigh;
+        }
     }
     // What came of it
     if (!m_answer.empty())
@@ -541,6 +592,17 @@ bool TerritoryService::TestPanel(const std::string& acWhat, std::istream& aWords
         else
             m_wishes.clear();
     }
+    else if (acWhat == "leader") // side, how, x, y, minutes. Alone: what is known of all of them
+    {
+        std::scoped_lock _(m_lock);
+        int numbers[5]{};
+        for (int& number : numbers)
+            aWords >> number;
+        if (aWords)
+            m_leaders.push_back({static_cast<uint8_t>(std::clamp<int>(numbers[0], 0, BattleLeader::kCount - 1)), static_cast<uint8_t>(numbers[1]), static_cast<float>(numbers[2]), static_cast<float>(numbers[3]), static_cast<uint32_t>(numbers[4])});
+        for (const LeaderAt& leader : m_leaders)
+            spdlog::info("Territories test: leader {} state {} at {:.0f} {:.0f}, {} min", BattleLeader::All()[leader.Side].cpName, leader.Is, leader.X, leader.Y, leader.Minutes);
+    }
     else if (acWhat == "fallen") // side, x, y, z
     {
         NiPoint3 at{};
@@ -560,6 +622,11 @@ bool TerritoryService::TestPanel(const std::string& acWhat, std::istream& aWords
     {
         std::scoped_lock _(m_lock);
         spdlog::info("Territories test: panel of land {}, serving {}, {} flags, {} wishes, {} numbers, pointing at {}, on a mark {}, cursor {:.3f} {:.3f}", m_pinned, m_sworn, m_poles.size(), m_wishes.size(), m_cities.size(), m_aimed, m_isOnMark, m_cursor[0], m_cursor[1]);
+        for (size_t i = 0; i < m_cities.size(); ++i)
+        {
+            if (m_cities[i].PeopleMost > m_cities[i].People || i == 9)
+                spdlog::info("Territories test: numbers {}: {} of {} villagers, {} of {} soldiers", i, m_cities[i].People, m_cities[i].PeopleMost, m_cities[i].Soldiers, m_cities[i].MostSoldiers);
+        }
         for (const Button& button : m_buttons)
             spdlog::info("Territories test: button {:.0f} {:.0f} {:.0f} {:.0f} \"{}\"{}", button.Box[0], button.Box[1], button.Box[2], button.Box[3], button.Order, button.IsOff ? " off" : "");
         for (const std::string& answer : m_answer)

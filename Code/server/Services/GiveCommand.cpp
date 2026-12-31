@@ -297,7 +297,7 @@ void WorldStoreService::GiveOne(Player* apPlayer, const GameId& acForm, const st
     gift.Count = aCount;
     gift.Name = acName;
     gift.Kind = aKind;
-    if (aKind && aKind != QuestReward::kFine && std::any_of(m_gifts.begin(), m_gifts.end(), [&gift](const Gift& acGift) { return acGift.Owner == gift.Owner && acGift.Form == gift.Form && acGift.Kind == gift.Kind; }))
+    if (aKind && aKind != QuestReward::kFine && acName != "Payment" && std::any_of(m_gifts.begin(), m_gifts.end(), [&gift](const Gift& acGift) { return acGift.Owner == gift.Owner && acGift.Form == gift.Form && acGift.Kind == gift.Kind; }))
         return; // on its way already
     m_gifts.push_back(gift);
     LogWorldEvent(apPlayer, aKind == QuestReward::kUnlearn ? "unlearn" : aKind == QuestReward::kTakeBack ? "takeback" : aKind == QuestReward::kSpell ? "teach" : aKind == QuestReward::kImbue ? "imbue" : aKind == QuestReward::kFine ? "fine" : "give", gift.Form, std::to_string(aCount) + " " + acName);

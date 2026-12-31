@@ -1,7 +1,11 @@
 #include <TiltedOnlinePCH.h>
+#include <Services/ModKeys.h>
+#include <Services/VoiceService.h>
 
 #include <Services/InputService.h>
 #include <Services/OverlayService.h>
+#include <Services/MapHands.h>
+#include <Services/ShackleService.h>
 
 #include <OverlayApp.hpp>
 
@@ -15,6 +19,7 @@
 
 #include "Games/Skyrim/Interface/MenuControls.h"
 #include <Interface/UI.h>
+#include <atomic>
 #include <Services/TransportService.h>
 
 static OverlayService* s_pOverlay = nullptr;
@@ -91,7 +96,7 @@ uint32_t GetCefModifiers(uint16_t aVirtualKey)
 // remember to update this when updating toggle keys
 bool IsToggleKey(int aKey) noexcept
 {
-    return aKey == VK_RCONTROL || aKey == VK_F2;
+    return aKey == VK_RCONTROL || (aKey && aKey == ModKeys::Code(ModKeys::kChat)); // right Control always, so that nobody locks the chat away
 }
 
 bool IsDisableKey(int aKey) noexcept
@@ -99,12 +104,18 @@ bool IsDisableKey(int aKey) noexcept
     return aKey == VK_ESCAPE;
 }
 
+static uint64_t s_warOpenedAt = 0; // by PollWarTableKey
 static bool s_warTable = false; // the War Table is up (K)
+static std::atomic<bool> s_warTyping = false; // and somebody writes on it
+void SetWarTyping(bool aIsOn) noexcept { s_warTyping = aIsOn; }
 
 void SetUIActive(OverlayService& aOverlay, auto apRenderer, bool aActive)
 {
     if (!aActive)
-        s_warTable = false;
+    {
+        s_warTable = s_warTyping = false;
+        MapHands::OnTableClosed(); // the scroll is rolled up
+    }
 
     TiltedPhoques::DInputHook::Get().SetEnabled(aActive);
     aOverlay.SetActive(aActive);
@@ -137,6 +148,67 @@ void CloseWarTable() noexcept
     const auto pClient = pApp ? pApp->GetClient() : nullptr;
     if (const auto pRenderer = pClient ? pClient->GetOverlayRenderHandler() : nullptr)
         SetUIActive(*s_pOverlay, pRenderer, false);
+}
+
+static bool s_tableWaits = false; // for the scroll to be open
+
+static void ShowWarTable() noexcept
+{
+    const auto pApp = s_pOverlay->GetOverlayApp();
+    const auto pClient = pApp ? pApp->GetClient() : nullptr;
+    const auto pRenderer = pClient ? pClient->GetOverlayRenderHandler() : nullptr;
+    if (!pRenderer)
+    {
+        MapHands::OnTableClosed();
+        return;
+    }
+    SetUIActive(*s_pOverlay, pRenderer, true);
+    s_warTable = true;
+    s_warOpenedAt = GetTickCount64();
+    pApp->ExecuteAsync("warTableOpen");
+    MapHands::OnTableOpen();
+}
+
+// The scroll first, the table when it is open. At once if the hands aren't free, or if K comes a second time
+static void AskForWarTable() noexcept
+{
+    s_tableWaits = MapHands::TakeOutTable();
+    if (!s_tableWaits)
+        ShowWarTable();
+}
+
+// With the chat closed the raw keyboard isn't registered (DInputHook::Update), so ProcessKeyboard never hears a K:
+// it is asked for every frame, as every other key of the mod is. Opens when the key is let go
+void PollWarTableKey() noexcept
+{
+    static bool s_isDown = false, s_isMeant = false;
+    const bool cIsDown = VoiceService::IsKeyDown(ModKeys::Code(ModKeys::kWarTable)); // never while the overlay is up
+    const bool cWasDown = s_isDown;
+    s_isDown = cIsDown;
+    if (s_tableWaits && s_pOverlay && (s_pOverlay->GetActive() || !s_pOverlay->GetInGame() || !World::Get().GetTransport().IsConnected()))
+    {
+        s_tableWaits = false; // the chat came first
+        MapHands::OnTableClosed();
+    }
+    else if (s_tableWaits && MapHands::IsTableReady())
+    {
+        s_tableWaits = false;
+        if (IsBusyForTheTable())
+            MapHands::OnTableClosed();
+        else
+            ShowWarTable();
+        return;
+    }
+    if (cIsDown == cWasDown || !s_pOverlay || s_pOverlay->GetActive())
+        return;
+    const bool cCan = s_pOverlay->GetInGame() && World::Get().GetTransport().IsConnected() && !IsBusyForTheTable();
+    if (cIsDown)
+    {
+        s_isMeant = cCan;
+        return;
+    }
+    if (s_isMeant && cCan)
+        AskForWarTable();
 }
 
 void ProcessKeyboard(uint16_t aKey, uint16_t aScanCode, cef_key_event_type_t aType, bool aE0, bool aE1)
@@ -218,16 +290,15 @@ void ProcessKeyboard(uint16_t aKey, uint16_t aScanCode, cef_key_event_type_t aTy
     spdlog::debug("ProcessKey, type: {}, key: {}, active: {}", aType, aKey, active);
 
     // K: the War Table. In the chat and everywhere else a k stays a k
-    if (aKey == 'K' && aType != KEYEVENT_CHAR && overlay.GetInGame() && (active ? s_warTable : World::Get().GetTransport().IsConnected() && !IsBusyForTheTable()))
+    if (aKey && aKey == ModKeys::Code(ModKeys::kWarTable) && aType != KEYEVENT_CHAR && overlay.GetInGame() && (active ? s_warTable && !s_warTyping : World::Get().GetTransport().IsConnected() && !IsBusyForTheTable()))
     {
-        if (aType == KEYEVENT_KEYUP)
+        // The same letting go, heard a second time, must not close what it has just opened
+        if (aType == KEYEVENT_KEYUP && GetTickCount64() - s_warOpenedAt > 300)
         {
-            SetUIActive(overlay, pRenderer, !active);
-            if (!active)
-            {
-                s_warTable = true;
-                pApp->ExecuteAsync("warTableOpen");
-            }
+            if (active)
+                SetUIActive(overlay, pRenderer, false);
+            else
+                AskForWarTable();
         }
         return;
     }
@@ -299,6 +370,7 @@ void ProcessMouseButton(uint16_t aX, uint16_t aY, cef_mouse_button_type_t aButto
 
 void ProcessMouseWheel(uint16_t aX, uint16_t aY, int16_t aZ)
 {
+    ShackleService::OnWheel(aZ); // a chain in the hand is let out with it
     auto& overlay = *s_pOverlay;
 
     const auto pApp = overlay.GetOverlayApp();

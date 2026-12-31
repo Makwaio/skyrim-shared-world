@@ -11,7 +11,10 @@ struct NotifySpawnEnemies final : ServerMessage
 {
     static constexpr ServerOpcode Opcode = kNotifySpawnEnemies;
     static constexpr uint32_t kBattleTag = 0xFFFFFFF1; // Tag.ModId of those who fight for a city, Tag.BaseId is their side
+    static constexpr uint32_t kThiefTag = 0xFFFFFFE0; // a thief of the war, Tag.BaseId is his number. See BattleService::KeepThieves
+    static constexpr uint32_t kCartTag = 0xFFFFFFE1; // the horse and the driver of a prisoner cart, Tag.BaseId is its number and which of them. See ShackleService
     static constexpr uint32_t kCaptiveTag = 0xFFFFFFF2; // and of a captive, Tag.BaseId is their number
+    static constexpr uint32_t kPartnerTag = 0xFFFFFFE3; // a player's training partner: only while that player wants them. See TrainingPartner in the client
     // Those only have a body while the server needs them there
     [[nodiscard]] static bool IsOurs(const GameId& acTag) noexcept { return acTag.ModId == kBattleTag || acTag.ModId == kCaptiveTag; }
 

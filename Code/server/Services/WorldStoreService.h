@@ -76,6 +76,8 @@ struct WorldStoreService
     void GiveOne(Player* apPlayer, const GameId& acForm, const std::string& acName, int32_t aCount = 1, uint8_t aKind = 0) noexcept;
     // Someone fills a role in a quest that is in the journal now, with something left to do
     [[nodiscard]] bool IsInQuest(const GameId& acId) const noexcept;
+    // The same, for the quests of one player's game
+    [[nodiscard]] bool Needs(ConnectionId_t aOf, const GameId& acId) const noexcept;
     // Somebody who isn't a player got a quest this far (the Dragonborn). It counts for everybody, like a stage of a player.
     // False when that quest is over already or can't be in a journal.
     bool ReachStage(const std::string& acPlugin, uint32_t aId, uint8_t aType, uint16_t aStage) noexcept;

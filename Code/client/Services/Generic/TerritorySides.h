@@ -48,12 +48,12 @@ struct TerritoryCity
     float X, Y, Z;
 };
 constexpr std::array<TerritoryCity, 9> kTerritoryCities{{
-    {"Whiterun", "Whiterun Hold", 19855.f, -7423.f, -3583.f},
+    {"Whiterun", "Whiterun Territory", 19855.f, -7423.f, -3583.f},
     {"Windhelm", "Eastmarch", 135026.f, 35597.f, -12469.f},
     {"Solitude", "Haafingar", -64943.f, 104648.f, -8426.f},
     {"Markarth", "The Reach", -174024.f, 5255.f, -3322.f},
     {"Riften", "The Rift", 173415.f, -96600.f, 11104.f},
-    {"Falkreath", "Falkreath Hold", -30296.f, -86284.f, -3107.f},
+    {"Falkreath", "Falkreath Territory", -30296.f, -86284.f, -3107.f},
     {"Morthal", "Hjaalmarch", -38640.f, 66734.f, -13244.f},
     {"Dawnstar", "The Pale", 30808.f, 106138.f, -13921.f},
     {"Winterhold", "Winterhold", 109208.f, 102864.f, -9013.f},

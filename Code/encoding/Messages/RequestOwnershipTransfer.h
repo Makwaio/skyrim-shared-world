@@ -8,7 +8,8 @@
 enum class OwnershipReleaseReason : uint8_t
 {
     Relinquish,
-    DeclineGrant
+    DeclineGrant,
+    TakenAway // its game has cleared it away for good, a body or a horse nobody rides any more. Also from a game that doesn't run it
 };
 
 struct RequestOwnershipTransfer final : ClientMessage

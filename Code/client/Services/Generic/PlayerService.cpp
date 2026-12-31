@@ -1,4 +1,5 @@
 #include <Services/PlayerService.h>
+#include <Services/GoreService.h>
 #include <Interface/UI.h>
 #include <Services/GoldDrops.h>
 
@@ -214,7 +215,23 @@ void PlayerService::RunRespawnUpdates() noexcept
     static bool s_startTimer = false;
 
     PlayerCharacter* pPlayer = PlayerCharacter::Get();
-    if (!pPlayer->actorState.IsBleedingOut())
+    // Killed on the ground or in somebody's hands, the game doesn't always bring them to their knees: without any health they are dead all the same
+    static std::chrono::steady_clock::time_point s_aliveAt{};
+    static bool s_isLying = false;
+    const float cHealth = pPlayer->GetActorValue(ActorValueInfo::kHealth);
+    const bool cIsOut = pPlayer->actorState.IsBleedingOut();
+    if (cIsOut || !s_startTimer)
+        s_isLying = false;
+    if (cHealth > 0.f || cIsOut || !pPlayer->GetNiNode() || !m_transport.IsConnected())
+        s_aliveAt = std::chrono::steady_clock::now();
+    else if (!s_startTimer && std::chrono::steady_clock::now() - s_aliveAt > 300ms)
+    {
+        s_isLying = true;
+        spdlog::info("This player has no health left and isn't on their knees, knock state {}", pPlayer->actorState.GetKnockState());
+    }
+    if (s_isLying && s_startTimer && cHealth > pPlayer->GetActorPermanentValue(ActorValueInfo::kHealth) * 0.1f) // somebody healed them, what comes back by itself is less
+        s_isLying = false;
+    if (!cIsOut && !s_isLying)
     {
         m_cachedMainSpellId = pPlayer->magicItems[0] ? pPlayer->magicItems[0]->formID : 0;
         m_cachedSecondarySpellId = pPlayer->magicItems[1] ? pPlayer->magicItems[1]->formID : 0;
@@ -303,13 +320,28 @@ static void BringBodiesBack() noexcept
         const float cAway = std::hypot(pPlace[0], pPlace[1], pPlace[2]);
         if (!(cAway > kTooFar))
         {
-            s_away.erase(apActor->formID);
+            if (const auto cIt = s_away.find(apActor->formID); cIt != s_away.end())
+            {
+                if (cIt->second.Tries)
+                    spdlog::info("The body of {:X} is back where they are, after {} tries", apActor->formID, cIt->second.Tries);
+                s_away.erase(cIt);
+            }
             return;
         }
         auto& away = s_away.try_emplace(apActor->formID, Away{cNow, 0}).first->second;
-        if (cNow - away.Since < 2s || away.Tries >= 3)
+        const bool cIsOther = apActor != PlayerCharacter::Get();
+        if (cNow - away.Since < (cIsOther ? 700ms : 2000ms) || away.Tries >= (cIsOther ? 6 : 3))
             return;
         ++away.Tries;
+        if (cIsOther && away.Tries % 3 != 0) // another player's: their animations start over at their place, and nothing limp is left to be thrown about
+        {
+            away.Since = cNow + 800ms;
+            spdlog::warn("The body of {:X} is {:.0f} away from where they are (state {}), their animations start over (try {})", apActor->formID, cAway, apActor->actorState.GetKnockState(), away.Tries);
+            apActor->actorState.SetKnockState(0);
+            if (apActor->animationGraphHolder.IsReady())
+                apActor->animationGraphHolder.RevertAnimationGraphManager();
+            return;
+        }
         away.Since = cNow + 6s; // time to fall and get up
         spdlog::warn("The body of {:X} is {:.0f} away from where they are (state {}), bringing it back (try {})", apActor->formID, cAway, apActor->actorState.GetKnockState(), away.Tries);
         apActor->actorState.SetKnockState(0);
@@ -399,6 +431,7 @@ void PlayerService::RunPostDeathUpdates() noexcept
         PlayerCharacter::SetGodMode(true);
         m_godmodeStart = true;
 
+        World::Get().ctx().at<GoreService>().TestCut(pPlayer->formID, 0, 0.f); // whole again first: with the head gone they don't get up
         pPlayer->currentProcess->KnockExplosion(pPlayer, &pPlayer->position, 0.f);
 
         FadeOutGame(false, true, 0.5f, true, 2.f);
@@ -440,6 +473,7 @@ void PlayerService::RunPostDeathUpdates() noexcept
         const float cHeight = pHead && pHips ? *reinterpret_cast<const float*>(pHead + kWorldHeight) - *reinterpret_cast<const float*>(pHips + kWorldHeight) : 0.f;
         const bool cStands = cHeight > 35.f;
         spdlog::info("This player has been on the ground for 15 seconds (state {}, head {:.0f} above the hips), {} (try {})", pMe->actorState.GetKnockState(), cHeight, cStands ? "stands already, falling once more" : "getting up again", s_tries);
+        World::Get().ctx().at<GoreService>().TestCut(pMe->formID, 0, 0.f); // whole again first: with the head gone they don't get up
         pMe->actorState.SetKnockState(0);
         // Also those who stand: only the count would be gone, while the bones stay tied to the spot of the fall. Every door
         // then leaves the body behind, and it glides back for minutes (11:00, 27/12). A real fall lets go of them.

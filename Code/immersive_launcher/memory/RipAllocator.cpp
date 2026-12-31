@@ -4,13 +4,27 @@
 #include <cstdint>
 #include <cstring>
 
-extern uint8_t highrip[];
-static uint8_t* globalPointer = &highrip[0];
+#include <Windows.h>
+
+// highrip isn't free: the linker puts it before game_seg, so it lies on the game's own first functions (0x140001000).
+// These pages are ours alone and near enough for a short jump, both ways.
+alignas(4096) static uint8_t s_room[0x10000];
+static uint8_t* globalPointer = nullptr;
 
 void* RipAllocateN(size_t blockLength)
 {
     // Typical alignment size for function calls on x64 systems
     const size_t alignment = 16;
+
+    if (!globalPointer)
+    {
+        DWORD before = 0;
+        VirtualProtect(s_room, sizeof(s_room), PAGE_EXECUTE_READWRITE, &before);
+        globalPointer = &s_room[0];
+    }
+
+    if (globalPointer + blockLength + 2 * alignment > &s_room[0] + sizeof(s_room))
+        return nullptr;
 
     // Calculate the next aligned address for the start of the block
     uintptr_t currentPtr = reinterpret_cast<uintptr_t>(globalPointer);

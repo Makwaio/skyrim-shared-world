@@ -6,6 +6,13 @@ struct MenuTopicManager
 {
     static MenuTopicManager* Get() noexcept;
     static bool IsPlayerDialogueSpeaker(const TESObjectREFR* apSpeaker) noexcept;
+    // Our own people's answers are played by us: the game's menu shows the question, but says nothing back
+    static void NoteLine(uint32_t aActorId, const char* apName) noexcept;
+    static void UpdateAnswers() noexcept;
+    // A guard who knows this player's face: straight on to the bounty, jail and fight
+    static void SkipToPlea() noexcept;
+    // What a click on that line does. Without aTells no one else gets to know
+    void Choose(int32_t aIndex, bool aTells) noexcept;
 
     bool IsCurrentSpeaker(const BSPointerHandle<TESObjectREFR>& acHandle) const noexcept
     {

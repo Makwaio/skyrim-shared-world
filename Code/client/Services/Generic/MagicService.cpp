@@ -161,7 +161,9 @@ void MagicService::OnNotifySpellCast(const NotifySpellCast& acMessage) const noe
 
     MagicItem* pSpell = nullptr;
 
-    pSpell = pActor->magicItems[acMessage.CastingSource];
+    // What needs no hand isn't in any
+    if (acMessage.CastingSource != CS::INSTANT)
+        pSpell = pActor->magicItems[acMessage.CastingSource];
 
     if (!pSpell)
     {
@@ -229,6 +231,12 @@ void MagicService::OnNotifySpellCast(const NotifySpellCast& acMessage) const noe
         return;
     }
 
+    // A stream on a hotkey comes out of the right hand, as in the game of whoever casts it (CombatMovesService)
+    if (acMessage.CastingSource == CS::INSTANT)
+    {
+        if (auto* pHand = pActor->GetMagicCaster(CS::RIGHT_HAND))
+            static_cast<ActorMagicCaster*>(pCaster)->pMagicNode = reinterpret_cast<NiNode*>(pHand->GetMagicNode());
+    }
     pCaster->CastSpellImmediate(pSpell, false, pDesiredTarget, 1.0f, false, 0.0f);
 
     spdlog::debug("Successfully casted remote spell");

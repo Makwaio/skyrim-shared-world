@@ -3,7 +3,12 @@
 #include <Structs/BattleGround.h>
 #include <Structs/BattleRoad.h>
 
+#include <Services/RealPeople.h>
+
+#include <cstdlib>
+#include <string_view>
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <iterator>
@@ -15,6 +20,7 @@ constexpr double kNightEnds = 5.;   // o'clock
 constexpr size_t kRemembered = 400; // people who were taken once
 const char* const kKinds[] = {"person", "trade", "soldier", "elite"};
 const char* const kStates[] = {"held", "follows", "walks", "led"};
+const char* const kFates[] = {"new", "jail", "slave", "villager"};
 
 std::string Text(double aValue) noexcept
 {
@@ -35,7 +41,22 @@ uint32_t Captives::RoomOf(size_t aPlace) noexcept
 
 uint32_t Captives::CountAt(size_t aPlace) const noexcept
 {
-    return static_cast<uint32_t>(std::count_if(m_all.begin(), m_all.end(), [&](const Captive& acCaptive) { return acCaptive.City == aPlace && (acCaptive.How == State::kHeld || acCaptive.How == State::kLed); }));
+    return static_cast<uint32_t>(std::count_if(m_all.begin(), m_all.end(), [&](const Captive& acCaptive) { return acCaptive.City == aPlace && acCaptive.As != Fate::kVillager && (acCaptive.How == State::kHeld || acCaptive.How == State::kLed); }));
+}
+
+uint32_t Captives::CountSettled(size_t aPlace) const noexcept
+{
+    return static_cast<uint32_t>(std::count_if(m_all.begin(), m_all.end(), [&](const Captive& acCaptive) { return acCaptive.City == aPlace && acCaptive.As == Fate::kVillager && acCaptive.How == State::kHeld; }));
+}
+
+uint32_t Captives::CountSlaves(size_t aPlace) const noexcept
+{
+    return static_cast<uint32_t>(std::count_if(m_all.begin(), m_all.end(), [&](const Captive& acCaptive) { return acCaptive.City == aPlace && acCaptive.As == Fate::kSlave && acCaptive.How == State::kHeld; }));
+}
+
+const char* Captives::NameOf(Fate aFate) noexcept
+{
+    return kFates[static_cast<size_t>(aFate)];
 }
 
 uint32_t Captives::CountOf(uint8_t aHolder) const noexcept
@@ -50,8 +71,13 @@ uint32_t Captives::CountAway(size_t aCity) const noexcept
 
 double Captives::EarnAt(size_t aPlace) const noexcept
 {
-    const auto cCount = std::count_if(m_all.begin(), m_all.end(), [&](const Captive& acCaptive) { return acCaptive.City == aPlace && acCaptive.How == State::kHeld && acCaptive.Since >= m_rules.EarnsAfter; });
-    return m_rules.PerHead / 24. * static_cast<double>(cCount);
+    double heads = 0.; // a slave counts for more
+    for (const Captive& captive : m_all)
+    {
+        if (captive.City == aPlace && captive.How == State::kHeld && captive.Since >= m_rules.EarnsAfter)
+            heads += captive.As == Fate::kSlave ? m_rules.SlaveEarns : 1.;
+    }
+    return m_rules.PerHead / 24. * heads;
 }
 
 bool Captives::Holds(uint8_t aSide, Kind aKind) noexcept
@@ -64,8 +90,31 @@ bool Captives::Holds(uint8_t aSide, Kind aKind) noexcept
     return cHolds & BattleSide::kFighters;
 }
 
+namespace
+{
+// "skyrim.esm_1a66a", however the plugin's letters are written
+bool IsOne(const std::string& acKey, const RealPeople::Who& acWho) noexcept
+{
+    const auto cBar = acKey.rfind('_');
+    if (!acWho.cpPlugin || cBar == std::string::npos || std::string_view(acWho.cpPlugin).size() != cBar)
+        return false;
+    for (size_t i = 0; i < cBar; ++i)
+    {
+        if (std::tolower(static_cast<unsigned char>(acKey[i])) != acWho.cpPlugin[i])
+            return false;
+    }
+    return std::strtoul(acKey.c_str() + cBar + 1, nullptr, 16) == acWho.Id;
+}
+} // namespace
+
 bool Captives::MayBeTaken(const Captive& acWho) const noexcept
 {
+    // A child stays with mother or father: of two parents one is left at home, and who has nobody else is left there too
+    for (const RealPeople::Parent& parent : RealPeople::kParents)
+    {
+        if (IsOne(acWho.Key, parent.One) && (!parent.Other.cpPlugin || std::any_of(m_all.begin(), m_all.end(), [&](const Captive& acCaptive) { return IsOne(acCaptive.Key, parent.Other); })))
+            return false;
+    }
     if (std::any_of(m_all.begin(), m_all.end(), [&](const Captive& acCaptive) { return acCaptive.Key == acWho.Key; }))
         return false;
     if (acWho.Is >= Kind::kSoldier)
@@ -102,15 +151,34 @@ void Captives::Pass(double aHours, double aClock, const std::vector<double>& acG
     for (Captive& captive : m_all)
     {
         captive.Since += aHours;
+        if (m_kept.count(captive.Key))
+        {
+            captive.Waits = 0.;
+            continue;
+        }
+        captive.Waits += captive.How == State::kHeld ? aHours : 0.;
+        if (captive.As == Fate::kSlave && captive.How == State::kHeld && !captive.IsDying && !IsBusy(captive.Key))
+        {
+            captive.Slaved += aHours;
+            if (captive.Slaved > m_rules.WearsOut && luck(aRandom) < 1. - std::exp(-m_rules.Dies * std::min(aHours, captive.Slaved - m_rules.WearsOut) / 24.))
+            {
+                if (captive.Is >= Kind::kSoldier)
+                {
+                    gone.emplace_back(captive.Key, Reason::kDied);
+                    continue;
+                }
+                captive.IsDying = true;
+            }
+        }
         if (captive.How == State::kWalks)
         {
             captive.Left -= aHours;
             if (captive.Left <= 0.)
                 gone.emplace_back(captive.Key, Reason::kIsHome);
         }
-        else if (captive.How == State::kHeld && captive.Is <= Kind::kTrade && captive.Since > m_rules.HomeAfter)
+        else if (captive.How == State::kHeld && captive.Is <= Kind::kTrade && captive.As != Fate::kSlave && captive.As != Fate::kVillager && captive.Since > m_rules.HomeAfter)
             gone.emplace_back(captive.Key, Reason::kIsHome);
-        else if (captive.How == State::kHeld && cIsNight)
+        else if (captive.How == State::kHeld && cIsNight && captive.As != Fate::kVillager)
         {
             const double cWatching = captive.City < acGuards.size() ? acGuards[captive.City] : 1e9, cNeeded = CountAt(captive.City) / m_rules.PerGuard;
             if (luck(aRandom) < m_rules.Flees * (cWatching < 2. * cNeeded ? 2. : 1.))
@@ -127,6 +195,7 @@ bool Captives::Follow(const std::string& acKey, const std::string& acPlayer) noe
     if (!pCaptive || pCaptive->How == State::kWalks || pCaptive->How == State::kLed)
         return false;
     pCaptive->How = State::kFollows;
+    pCaptive->Offer = 0;
     pCaptive->Player = acPlayer;
     return true;
 }
@@ -167,6 +236,7 @@ bool Captives::Free(const std::string& acKey, double aHours) noexcept
     if (!pCaptive || pCaptive->How == State::kWalks)
         return false;
     pCaptive->How = State::kWalks;
+    pCaptive->Offer = 0;
     pCaptive->Player.clear();
     pCaptive->Left = std::max(aHours, 0.01);
     return true;
@@ -177,6 +247,11 @@ bool Captives::Hand(const std::string& acKey, uint8_t aHolder, size_t aCity) noe
     Captive* pCaptive = Find(acKey);
     if (!pCaptive || pCaptive->How == State::kWalks || pCaptive->How == State::kLed || !Holds(aHolder, pCaptive->Is) || CountAt(aCity) - (pCaptive->City == aCity && pCaptive->How == State::kHeld) >= RoomOf(aCity))
         return false;
+    pCaptive->Before = pCaptive->Holder;
+    pCaptive->As = pCaptive->As == Fate::kSlave ? Fate::kSlave : Fate::kNew;
+    pCaptive->Waits = 0.;
+    pCaptive->Offer = 0;
+    pCaptive->By.clear();
     pCaptive->Holder = aHolder;
     pCaptive->City = aCity;
     pCaptive->How = State::kHeld;
@@ -205,6 +280,26 @@ void Captives::Add(Captive aWho, const std::string& acKind, const std::string& a
     m_all.push_back(std::move(aWho));
 }
 
+bool Captives::ReadFate(const std::vector<std::string>& acWord) noexcept
+{
+    Captive* pCaptive = acWord.size() >= 6 ? Find(acWord[1]) : nullptr;
+    const auto cFate = acWord.size() >= 3 ? std::find(std::begin(kFates), std::end(kFates), acWord[2]) : std::end(kFates);
+    if (!pCaptive || cFate == std::end(kFates))
+        return true;
+    const auto cHours = [&](size_t aAt) { const double cValue = std::strtod(acWord[aAt].c_str(), nullptr); return std::isfinite(cValue) ? std::clamp(cValue, 0., 1e6) : 0.; };
+    pCaptive->As = static_cast<Fate>(cFate - std::begin(kFates));
+    pCaptive->Waits = cHours(3);
+    pCaptive->Slaved = cHours(4);
+    pCaptive->Offer = static_cast<uint32_t>(std::strtoul(acWord[5].c_str(), nullptr, 10));
+    if (acWord.size() >= 8)
+    {
+        const size_t cBefore = BattleSide::Find(acWord[6]);
+        pCaptive->Before = cBefore < BattleSide::All().size() ? static_cast<uint8_t>(cBefore) : 255;
+        pCaptive->Paid = cHours(7);
+    }
+    return true;
+}
+
 void Captives::Remember(const std::string& acKey, std::optional<double> aHour) noexcept
 {
     if (aHour)
@@ -221,6 +316,12 @@ std::string Captives::Write(const std::vector<std::string>& acSides, const std::
     for (const Captive& captive : m_all)
         text += "captive " + captive.Key + " " + kKinds[static_cast<size_t>(captive.Is)] + " " + acSides[captive.Side] + " " + acSides[captive.Holder] + " " + cPlace(captive.City) + " " + cPlace(captive.Home) + " " + Text(captive.Since) + " " + kStates[static_cast<size_t>(captive.How)] + " " + Text(std::max(captive.Left, 0.)) +
                 (captive.Player.empty() ? "" : " " + captive.Player) + "\n";
+    text += "# fate: what becomes of them, for how many hours they've been in these hands, how many they have worked as a slave, the offer on the market, who sold them and for how much\n";
+    for (const Captive& captive : m_all)
+    {
+        if (captive.As != Fate::kNew || captive.Waits > 0. || captive.Before < 255)
+            text += "fate " + captive.Key + " " + kFates[static_cast<size_t>(captive.As)] + " " + Text(captive.Waits) + " " + Text(captive.Slaved) + " " + std::to_string(captive.Offer) + " " + (captive.Before < acSides.size() ? acSides[captive.Before] : std::string("-")) + " " + Text(captive.Paid) + "\n";
+    }
     text += "taken " + std::to_string(m_last) + "\n";
     for (const auto& [key, hour] : m_takenAt)
     {

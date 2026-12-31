@@ -24,7 +24,10 @@ void CombatService::OnDodge(const PacketEvent<RequestDodge>& acMessage) const no
 {
     const RequestDodge& cMessage = acMessage.Packet;
     const auto cCharacter = cMessage.ActorId ? std::optional(static_cast<entt::entity>(cMessage.ActorId)) : acMessage.pPlayer->GetCharacter();
-    if (!(cMessage.Where >= RequestDodge::kFlip ? bDoubleJump : bDodge) || cMessage.Where >= RequestDodge::kWayMax || !cCharacter || !m_world.valid(*cCharacter))
+    const bool cIsPaper = cMessage.Where >= RequestDodge::kMapOut && cMessage.Where < RequestDodge::kWayMax; // always, and only by players themselves
+    if (cIsPaper && cMessage.ActorId)
+        return;
+    if (!(cIsPaper || (cMessage.Where >= RequestDodge::kFlip && cMessage.Where != RequestDodge::kDash && cMessage.Where != RequestDodge::kDashCut ? bDoubleJump : bDodge)) || cMessage.Where >= RequestDodge::kWayMax || !cCharacter || !m_world.valid(*cCharacter))
         return;
     if (cMessage.ActorId)
     {

@@ -20,7 +20,7 @@ constexpr size_t kSignatureSize = 64;
 constexpr size_t kHeadOffset = kMagicSize + kSignatureSize;
 constexpr size_t kListOffset = kHeadOffset + 2 * sizeof(uint32_t);
 constexpr size_t kMaxListSize = 8 * 1024 * 1024;
-constexpr uint64_t kMaxSize = 3ull * 1024 * 1024 * 1024;
+constexpr uint64_t kMaxSize = 6ull * 1024 * 1024 * 1024;
 constexpr size_t kChunkSize = 48 * 1024;
 
 struct File
@@ -56,6 +56,8 @@ std::vector<uint32_t> NeededPieces(const fs::path& acPack, const std::vector<std
 fs::path Folder();     // where the parts and the list of what's installed are
 fs::path PartFile();   // the download so far
 fs::path StageFolder(); // unpacked, not in Data yet
+// New mods lie ready that OnStart puts into place
+bool HasStaged() noexcept;
 
 // What is installed now, number 0 for nothing
 List Installed();

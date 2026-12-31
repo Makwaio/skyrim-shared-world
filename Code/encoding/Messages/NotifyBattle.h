@@ -19,7 +19,7 @@ struct NotifyBattle final : ServerMessage
 
         bool operator==(const Threat& acRhs) const noexcept { return City == acRhs.City && Side == acRhs.Side && Seconds == acRhs.Seconds; }
     };
-    struct Army // one that walks past here. BattleRoad::Of(From, To) is the road
+    struct Army // one that walks past here. BattleRoad::Along(From, Via, To) is the road
     {
         enum Column : uint8_t // at most one of each
         {
@@ -27,13 +27,25 @@ struct NotifyBattle final : ServerMessage
             kFriends, // BattleSide::kFriend
             kPatrol,  // BattleSide::kHolder, those who watch the roads around their city
             kPatrolToo,
-            kColumns,
+            kMore, // whoever else is around, enemies and friends too. They have no marks on the road
+            kColumns = kMore + 6,
         };
         uint8_t Side{}, Which{}, From{}, To{};
         uint32_t Count{};
         TiltedPhoques::Vector<uint32_t> Members{}; // of a patrol: who that is, by their number on the server
+        bool Halts{}; // they stay where they are, their commander was told to wait
+        TiltedPhoques::Vector<uint8_t> Via{}; // the places they were told to go over, in this order
+        struct Place // of one of them while they wait in a formation
+        {
+            uint32_t Id{}; // on the server
+            int32_t X{}, Y{};
 
-        bool operator==(const Army& acRhs) const noexcept { return Side == acRhs.Side && Which == acRhs.Which && From == acRhs.From && To == acRhs.To && Count == acRhs.Count && Members == acRhs.Members; }
+            bool operator==(const Place& acRhs) const noexcept { return Id == acRhs.Id && X == acRhs.X && Y == acRhs.Y; }
+        };
+        int32_t Height{}, Turn{}; // of all of them, and the way they look in thousandths
+        TiltedPhoques::Vector<Place> Rows{};
+
+        bool operator==(const Army& acRhs) const noexcept { return Height == acRhs.Height && Turn == acRhs.Turn && Rows == acRhs.Rows && Halts == acRhs.Halts && Via == acRhs.Via && Side == acRhs.Side && Which == acRhs.Which && From == acRhs.From && To == acRhs.To && Count == acRhs.Count && Members == acRhs.Members; }
     };
     struct Volunteer // one of the people who fights for the city, with their own weapon or this one
     {
@@ -50,6 +62,65 @@ struct NotifyBattle final : ServerMessage
         bool operator==(const Captive& acRhs) const noexcept { return Id == acRhs.Id && Kneels == acRhs.Kneels; }
     };
 
+    struct Casting // a power of the war that is on (WarPowers.h)
+    {
+        uint32_t Number{}, Caster{}; // the caster's server id
+        uint8_t Side{}, Flags{};
+        int32_t X{}, Y{};
+
+        bool operator==(const Casting& acRhs) const noexcept { return Number == acRhs.Number && Caster == acRhs.Caster && Side == acRhs.Side && Flags == acRhs.Flags && X == acRhs.X && Y == acRhs.Y; }
+    };
+
+    struct Titled // a commander close by, by his own name
+    {
+        uint32_t Id{}; // of his body, on the server
+        TiltedPhoques::String Name{};
+
+        bool operator==(const Titled& acRhs) const noexcept { return Id == acRhs.Id && Name == acRhs.Name; }
+    };
+
+    struct Conjured // somebody who got up again, or a creature that somebody called
+    {
+        enum Kind : uint8_t
+        {
+            kRaised,
+            kAtronach,
+            kGhost,
+        };
+        uint32_t Id{}; // on the server
+        bool Defends{}; // whom they fight for
+        uint8_t Is{};
+
+        bool operator==(const Conjured& acRhs) const noexcept { return Id == acRhs.Id && Defends == acRhs.Defends && Is == acRhs.Is; }
+    };
+
+    struct Check // what men at a checkpoint call to a player of their enemies who comes by
+    {
+        enum Word : uint8_t
+        {
+            kHalt,
+            kPass,
+            kCaught,
+        };
+        uint32_t Number{}; // never the same twice, it's told for a few seconds
+        uint32_t Who{};    // the player's body, on the server
+        uint8_t Side{};    // whose men they are
+        uint8_t Is{};
+
+        bool operator==(const Check& acRhs) const noexcept { return Number == acRhs.Number && Who == acRhs.Who && Side == acRhs.Side && Is == acRhs.Is; }
+    };
+    struct Hunted // a player they found out: everybody of that side who is close goes for them
+    {
+        static constexpr uint8_t kServes = 0x40, kStruck = 0x20; // with the side: this player serves it, or has struck its men and meant it
+        static constexpr uint8_t kCommands = kServes | kStruck; // both: this player commands for that side, its enemies want them alive
+        static constexpr uint8_t kHelps = 0x80; // with the side: this one is in a fight with a player whom that side helps
+        static constexpr uint8_t kGuest = kServes | kStruck | kHelps; // all three: a guest in a platoon of that side, its men and its friends' leave him be
+        uint32_t Who{};
+        uint8_t Side{};
+
+        bool operator==(const Hunted& acRhs) const noexcept { return Who == acRhs.Who && Side == acRhs.Side; }
+    };
+
     struct Worth // of a city, or everything a side has
     {
         uint32_t People{}, Captives{}; // these are part of them
@@ -58,10 +129,11 @@ struct NotifyBattle final : ServerMessage
         uint32_t Soldiers{}, MostSoldiers{};
         uint32_t Gear{}; // of a side: how good it is, 1 to 4. 0 when there's nothing to say about it
         uint32_t Flags{}; // of a place: how many have to be taken
+        uint32_t PeopleMost{}; // so many live there when nobody is dead. 0: nobody has counted them
 
         bool operator==(const Worth& acRhs) const noexcept
         {
-            return People == acRhs.People && Captives == acRhs.Captives && GoldPerDay == acRhs.GoldPerDay && SoldiersPerDay == acRhs.SoldiersPerDay && Soldiers == acRhs.Soldiers && MostSoldiers == acRhs.MostSoldiers && Gear == acRhs.Gear && Flags == acRhs.Flags;
+            return People == acRhs.People && Captives == acRhs.Captives && GoldPerDay == acRhs.GoldPerDay && SoldiersPerDay == acRhs.SoldiersPerDay && Soldiers == acRhs.Soldiers && MostSoldiers == acRhs.MostSoldiers && Gear == acRhs.Gear && Flags == acRhs.Flags && PeopleMost == acRhs.PeopleMost;
         }
     };
 
@@ -107,8 +179,9 @@ struct NotifyBattle final : ServerMessage
         uint8_t Place{}, Index{}, Count{}; // of BattleMuster::FlagsAt
         uint8_t Side{}, Raises{};          // Flagpole::kNobody for none
         uint8_t Up{};                      // how far the other one is, in percent: first this one comes down, then that one goes up
+        uint8_t Takers{}, Holders{};       // who stands in its ring in a fight: of those who come, and of those whose place it is
 
-        bool operator==(const Flag& acRhs) const noexcept { return Place == acRhs.Place && Index == acRhs.Index && Count == acRhs.Count && Side == acRhs.Side && Raises == acRhs.Raises && Up == acRhs.Up; }
+        bool operator==(const Flag& acRhs) const noexcept { return Place == acRhs.Place && Index == acRhs.Index && Count == acRhs.Count && Side == acRhs.Side && Raises == acRhs.Raises && Up == acRhs.Up && Takers == acRhs.Takers && Holders == acRhs.Holders; }
     };
 
     struct Wish // what the leader of a side is after
@@ -122,6 +195,67 @@ struct NotifyBattle final : ServerMessage
         uint8_t Side{}, What{}, Place{}; // 0xFF when it's about no place
 
         bool operator==(const Wish& acRhs) const noexcept { return Side == acRhs.Side && What == acRhs.What && Place == acRhs.Place; }
+    };
+
+    struct Carrier // somebody who brings a message: on a horse on the roads, or a bird in the air
+    {
+        enum Kind : uint8_t
+        {
+            kLetter, // to another ruler
+            kOrders, // to the commander of an army or a place
+            kBird,   // from a commander to his ruler
+        };
+        enum State : uint8_t
+        {
+            kFlies,
+            kThere,
+            kShot,
+        };
+        uint32_t Id{};
+        uint8_t What{}, Side{}, Is{};
+        uint8_t From{0xFF}, To{0xFF}; // on the roads, as BattleRoad counts them
+        bool IsAround{};              // he took the other road
+        uint32_t Seconds{}, All{};    // until he's there, and for the whole way
+        int32_t X{}, Y{}, Z{}, ToX{}, ToY{}, ToZ{}; // of a bird: where it was let go, and where it's awaited
+
+        bool operator==(const Carrier& acRhs) const noexcept
+        {
+            return Id == acRhs.Id && What == acRhs.What && Side == acRhs.Side && Is == acRhs.Is && From == acRhs.From && To == acRhs.To && IsAround == acRhs.IsAround && Seconds == acRhs.Seconds && All == acRhs.All && X == acRhs.X && Y == acRhs.Y && Z == acRhs.Z && ToX == acRhs.ToX &&
+                   ToY == acRhs.ToY && ToZ == acRhs.ToZ;
+        }
+    };
+
+    struct Captain // a commander of this player's side, with the men he has left
+    {
+        enum State : uint8_t
+        {
+            kMarches,
+            kFights,
+            kPatrols,
+            kLeads, // a player
+        };
+        uint8_t Is{}, To{0xFF}; // To: the place he goes to or fights for
+        int32_t X{}, Y{};
+        uint32_t Men{};
+        TiltedPhoques::String Name{}; // of a player. Empty: one of their own
+
+        bool operator==(const Captain& acRhs) const noexcept { return Is == acRhs.Is && To == acRhs.To && X == acRhs.X && Y == acRhs.Y && Men == acRhs.Men && Name == acRhs.Name; }
+    };
+
+    struct Leader // of a side, where this player's side believes him to be
+    {
+        enum State : uint8_t
+        {
+            kHome, // nobody has seen him, that's where he lives
+            kSeen, // not any more
+            kHere, // somebody sees him right now
+            kDead,
+        };
+        uint8_t Side{}, Is{};
+        int32_t X{}, Y{};
+        uint32_t Minutes{}; // since then
+
+        bool operator==(const Leader& acRhs) const noexcept { return Side == acRhs.Side && Is == acRhs.Is && X == acRhs.X && Y == acRhs.Y && Minutes == acRhs.Minutes; }
     };
 
     struct Trail // where an army has walked, as long as there is one
@@ -150,7 +284,7 @@ struct NotifyBattle final : ServerMessage
     {
         return GetOpcode() == acRhs.GetOpcode() && State == acRhs.State && City == acRhs.City && Side == acRhs.Side && AreWeAttacking == acRhs.AreWeAttacking && IsHost == acRhs.IsHost && CityWorld == acRhs.CityWorld && Attackers == acRhs.Attackers && AttackersLeft == acRhs.AttackersLeft && Defenders == acRhs.Defenders &&
                DefendersLeft == acRhs.DefendersLeft && Seconds == acRhs.Seconds && Gold == acRhs.Gold && People == acRhs.People && CanChildrenDie == acRhs.CanChildrenDie && From == acRhs.From && Hold == acRhs.Hold && Owners == acRhs.Owners && Contested == acRhs.Contested && Threats == acRhs.Threats &&
-               Relations == acRhs.Relations && CityWorth == acRhs.CityWorth && SideWorth == acRhs.SideWorth && Treasury == acRhs.Treasury && Feelings == acRhs.Feelings && Names == acRhs.Names && Standings == acRhs.Standings && Flags == acRhs.Flags && Poles == acRhs.Poles && Sworn == acRhs.Sworn && Wishes == acRhs.Wishes && Trails == acRhs.Trails && Fights == acRhs.Fights && Armies == acRhs.Armies && Volunteers == acRhs.Volunteers && Captives == acRhs.Captives;
+               Relations == acRhs.Relations && CityWorth == acRhs.CityWorth && SideWorth == acRhs.SideWorth && Treasury == acRhs.Treasury && Feelings == acRhs.Feelings && Names == acRhs.Names && Standings == acRhs.Standings && Flags == acRhs.Flags && Poles == acRhs.Poles && Sworn == acRhs.Sworn && Carriers == acRhs.Carriers && Captains == acRhs.Captains && Leaders == acRhs.Leaders && Away == acRhs.Away && Wishes == acRhs.Wishes && Trails == acRhs.Trails && Calls == acRhs.Calls && Goals == acRhs.Goals && Fights == acRhs.Fights && Armies == acRhs.Armies && Volunteers == acRhs.Volunteers && Captives == acRhs.Captives && Conjures == acRhs.Conjures && Casts == acRhs.Casts && Commands == acRhs.Commands && Checks == acRhs.Checks && Hunts == acRhs.Hunts && Titles == acRhs.Titles && AttackersMind == acRhs.AttackersMind && DefendersMind == acRhs.DefendersMind;
     }
 
     uint8_t State{}; // Battle::State. The next ones are only about a battle
@@ -167,10 +301,19 @@ struct NotifyBattle final : ServerMessage
     bool CanChildrenDie{}; // in this raid
     uint8_t From{};        // the direction the attackers come from: 1 north, 2 north-east and so on
     uint8_t Hold{};        // how far they are with taking the city, in percent
+    // What each side cares for in it, two bits each. First 1 the points, 2 whoever fights them, 3 as many alive as they can. Then whoever
+    // gives up: 1 is spared, 2 nobody is. Then the people: 1 left alone, 2 taken along, 3 nobody is spared
+    uint8_t AttackersMind{}, DefendersMind{};
     TiltedPhoques::Vector<Volunteer> Volunteers{};
 
     TiltedPhoques::Vector<Army> Armies{};
     TiltedPhoques::Vector<Captive> Captives{};
+    TiltedPhoques::Vector<Conjured> Conjures{}; // all of those close by, every time
+    TiltedPhoques::Vector<Casting> Casts{};     // the powers that are on close by
+    uint8_t Commands{0xFF};                     // the side this player commands, whose power they can cast
+    TiltedPhoques::Vector<Check> Checks{};      // the same, and the next ones
+    TiltedPhoques::Vector<Hunted> Hunts{};
+    TiltedPhoques::Vector<Titled> Titles{};
 
     TiltedPhoques::Vector<uint8_t> Owners{}; // of each city, in the order of BattleGround::All. A later version can have more
     uint16_t Contested{};                    // a bit for every city somebody fights for right now, as far as this player can know
@@ -193,5 +336,41 @@ struct NotifyBattle final : ServerMessage
     TiltedPhoques::Vector<Flag> Flags{}; // all of those close by, every time
     TiltedPhoques::Vector<Flag> Poles{}; // and those far away that somebody is taking, as far as this player can know
     uint8_t Sworn{0xFF};                 // the side this player serves, at the War Table
+    TiltedPhoques::Vector<Leader> Leaders{};
+    uint16_t Away{}; // a bit for every leader who is not in his hall
+    TiltedPhoques::Vector<Captain> Captains{};
+    TiltedPhoques::Vector<Carrier> Carriers{}; // those of this player's side, and every bird that is near
     TiltedPhoques::Vector<Trail> Trails{}; // of the armies this player can know of, every time
+    struct Call // a commander who asks this player for help, or waits for them (WarAsks.h)
+    {
+        uint32_t Id{};
+        uint8_t Is{}, State{}, Side{}, Place{};
+        uint32_t Seconds{};
+        TiltedPhoques::String By{};
+
+        bool operator==(const Call& acRhs) const noexcept { return Id == acRhs.Id && Is == acRhs.Is && State == acRhs.State && Side == acRhs.Side && Place == acRhs.Place && Seconds == acRhs.Seconds && By == acRhs.By; }
+    };
+    TiltedPhoques::Vector<Call> Calls{};
+    struct Goal // where a commander has sent this player: on their compass and their map (BattleGoals.inl). The first one comes first
+    {
+        enum : uint8_t
+        {
+            kAttack,
+            kDefend,
+            kReinforce,
+            kPatrol,
+            kHold,
+            kMeet, // the men they are to lead wait there
+            kHelp, // they said yes to a commander who asked, see Calls
+            kStay, // with the commander they have joined
+        };
+        uint8_t Is{}, Side{};
+        bool IsLater{}; // after the one before it
+        int32_t X{}, Y{};
+        uint32_t Men{};
+        TiltedPhoques::String Place{}, By{};
+
+        bool operator==(const Goal& acRhs) const noexcept { return Is == acRhs.Is && Side == acRhs.Side && IsLater == acRhs.IsLater && X == acRhs.X && Y == acRhs.Y && Men == acRhs.Men && Place == acRhs.Place && By == acRhs.By; }
+    };
+    TiltedPhoques::Vector<Goal> Goals{};
 };

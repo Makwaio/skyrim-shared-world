@@ -23,6 +23,13 @@ struct SharedMapService
 
     TP_NOCOPYMOVE(SharedMapService);
 
+    // Players on the same land who aren't loaded in this game, moved to where they are seen from this player
+    [[nodiscard]] std::vector<std::pair<NiPoint3, std::string>> ListFarPlayers() noexcept;
+    // Where this player is on the map of Skyrim, in a room where they went in. Nothing on other maps
+    [[nodiscard]] std::optional<NiPoint3> GetOwnSpot() noexcept;
+    // A point of that map as seen from the land they stand on, a city can lie elsewhere than on the map. Nothing in a room or on other maps
+    [[nodiscard]] std::optional<NiPoint3> FromMap(NiPoint3 aPoint) noexcept;
+
   protected:
     void OnUpdate(const UpdateEvent&) noexcept;
     void OnMapUpdate(const NotifyMapUpdate& acMessage) noexcept;
@@ -69,6 +76,7 @@ struct SharedMapService
     std::mutex m_drawLock;
     Vector<Spot> m_players;
     uint32_t m_ownMapWorldId{};
+    NiPoint3 m_ownSpot{}; // on that map
     bool m_mapLogged{false};
 
     entt::scoped_connection m_updateConnection;

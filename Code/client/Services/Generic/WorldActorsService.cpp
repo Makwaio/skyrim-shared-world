@@ -53,6 +53,26 @@ constexpr float kNearest = 2500.f;   // nobody appears closer than this to a pla
 constexpr float kFurthest = 14000.f; // or where the ground isn't loaded
 constexpr uint32_t kHorses[] = {0x23AB2, 0x68CFA, 0x23AB2, 0x68D03}; // saddled, brown ones mostly
 
+// Soldiers on their way into a player's platoon (server BattlePlatoon.inl): they're meant to appear right by the player
+bool IsJoining(const GameId& acTag) noexcept
+{
+    return acTag.ModId == NotifySpawnEnemies::kBattleTag && acTag.BaseId > 0x200 && acTag.BaseId < 0x400;
+}
+
+// How many of them a room takes, by how far apart its furniture and doors are. The rest wait outside
+uint32_t RoomFor(const TESObjectCELL* apCell) noexcept
+{
+    const Vector<FormType> cTypes{FormType::Door, FormType::Container, static_cast<FormType>(40)};
+    float left = 1e9f, right = -1e9f, down = 1e9f, up = -1e9f;
+    for (const TESObjectREFR* pRef : apCell->GetRefsByFormTypes(cTypes))
+    {
+        left = std::min(left, pRef->position.x), right = std::max(right, pRef->position.x);
+        down = std::min(down, pRef->position.y), up = std::max(up, pRef->position.y);
+    }
+    const float cAcross = std::max(right - left, up - down);
+    return cAcross < 1400.f ? 6u : cAcross < 2600.f ? 14u : 50u; // a house, a hall, a cave or keep
+}
+
 bool IsHostileTo(Actor* apActor, Actor* apOther) noexcept
 {
     PAPYRUS_FUNCTION(bool, Actor, IsHostileToActor, Actor*);
@@ -123,12 +143,21 @@ GameId WorldActorsService::GetSpawnTag(uint32_t aFormId) const noexcept
     return it == m_spawned.end() ? GameId{} : it->second;
 }
 
+std::optional<NiPoint3> WorldActorsService::GetPostOf(uint32_t aFormId) const noexcept
+{
+    const auto it = m_mineGuards.find(aFormId);
+    const GameId cTag = it == m_mineGuards.end() ? GameId{} : GetSpawnTag(aFormId);
+    // Such a number has the 30th bit, see Chains::GuardNumber on the server
+    return cTag.ModId == NotifySpawnEnemies::kCartTag && cTag.BaseId >> 29 == 1 ? std::optional(it->second) : std::nullopt;
+}
+
 void WorldActorsService::OnDisconnected(const DisconnectedEvent&) noexcept
 {
     m_spawns.clear();
     m_kills.clear();
     m_back.clear();
     m_laying.clear();
+    m_toldPlaces.clear();
     m_placing.clear();
     m_spawned.clear();
 }
@@ -156,7 +185,19 @@ void WorldActorsService::OnActorsKilled(const NotifyActorsKilled& acMessage) noe
             m_back[cFormId] = actor.IsGone;
         if (actor.Alive && actor.IsGone)
             continue;
+        bool isTooOften = false;
         if (actor.HasPlace && !actor.Alive)
+        {
+            const NiPoint3 cPlace = Point(actor.Position.x, actor.Position.y, actor.Position.z);
+            const auto cToldAt = std::chrono::steady_clock::now();
+            ToldPlace& told = m_toldPlaces[cFormId];
+            if (!told.Times || Distance(told.Position, cPlace) > 100.f || cToldAt - told.Since > 10min)
+                told = {cPlace, cToldAt, 0};
+            isTooOften = ++told.Times > 4;
+            if (told.Times == 5)
+                spdlog::info("Shared world: the body of {:X} keeps going back to where it fell, it stays there in this game", cFormId);
+        }
+        if (actor.HasPlace && !actor.Alive && !isTooOften)
             m_laying.push_back({cFormId, actor.Cell ? modSystem.GetGameId(actor.Cell) : 0, actor.World ? modSystem.GetGameId(actor.World) : 0, Point(actor.Position.x, actor.Position.y, actor.Position.z), std::chrono::steady_clock::now()});
         m_kills.push_back({m_world.GetModSystem().GetGameId(actor.Id), actor.Strip, std::chrono::steady_clock::now(), actor.HasBody ? std::optional<Inventory>(actor.Body) : std::nullopt, std::nullopt, actor.Alive, false, actor.IsHere});
     }
@@ -353,6 +394,11 @@ static TESObjectCELL* AttachedCellAt(TESWorldSpace* apWorldSpace, const NiPoint3
     return pCell && pCell->IsAttached() ? pCell : nullptr;
 }
 
+bool WorldActorsService::IsLaying(const uint32_t aFormId) const noexcept
+{
+    return std::any_of(m_laying.begin(), m_laying.end(), [aFormId](const Laying& acLaying) { return acLaying.FormId == aFormId; });
+}
+
 // True when the body lies where it belongs, or can't be brought there
 bool WorldActorsService::TryLay(Laying& aLaying, TimePoint aNow) noexcept
 {
@@ -444,8 +490,9 @@ bool WorldActorsService::TrySpawn(PendingSpawn& aPending, TimePoint aNow) noexce
         // Moved on in the meantime: the server asks again if it's still due
         const uint32_t cPlaceId = modSystem.GetGameId(message.WorldSpaceId);
         // Captives who go along with the player come through the door with them
-        const bool cIsCaptive = message.Tag.ModId == NotifySpawnEnemies::kCaptiveTag;
-        const bool cIsHere = pWorldSpace ? pWorldSpace->formID == cPlaceId && (cIsCaptive || !IsNearPlayer(cPosition)) : pPlayer->parentCell->formID == cPlaceId && (cDistance > kNextToThem || (cIsCaptive && cDistance < kNextToThem * .75f));
+        const bool cIsCaptive = message.Tag.ModId == NotifySpawnEnemies::kCaptiveTag || message.Tag.ModId == NotifySpawnEnemies::kCartTag || message.Tag.ModId == NotifySpawnEnemies::kThiefTag || message.Tag.ModId == NotifySpawnEnemies::kPartnerTag;
+        const bool cIsJoining = IsJoining(message.Tag); // and so do a player's own men
+        const bool cIsHere = pWorldSpace ? pWorldSpace->formID == cPlaceId && (cIsCaptive || cIsJoining || !IsNearPlayer(cPosition)) : pPlayer->parentCell->formID == cPlaceId && (cIsJoining || cDistance > kNextToThem || (cIsCaptive && cDistance < kNextToThem * .75f));
         if (cIsHere && cDistance < kFurthest)
             Place(message, pPlayer, &cPosition);
         return true;
@@ -493,6 +540,19 @@ bool WorldActorsService::TryPlace(Placing& aPlacing, TimePoint aNow) noexcept
             aPlacing.Since = aNow;
             pActor->Enable();
         }
+        // Far off, the server only knows about how high the ground is there (a platoon's man who walked to his player)
+        const auto cTag = m_spawned.find(aPlacing.FormId);
+        if (cTag != m_spawned.end() && IsJoining(cTag->second) && pPlayer->GetWorldSpace() && Distance(pPlayer->position, aPlacing.Position) > 3000.f)
+        {
+            if (!pActor->GetNiNode())
+                return aNow - aPlacing.Since > kSettle;
+            if (const void* pSnap = World::Get().ctx().at<PapyrusService>().Get("ObjectReference", "MoveToNearestNavmeshLocation"))
+            {
+                const PapyrusFunction<void, TESObjectREFR> cSnap(pSnap);
+                cSnap(pActor);
+            }
+            return true;
+        }
         return aNow - aPlacing.Since > kSettle;
     }
 
@@ -511,13 +571,27 @@ bool WorldActorsService::TryPlace(Placing& aPlacing, TimePoint aNow) noexcept
 void WorldActorsService::Place(const NotifySpawnEnemies& acMessage, Actor* apNear, const NiPoint3* apPosition) noexcept
 {
     uint32_t placed = 0;
+    const bool cIsJoining = IsJoining(acMessage.Tag);
+    const TESObjectCELL* pRoom = cIsJoining && !PlayerCharacter::Get()->GetWorldSpace() ? PlayerCharacter::Get()->parentCell : nullptr;
+    const uint32_t cMost = pRoom ? RoomFor(pRoom) : 50u;
+    if (pRoom) // they come one or two at a time, those already in count
+    {
+        for (const auto& [formId, tag] : m_spawned)
+        {
+            Actor* pThere = IsJoining(tag) ? Cast<Actor>(TESForm::GetById(formId)) : nullptr;
+            if (pThere && pThere->parentCell == pRoom && !pThere->IsDead())
+                ++placed;
+        }
+    }
     for (const auto& member : acMessage.Members)
     {
         TESNPC* pBase = Cast<TESNPC>(TESForm::GetById(m_world.GetModSystem().GetGameId(member.BaseId)));
-        for (uint32_t i = 0; pBase && i < std::min(member.Count, 6u); ++i)
+        for (uint32_t i = 0; pBase && i < std::min(member.Count, cIsJoining ? 50u : 6u) && (!cIsJoining || placed < cMost); ++i)
         {
             const float cAngle = 1.05f * static_cast<float>(placed);
-            const float cSpread = placed ? (member.OnHorse ? 330.f : 130.f) : 0.f;
+            // a platoon stands in rings of six, closer together in a room
+            const float cRing = static_cast<float>(placed / 6);
+            const float cSpread = cIsJoining ? (pRoom ? 60.f + 45.f * cRing : 130.f + 100.f * cRing + (member.OnHorse ? 200.f : 0.f)) : placed ? (member.OnHorse ? 330.f : 130.f) : 0.f;
             const NiPoint3 cPosition = apPosition ? Point(apPosition->x + cSpread * std::cos(cAngle), apPosition->y + cSpread * std::sin(cAngle), apPosition->z + 10.f) : NiPoint3{};
             // At the edge of the map there's nothing there to stand on, and the game went down on it (25/12, Tamriel 35 34)
             TESObjectCELL* pCell = apPosition ? AttachedCellAt(PlayerCharacter::Get()->GetWorldSpace(), cPosition) : nullptr;
@@ -540,6 +614,8 @@ void WorldActorsService::Place(const NotifySpawnEnemies& acMessage, Actor* apNea
                     continue;
                 }
                 m_placing.push_back({pActor->formID, cPosition, std::chrono::steady_clock::now()}); // seen once it's there
+                if (acMessage.Tag.ModId == NotifySpawnEnemies::kCartTag)
+                    m_mineGuards[cFormId] = cPosition;
                 if (member.OnHorse)
                     PlaceHorse(pActor, apNear, Point(cPosition.x + 90.f, cPosition.y, cPosition.z));
             }

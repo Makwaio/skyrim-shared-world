@@ -1,4 +1,5 @@
 #include <TiltedOnlinePCH.h>
+#include <Services/ModKeys.h>
 
 #include <Services/UpdateService.h>
 #include <Services/ImguiService.h>
@@ -455,7 +456,7 @@ void UpdateService::OnChunk(const NotifyUpdateChunk& acMessage) noexcept
 
 static bool IsRestartKeyDown() noexcept
 {
-    if (!(GetAsyncKeyState(VK_F7) & 0x8000))
+    if (!ModKeys::Code(ModKeys::kUpdate) || !(GetAsyncKeyState(ModKeys::Code(ModKeys::kUpdate)) & 0x8000))
         return false;
     DWORD process = 0;
     GetWindowThreadProcessId(GetForegroundWindow(), &process);

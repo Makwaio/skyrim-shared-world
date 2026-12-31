@@ -1,4 +1,5 @@
 #include "Treasury.h"
+#include "WarMix.h"
 
 #include <algorithm>
 #include <cmath>
@@ -29,6 +30,16 @@ void Treasury::Start(size_t aSides, std::vector<uint32_t> aPeople) noexcept
     m_tills.assign(aPeople.size(), {});
     for (size_t i = 0; i < aPeople.size(); ++i)
         m_tills[i].People = aPeople[i];
+}
+
+double Treasury::PriceOf(uint8_t aSide, const BattleSide::Mix& acMix) const noexcept
+{
+    return m_rules.Fighter / 24. * WarMix::Price(aSide, WarMix::IsEmpty(acMix) ? WarMix::Usual(aSide) : acMix, GearOf(aSide));
+}
+
+double Treasury::PriceOf(uint8_t aSide) const noexcept
+{
+    return PriceOf(aSide, {});
 }
 
 double Treasury::TaxOf(size_t aCity, bool aIsTaken) const noexcept

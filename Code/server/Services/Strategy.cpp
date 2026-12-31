@@ -12,17 +12,8 @@
 // and where the gold is better spent. A side that a player gives orders to is left alone.
 namespace
 {
-using Mix = std::array<uint8_t, 6>; // of shield, sword, greatsword, bow, mage and elite, as War::SetMix takes them
-
-// What one of each is worth when he attacks, when he holds a place, and what he costs
-constexpr std::array<double, 6> kHits{0.6, 1.0, 1.5, 1.1, 1.7, 2.0};
-constexpr std::array<double, 6> kStands{1.7, 1.0, 0.7, 1.3, 0.9, 1.9};
-constexpr std::array<double, 6> kCosts{1.0, 0.8, 1.15, 0.95, 1.7, 2.4};
-// What comes out as long as nobody says anything, with and without mages
-constexpr Mix kUsual{18, 12, 12, 18, 30, 10}, kUsualPlain{27, 18, 18, 27, 0, 10};
-constexpr Mix kDefence{40, 5, 0, 35, 10, 10}, kDefencePlain{45, 10, 0, 35, 0, 10};
-constexpr Mix kAssault{10, 0, 30, 10, 40, 10}, kAssaultPlain{10, 10, 60, 10, 0, 10};
-constexpr Mix kCheap{30, 45, 0, 25, 0, 0}; // many for the money
+// How much a leader looks at the price of his soldiers (WarMix::Best): with little gold, when somebody comes, and with a full chest
+constexpr double kSaves = 2., kHurries = 1., kSpends = 0.6;
 
 constexpr double kThinks = 45.;    // seconds until a leader looks again
 constexpr double kSees = 1200.;    // so long before they arrive everybody knows of an army
@@ -33,43 +24,14 @@ constexpr double kPoor = 6., kRich = 16.; // the war chest, in soldiers
 constexpr uint32_t kLeast = 5;     // nobody sends fewer
 constexpr double kWalksFrom = 16., kWalksMost = 24.; // of those who can leave a place at the border half patrol the road the enemy would come on
 constexpr int kHelpersAtOnce = 3;
+constexpr double kRouteFrom = 40., kRouteMost = 16.; // so many who can leave a city before some walk a route, and how many do
+constexpr size_t kRouteStops = 4;                    // places on a leader's route
+constexpr double kRaidEvery = 24.;                   // hours until a leader sends men for slaves again
+constexpr uint32_t kRaidMen = 14, kRaidFolk = 4;     // so many go, for so many at least
+constexpr uint32_t kRaidChance = 75;                 // in a hundred
+constexpr double kRouteLeg = 700.;                   // seconds on foot from one stop to the next, at most
 
-double Weighted(const Mix& acMix, const std::array<double, 6>& acOf, bool aHasMages) noexcept
-{
-    double sum = 0., weight = 0.;
-    for (size_t i = 0; i < acMix.size(); ++i)
-    {
-        if (i == 4 && !aHasMages)
-            continue;
-        sum += acMix[i] * acOf[i];
-        weight += acMix[i];
-    }
-    return weight > 0. ? sum / weight : 0.;
-}
-
-// Compared with what comes out by itself, so that a side nobody has told anything stays as it was
-double Compared(uint8_t aSide, const Mix& acMix, const std::array<double, 6>& acOf) noexcept
-{
-    const bool cHasMages = BattleSide::All()[aSide].HasMages;
-    const double cOf = Weighted(acMix, acOf, cHasMages);
-    return cOf > 0. ? cOf / Weighted(cHasMages ? kUsual : kUsualPlain, acOf, cHasMages) : 1.;
-}
 } // namespace
-
-double War::AttackFactor(uint8_t aSide, const std::array<uint8_t, 6>& acMix) const noexcept
-{
-    return Compared(aSide, acMix, kHits);
-}
-
-double War::DefendFactor(uint8_t aSide, const std::array<uint8_t, 6>& acMix) const noexcept
-{
-    return Compared(aSide, acMix, kStands);
-}
-
-double War::PriceFactor(uint8_t aSide, const std::array<uint8_t, 6>& acMix) const noexcept
-{
-    return Compared(aSide, acMix, kCosts);
-}
 
 // What a leader had held back or stopped, when a player takes over or he has no more use for it
 void War::TakeBack(uint8_t aSide, const std::function<bool(size_t)>& acStill, std::map<size_t, uint8_t>& aByLeader, std::map<size_t, uint8_t>& aSet) noexcept
@@ -91,6 +53,20 @@ void War::Plan() noexcept
 {
     if (!m_rules.LeadersPlan || !m_rules.Posts.IsOn)
         return;
+    // Whom they had against them the last time is whom they train against next, until a spy sees better
+    for (const Army& army : m_armies)
+    {
+        if (const auto cHolder = army.Is == State::kSiege && army.To < BattleRoad::kPlaces ? HolderOf(army.To) : std::nullopt; cHolder && *cHolder != army.Side)
+        {
+            m_met[{*cHolder, army.Side}] = army.Mix;
+            m_met[{army.Side, *cHolder}] = StockAt(army.To);
+        }
+        for (const Army& other : m_armies)
+        {
+            if (army.Is == State::kField && other.Is == State::kField && army.Field == other.Field && army.Half != other.Half && army.Side != other.Side)
+                m_met[{army.Side, other.Side}] = other.Mix;
+        }
+    }
     for (uint8_t side = 0; side < m_camps.size(); ++side)
     {
         if (m_played.count(side) || BattleSide::All()[side].Decides || IsBeaten(side))
@@ -100,7 +76,36 @@ void War::Plan() noexcept
             continue;
         }
         PlanFor(side);
+        RaidForSlaves(side);
     }
+}
+
+// Men for slaves: where the most can be had for the least walking, and the guards are few
+void War::RaidForSlaves(uint8_t aSide) noexcept
+{
+    const auto cHas = m_nextRaid.find(aSide);
+    if (cHas == m_nextRaid.end())
+    {
+        m_nextRaid[aSide] = m_hours + 6. + aSide * 1.5; // not all on the same day
+        return;
+    }
+    if (m_hours < cHas->second || !KeepsSlaves(aSide))
+        return;
+    cHas->second = m_hours + 1.; // nothing to be had now: again in an hour
+    size_t best = BattleRoad::kPlaces;
+    double most = 0.;
+    for (size_t place = 0; place < BattleRoad::kPlaces; ++place)
+    {
+        const SlaveOdds cOdds = SlavePreview(aSide, place, kRaidMen);
+        if (!cOdds.WhyNot.empty() || cOdds.Chance < kRaidChance || cOdds.Slaves < kRaidFolk)
+            continue;
+        const BattleRoad* pRoad = BattleRoad::Of(cOdds.From, place);
+        if (const double cWorth = cOdds.Slaves * cOdds.Chance / (20'000. + (pRoad ? pRoad->GetLength() : 1e6)); cWorth > most)
+            most = cWorth, best = place;
+    }
+    std::string why;
+    if (best < BattleRoad::kPlaces && SendRaid(aSide, best, kRaidMen, "", why))
+        cHas->second = m_hours + kRaidEvery;
 }
 
 void War::PlanFor(uint8_t aSide) noexcept
@@ -118,7 +123,7 @@ void War::PlanFor(uint8_t aSide) noexcept
             continue;
         if (*cHolder == aSide)
             own.push_back(i);
-        else if (GetRelation(aSide, *cHolder) == Relation::kEnemy && !HasTruce(aSide, *cHolder))
+        else if (GetRelation(aSide, *cHolder) == Relation::kEnemy && !HasSworn(aSide, *cHolder))
             foes.push_back(i);
     }
     if (own.empty())
@@ -128,6 +133,9 @@ void War::PlanFor(uint8_t aSide) noexcept
     struct Threat
     {
         double Strength{}, In{1e9};
+        WarMix::Men Men{};
+        uint8_t Side{}, Gear{}; // of most of them
+        double Most{};
     };
     std::map<size_t, Threat> threats;
     std::map<size_t, double> coming;
@@ -135,19 +143,22 @@ void War::PlanFor(uint8_t aSide) noexcept
     {
         if (army.Is > State::kSiege || army.To >= BattleRoad::kPlaces || HolderOf(army.To) != aSide)
             continue;
-        const double cMen = army.Left.value_or(army.Walk.GetAlive()), cGear = m_rules.Money.Steps[m_treasury.IsOn() ? army.Gear : 0].Strength;
+        const double cMen = army.Left.value_or(army.Walk.GetAlive());
         if (army.Why == Purpose::kHelp)
         {
-            coming[army.To] += cMen * cGear * DefendFactor(army.Side, army.Mix);
+            coming[army.To] += cMen * WorthOf(army, false);
             continue;
         }
         if (army.Why != Purpose::kAttack || army.For == aSide || GetRelation(aSide, army.For) == Relation::kAlly)
             continue;
         const double cIn = army.Is == State::kSiege ? 0. : TimeOf(army);
-        if (cIn > kSees)
+        if (cIn > kSees && !IsSeenFromOutpost(aSide, army))
             continue;
         Threat& threat = threats[army.To];
-        threat.Strength += cMen * cGear * AttackFactor(army.Side, army.Mix);
+        threat.Strength += cMen * WorthOf(army, true, WarMix::Of(StockAt(army.To), 100.));
+        WarMix::Add(threat.Men, WarMix::Of(army.Mix, cMen));
+        if (cMen > threat.Most)
+            threat.Most = cMen, threat.Side = army.Side, threat.Gear = m_treasury.IsOn() ? army.Gear : uint8_t{0};
         threat.In = std::min(threat.In, cIn);
         // They have left it thin where they came from, and that's where to strike
         if (army.From < BattleRoad::kPlaces && army.From != army.To && HolderOf(army.From) == army.Side)
@@ -168,7 +179,7 @@ void War::PlanFor(uint8_t aSide) noexcept
         if (told.What == Command::Kind::kPatrol)
             walks.insert(told.From);
         else if (told.What == Command::Kind::kReinforce || told.What == Command::Kind::kDefend)
-            coming[told.Target] += cMen * m_treasury.StrengthOf(aSide) * DefendFactor(aSide, MixAt(aSide, told.From));
+            coming[told.Target] += cMen * WorthAt(told.From);
     }
     const auto cCanGo = [&](size_t aPlace) { return std::max(0., WhoCanGo(aSide, aPlace) - promised[aPlace]); };
 
@@ -177,7 +188,6 @@ void War::PlanFor(uint8_t aSide) noexcept
     for (const auto& [place, threat] : threats)
         worst.emplace_back(TownAt(place) ? PeopleOf(place) + 15. : 40., place);
     std::sort(worst.rbegin(), worst.rend());
-    const double cUnit = m_treasury.StrengthOf(aSide);
     for (const auto& [_, place] : worst)
     {
         const Threat& threat = threats[place];
@@ -186,7 +196,9 @@ void War::PlanFor(uint8_t aSide) noexcept
             m_held[place] = aSide;
             m_aiHeld[place] = aSide;
         }
-        double need = kSafe * threat.Strength / std::max(m_rules.Walls, 1.) - CountDefenders(place) * cUnit * DefendFactor(aSide, MixAt(aSide, place)) - coming[place];
+        const Heart* pHeart = HeartOf(aSide); // whoever is afraid sends more, and to a place where the people are against them too
+        const double cSafe = kSafe * (pHeart ? 1. + 0.3 * pHeart->Fear / 100. + (pHeart->Weak == place ? 0.2 : 0.) : 1.);
+        double need = cSafe * threat.Strength / std::max(m_rules.Walls, 1.) - CountDefenders(place) * WorthAt(place, false, threat.Men) - coming[place];
         if (need <= 0.)
             continue;
         std::vector<std::pair<double, size_t>> helpers;
@@ -200,7 +212,7 @@ void War::PlanFor(uint8_t aSide) noexcept
         // A handful against an army only gets killed on the way: they go when together they make a difference
         double there = 0.;
         for (const auto& [__, cFrom] : helpers)
-            there += cCanGo(cFrom) * cUnit * DefendFactor(aSide, MixAt(aSide, cFrom));
+            there += cCanGo(cFrom) * WorthAt(cFrom, false, threat.Men);
         if (there < need * 0.4)
             continue;
         int sent = 0;
@@ -208,7 +220,7 @@ void War::PlanFor(uint8_t aSide) noexcept
         {
             if (need <= 0. || sent == kHelpersAtOnce)
                 break;
-            const double cEach = std::max(cUnit * DefendFactor(aSide, MixAt(aSide, cFrom)), 0.1);
+            const double cEach = std::max(WorthAt(cFrom, false, threat.Men), 0.1);
             Command command{};
             command.What = Command::Kind::kReinforce;
             command.Side = aSide;
@@ -221,7 +233,7 @@ void War::PlanFor(uint8_t aSide) noexcept
             promised[cFrom] += command.Count;
             need -= command.Count * cEach;
             ++sent;
-            m_news.push_back(std::string("the leader of ") + BattleSide::All()[aSide].cpName + " sends " + std::to_string(command.Count) + " from " + NameOf(cFrom) + " to hold " + NameOf(place));
+            m_news.push_back(TitleOf(aSide) + " sends " + std::to_string(command.Count) + " from " + NameOf(cFrom) + " to hold " + NameOf(place));
         }
     }
     TakeBack(aSide, [&](size_t aPlace) { return threats.count(aPlace) != 0; }, m_aiHeld, m_held);
@@ -229,28 +241,43 @@ void War::PlanFor(uint8_t aSide) noexcept
     // ---- Who to train, and where the gold is better spent
     const double cPrice = std::max(m_treasury.PriceOf(aSide), 0.01), cChest = m_treasury.Of(aSide).Chest;
     const bool cIsPoor = m_treasury.IsOn() && cChest < kPoor * cPrice, cIsRich = !m_treasury.IsOn() || cChest > kRich * cPrice;
-    const bool cHasMages = BattleSide::All()[aSide].HasMages;
+    const uint8_t cGear = m_treasury.GearOf(aSide);
     for (const size_t cPlace : own)
     {
         double closest = 1e9;
         size_t next = BattleRoad::kPlaces;
-        bool isCity = false;
         for (const size_t cFoe : foes)
         {
             if (const double cSeconds = cWalk(cPlace, cFoe); cSeconds < closest)
-                closest = cSeconds, isCity = cFoe < m_cities.size(), next = cFoe;
+                closest = cSeconds, next = cFoe;
         }
         const bool cIsThreatened = threats.count(cPlace) != 0, cIsFront = closest <= kFront;
-        Mix mix{};
+        // Whoever beats the ones who come, or the ones they'll go for next. What stands there exactly only a spy tells
+        BattleSide::Mix mix{};
         if (cIsThreatened)
-            mix = cHasMages ? kDefence : kDefencePlain;
+        {
+            const Threat& threat = threats[cPlace];
+            mix = WarMix::Best(aSide, cGear, threat.Side, threat.Gear, WarMix::Parts(threat.Men), false, cIsPoor ? kSaves : kHurries);
+        }
         else if (cIsPoor)
-            mix = kCheap;
-        else if (cIsFront && cIsRich && isCity)
-            mix = cHasMages ? kAssault : kAssaultPlain;
+            mix = WarMix::kPoor;
+        else if (cIsFront && next < BattleRoad::kPlaces)
+        {
+            const uint8_t cFoe = *HolderOf(next);
+            const auto cMet = m_met.find({aSide, cFoe});
+            mix = WarMix::Best(aSide, cGear, cFoe, m_treasury.GearOf(cFoe), Watches(aSide, next) ? StockAt(next) : cMet != m_met.end() ? cMet->second : BattleSide::Mix{}, !BattleSide::All()[aSide].IsPeaceful, cIsRich ? kSpends : kSaves);
+        }
+        // Somebody has talked the leader into another kind of men for this place
+        if (const auto it = m_wishedMix.find(cPlace); it != m_wishedMix.end())
+        {
+            if (it->second.Side != aSide || it->second.Until < m_hours)
+                m_wishedMix.erase(it);
+            else if (!cIsThreatened)
+                mix = it->second.Mix;
+        }
         SetMix(aSide, static_cast<uint8_t>(cPlace), mix);
         // Far from everybody nothing is trained while the chest is nearly empty, the front needs it more. The garrisons stay full
-        if (cIsPoor && !cIsThreatened && !cIsFront && ReadyAt(cPlace) >= m_rules.Posts.Garrison)
+        if (cIsPoor && !cIsThreatened && !cIsFront && ReadyAt(cPlace) >= m_rules.Posts.Garrison && !(HeartOf(aSide) && HeartOf(aSide)->Weak == cPlace))
         {
             if (!IsPaused(cPlace))
             {
@@ -276,6 +303,131 @@ void War::PlanFor(uint8_t aSide) noexcept
             Issue(command, why);
         }
     }
+
+    // ---- Routes: what comes along the roads between their places meets somebody. Those of a route come home when a stop of it is
+    // lost or somebody comes for their city, and the next look lays a new one
+    for (auto& [id, route] : m_routes)
+    {
+        if (route.Side != aSide || !route.By.empty() || route.Is == Route::State::kHome)
+            continue;
+        const bool cIsLost = std::any_of(route.Stops.begin(), route.Stops.end(), [&](const Route::Stop& acStop) {
+            const auto cHolder = HolderOf(acStop.Place);
+            return acStop.Place == acStop.To && cHolder && *cHolder != aSide && GetRelation(aSide, *cHolder) != Relation::kAlly;
+        });
+        if (cIsLost || threats.count(route.From))
+            route.Is = Route::State::kHome;
+    }
+    if (Lead& lead = m_leads[aSide]; m_rules.LeadersTravel && lead.Is == Seat::State::kSits)
+    {
+        const size_t cSeat = SeatOf(aSide);
+        std::string why;
+        // Before a storm they can't stop he leaves for the place of his with the most men
+        if (const auto cThreat = threats.find(cSeat); cThreat != threats.end() && cThreat->second.Strength > 2. * (CountDefenders(cSeat) * WorthAt(cSeat, false, cThreat->second.Men) + coming[cSeat]))
+        {
+            size_t best = BattleRoad::kPlaces;
+            for (const size_t cPlace : own)
+            {
+                // A city before anything else
+                const bool cIsCity = cPlace < m_cities.size(), cHasCity = best < m_cities.size();
+                if (cPlace != cSeat && !threats.count(cPlace) && BattleRoad::Of(cSeat, cPlace) && (best >= BattleRoad::kPlaces || (cIsCity != cHasCity ? cIsCity : ReadyAt(cPlace) > ReadyAt(best))))
+                    best = cPlace;
+            }
+            if (best < BattleRoad::kPlaces && MoveLeader(aSide, best, {}, why))
+                m_news.push_back(TitleOf(aSide) + " gets away from " + NameOf(cSeat));
+        }
+        else if (m_hours - lead.JoinedAt > 24. && !BattleSide::All()[aSide].IsPeaceful)
+        {
+            const auto cLeaves = std::find_if(m_armies.begin(), m_armies.end(), [&](const Army& acArmy) {
+                return acArmy.Side == aSide && acArmy.For == aSide && acArmy.Is == State::kMarch && acArmy.Why == Purpose::kAttack && acArmy.From == cSeat && acArmy.Walk.GetWay() < 12000. && acArmy.Walk.GetAlive() >= 25 && acArmy.Id > lead.Asked;
+            });
+            if (cLeaves != m_armies.end())
+            {
+                lead.Asked = cLeaves->Id;
+                if (std::uniform_real_distribution<double>(0., 1.)(m_random) < 0.7)
+                    LeaderJoins(aSide, cLeaves->Id, {}, why);
+            }
+        }
+    }
+    // The place they would like next (WishesOf), or the one somebody talked them into
+    std::optional<size_t> cGoal = m_camps[aSide].Goal;
+    for (const Wish& wish : WishesOf(aSide))
+    {
+        if (!cGoal && wish.What == Wish::Kind::kTake)
+            cGoal = wish.Place;
+    }
+    if (cGoal && *cGoal < BattleRoad::kPlaces && HolderOf(*cGoal) != aSide && !cIsPoor)
+    {
+        const size_t cSeat = SeatOf(aSide);
+        const bool cHasOne = std::any_of(m_spies.begin(), m_spies.end(), [&](const Spy& acSpy) { return acSpy.Side == aSide && acSpy.Place == *cGoal && acSpy.Is != Spy::State::kDead && acSpy.Is != Spy::State::kWaits; });
+        if (!cHasOne && cSeat < BattleRoad::kPlaces && HolderOf(cSeat) == aSide && cSeat != *cGoal && BattleRoad::Of(cSeat, *cGoal) && BattleRoad::Of(*cGoal, cSeat))
+        {
+            std::string why;
+            const bool cWaits = std::any_of(m_spies.begin(), m_spies.end(), [&](const Spy& acSpy) { return acSpy.Side == aSide && acSpy.From == cSeat && acSpy.Is == Spy::State::kWaits; });
+            if (cWaits || BuySpy(cSeat, {}, why))
+                SendSpies(aSide, cSeat, *cGoal, 1, {}, why);
+        }
+        // With gold to spare another one looks for the leader of whoever holds it
+        const auto cFoe = HolderOf(*cGoal);
+        if (cIsRich && cFoe && GetRelation(aSide, *cFoe) == Relation::kEnemy && !m_sightings.count({aSide, *cFoe}) && cSeat < BattleRoad::kPlaces && HolderOf(cSeat) == aSide &&
+            std::none_of(m_spies.begin(), m_spies.end(), [&](const Spy& acSpy) { return acSpy.Side == aSide && acSpy.Seeks < BattleSide::All().size() && acSpy.Is != Spy::State::kDead; }))
+        {
+            std::string why;
+            const bool cWaits = std::any_of(m_spies.begin(), m_spies.end(), [&](const Spy& acSpy) { return acSpy.Side == aSide && acSpy.From == cSeat && acSpy.Is == Spy::State::kWaits; });
+            if (cWaits || BuySpy(cSeat, {}, why))
+                SeekLeader(aSide, cSeat, *cFoe, {}, 1, {}, why);
+        }
+    }
+    for (const size_t cCity : own)
+    {
+        if (cCity >= m_cities.size() || threats.count(cCity) || IsHeld(cCity) || walks.count(cCity))
+            continue;
+        if (std::any_of(m_routes.begin(), m_routes.end(), [&](const auto& acRoute) { return acRoute.second.Side == aSide && acRoute.second.From == cCity && !acRoute.second.Squad; }))
+            continue;
+        const double cCan = cCanGo(cCity);
+        if (cCan < kRouteFrom)
+            continue;
+        // Always on to the nearest of theirs that a road leads to and where they haven't been
+        Route route{};
+        route.Side = aSide;
+        route.From = cCity;
+        std::set<size_t> seen{cCity};
+        std::string names;
+        size_t at = cCity;
+        while (route.Stops.size() < kRouteStops)
+        {
+            size_t next = BattleRoad::kPlaces;
+            double best = kRouteLeg;
+            for (const size_t cTo : own)
+            {
+                if (seen.count(cTo) || threats.count(cTo) || !BattleRoad::Of(cTo, at))
+                    continue;
+                if (const double cSeconds = cWalk(at, cTo); cSeconds < best)
+                    best = cSeconds, next = cTo;
+            }
+            if (next == BattleRoad::kPlaces)
+                break;
+            names += (route.Stops.empty() ? "" : ", ") + std::string(NameOf(next));
+            route.Stops.push_back({next, next, 0.});
+            seen.insert(next);
+            at = next;
+        }
+        if (route.Stops.empty())
+            continue;
+        route.IsRound = route.Stops.size() > 1 && BattleRoad::Of(at, cCity) && BattleRoad::Of(cCity, at) && cWalk(at, cCity) <= 2. * kRouteLeg;
+        route.Most = static_cast<uint32_t>(std::min(kRouteMost, std::floor(cCan / 3.)));
+        route.Why = "keeps the roads from " + std::string(NameOf(cCity)) + " to " + names + " safe";
+        std::string why;
+        if (SendRoute(route, {}, why))
+        {
+            walks.insert(cCity);
+            promised[cCity] += route.Most;
+            m_news.push_back(TitleOf(aSide) + " has " + std::to_string(route.Most) + " men walk the roads from " + NameOf(cCity) + " to " + names);
+        }
+    }
+    std::set<size_t> threatened;
+    for (const auto& [place, _] : threats)
+        threatened.insert(place);
+    WantOutposts(aSide);
 }
 
 std::vector<War::Wish> War::WishesOf(uint8_t aSide) const noexcept
@@ -295,10 +447,10 @@ std::vector<War::Wish> War::WishesOf(uint8_t aSide) const noexcept
             if (IsThreatened(i))
                 theirs.emplace_back(cPeople, i);
         }
-        else if (GetRelation(aSide, *cHolder) == Relation::kEnemy && !HasTruce(aSide, *cHolder) && IsAttackable(i))
+        else if (GetRelation(aSide, *cHolder) == Relation::kEnemy && !HasSworn(aSide, *cHolder) && IsAttackable(i))
         {
             const auto cWay = WayTo(aSide, i);
-            others.emplace_back(cPeople / ((cWay ? *cWay : 1e9) / std::max(m_rules.Road.Pace, 1.) / 60. + 10.) * (Borders(aSide, i) ? 1. : 0.3), i);
+            others.emplace_back(cPeople / ((cWay ? *cWay : 1e9) / std::max(m_rules.Road.Pace, 1.) / 60. + 10.) * (Borders(aSide, i) ? 1. : 0.3) * Longs(aSide, i), i);
         }
     }
     std::sort(theirs.rbegin(), theirs.rend());

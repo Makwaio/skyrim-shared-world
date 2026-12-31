@@ -196,7 +196,7 @@ void BattleBoard::AddFonts(ImFontAtlas& aFonts, float aHeight) noexcept
     aFonts.AddFontFromMemoryTTF(const_cast<unsigned char*>(s_battleFont), sizeof(s_battleFont), std::round(kText * kEm * cUnit), &config, s_letters);
 }
 
-void BattleBoard::DrawCapture(ImDrawList& aList, float aX, float aY, float aUnit, uint8_t aSide, uint8_t aRaises, uint8_t aUp, char aLetter) noexcept
+void BattleBoard::DrawCapture(ImDrawList& aList, float aX, float aY, float aUnit, uint8_t aSide, uint8_t aRaises, uint8_t aUp, char aLetter, uint8_t aTakers, uint8_t aHolders) noexcept
 {
     // Over everything, so it is seen through walls, and half see-through, so the wall is seen as well
     constexpr float kSeen = 0.5f;
@@ -265,6 +265,16 @@ void BattleBoard::DrawCapture(ImDrawList& aList, float aX, float aY, float aUnit
         Centred(aList, pFont, 30.f * u, aX, cMiddle, static_cast<unsigned char>(aLetter), Shaded(kParchment, 1.f, kSeen + 0.3f));
     }
 
+    // How many of each stand in the ring: "4 : 3", those who come first. Below four of them it doesn't move
+    if (aTakers || aHolders)
+    {
+        const std::string cHeads = std::to_string(aTakers) + " : " + std::to_string(aHolders);
+        const float cSize = 21.f * u;
+        const ImVec2 cWideAs = pFont ? pFont->CalcTextSizeA(cSize, 1e6f, 0.f, cHeads.c_str()) : ImVec2(cHeads.size() * cSize * 0.5f, cSize);
+        const float cLeft = aX - cWideAs.x / 2.f, cHigh = cMiddle - cHalf - cWideAs.y - 3.f * u;
+        aList.AddRectFilled(ImVec2(cLeft - 7.f * u, cHigh - 1.f * u), ImVec2(cLeft + cWideAs.x + 7.f * u, cHigh + cWideAs.y + 1.f * u), Shaded(kIron, 1.f, kSeen), 3.f * u);
+        aList.AddText(pFont, cSize, ImVec2(cLeft, cHigh), Shaded(aTakers >= 4 && aTakers > aHolders ? kBronze : kParchment, aTakers >= 4 && aTakers > aHolders ? 1.35f : 1.f, kSeen + 0.4f), cHeads.c_str());
+    }
     if (!cIsTaken)
         return;
     // Who is taking it: the game's own bar filling in their colour, their small banner at its left
@@ -275,6 +285,21 @@ void BattleBoard::DrawCapture(ImDrawList& aList, float aX, float aY, float aUnit
     const Pen cPen{aList, cUnit, aX + cLong / 2.f, pFont, pFont, kSeen + 0.2f};
     cPen.Bar((aY - 7.f * u) / cUnit, std::min<float>(aUp, 100.f) / 100.f, false, cDark, cLight);
     cBanner(aX - cLong / 2.f - 9.f * u, aY - 15.f * u, 11.f * u, aRaises, 0.45f * u);
+}
+
+float BattleBoard::DrawGate(ImDrawList& aList, float aMiddle, float aHeight, float aTop, const std::string& acName, const std::string& acDetail, float aPart, bool aIsBig, bool aIsMending) noexcept
+{
+    const float cUnit = aHeight / kStage, cBarUnit = cUnit * (aIsBig ? 1.7f : 1.2f);
+    const auto cWrite = [&](ImFont* apFont, float aSize, float aY, const std::string& acText, ImU32 aColor) {
+        const float cWide = apFont->CalcTextSizeA(aSize * kEm * cUnit, FLT_MAX, 0.f, acText.c_str()).x;
+        Pen{aList, cUnit, aMiddle + cWide / 2.f, Find(kTitleFont), Find(kTextFont)}.Write(apFont, aSize, aY, acText, aColor);
+    };
+    cWrite(Find(kTitleFont), aIsBig ? 20.f : 14.f, aTop + (aIsBig ? 12.f : 9.f), Upper(acName), IM_COL32(255, 255, 255, 255));
+    const float cBar = aTop + (aIsBig ? 27.f : 21.f), cWide = (kBarWide + 2.f * kTip) * (aIsBig ? kBig : kSmall) * kShrink * cBarUnit;
+    const Pen cPen{aList, cBarUnit, aMiddle + cWide / 2.f, Find(kTitleFont), Find(kTextFont)};
+    cPen.Bar(cBar * cUnit / cBarUnit, aPart, aIsBig, aIsMending ? kGreyDark : kRedDark, aIsMending ? kGrey : kRed);
+    cWrite(Find(kTextFont), aIsBig ? 13.f : 11.f, cBar + (aIsBig ? 19.f : 14.f), acDetail, IM_COL32(225, 221, 211, 255));
+    return cBar + (aIsBig ? 26.f : 20.f);
 }
 
 void BattleBoard::Draw(ImDrawList& aList, float aWidth, float aHeight, const BoardExtra& acExtra) noexcept
@@ -307,7 +332,7 @@ void BattleBoard::Draw(ImDrawList& aList, float aWidth, float aHeight, const Boa
             cPen.Write(cPen.pText, kDetail, y += 15.f, "AND " + std::to_string(acExtra.Coming.size() - shown) + " MORE", IM_COL32(201, 197, 187, 255));
     };
 
-    if (!IsShown)
+    if (!IsShown || IsFar)
     {
         if (acExtra.Coming.empty())
             return;
@@ -340,8 +365,8 @@ void BattleBoard::Draw(ImDrawList& aList, float aWidth, float aHeight, const Boa
     }
     else
         y += 4.f;
-    if (!AreWeAttacking)
-        cPen.Write(cPen.pText, kLine, y += 16.f, "PEOPLE  " + std::to_string(Saved) + (IsOver ? " SAVED,  " : " SAFE,  ") + (Running && !IsOver ? std::to_string(Running) + " RUNNING,  " : std::string()) + std::to_string(Dead) + " DEAD");
+    if (HasPeople)
+        cPen.Write(cPen.pText, kLine, y += 16.f, "PEOPLE  " + std::to_string(Saved) + (IsOver ? " SAVED,  " : " SAFE,  ") + (Running && !IsOver ? std::to_string(Running) + " RUNNING,  " : std::string()) + (Taken ? std::to_string(Taken) + " CAUGHT,  " : std::string()) + std::to_string(Dead) + " DEAD");
     if (!IsOver && Hold)
     {
         cPen.Write(cPen.pText, kDetail, y += 19.f, Upper(Taking));

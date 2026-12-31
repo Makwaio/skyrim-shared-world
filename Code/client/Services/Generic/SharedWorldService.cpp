@@ -1071,6 +1071,7 @@ void SharedWorldService::UpdateCharacter() noexcept
                 return;
 
             SharedCharacter::FinishNewCharacter(m_world);
+            QueueMainLoopTask([]() { SharedCharacter::PutOnStartHelm(); });
             m_characterState = CharacterState::Ready;
             m_characterLastSent = {};
             overlay.SendSystemMessage("Character made. The server keeps it from now on.");
@@ -1700,8 +1701,14 @@ void SharedWorldService::UpdateRewards() noexcept
             else if (cFormId && (reward.RewardKind == QuestReward::kUnlearn || reward.RewardKind == QuestReward::kTakeBack))
             {
                 SharedCharacter::GiveReward(reward.RewardKind, cFormId, reward.Count);
-                ++(reward.RewardKind == QuestReward::kUnlearn ? spellsTaken : thingsTaken);
-                spdlog::info("Shared world: the Dragonborn takes {:X} back", cFormId);
+                const std::string_view cWhy(reward.QuestName.c_str()); // "gift: <count> <name>"
+                if (cWhy.ends_with(" Payment") || cWhy.ends_with(" Broken lockpick")) // paid or used up: the server says so itself
+                    spdlog::info("Shared world: {:X} x{} taken, {}", cFormId, reward.Count, cWhy);
+                else
+                {
+                    ++(reward.RewardKind == QuestReward::kUnlearn ? spellsTaken : thingsTaken);
+                    spdlog::info("Shared world: the Dragonborn takes {:X} back", cFormId);
+                }
             }
             else if (cFormId && SharedCharacter::GiveReward(reward.RewardKind, cFormId, reward.Count))
             {

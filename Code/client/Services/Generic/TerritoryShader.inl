@@ -9,16 +9,17 @@ cbuffer Look : register(b0)
     float4 View;    // time, strength, size of a pixel one unit away, how many glows
     float4 Aim;     // x, y: where the player points, in parts of the picture. z, w: how far the camera is shifted this time
     float4 Pointed; // the piece of land under the pointer, and how much that shows
-    float4 Fill[128]; // a: how much of it
-    float4 Edge[128]; // a: which side, and a half more when it gets stripes
+    float4 Fill[160]; // a: how much of it
+    float4 Edge[160]; // a: which side, and a half more when it gets stripes
     float4 Glow[12];  // x, y, reach, strength
 };
 Texture2D<float> Depth : register(t0);
 Texture2D Picture : register(t1);
 Texture2D<uint4> Land : register(t2); // see TerritoryField
+Texture2D<float> Water : register(t3); // 1 where it is
+SamplerState Smooth : register(s0);
 
 static const float Point = 512.0;   // one point of the map in the world
-static const float Sea = -14000.0;
 
 float4 Corners(uint id : SV_VertexID) : SV_Position
 {
@@ -117,7 +118,9 @@ float4 Paint(float4 at : SV_Position) : SV_Target
     float border = max(other, 0.0), toHold = max(best, 0.0);
     float pixel = max(away * View.z / Point, 0.001);
 
-    float ground = smoothstep(Sea + 10.0, Sea + 260.0, world.z);
+    // Only the land is colored, never the sea, a lake or a river: waves and the shore's own height come and go in the depth, and the color
+    // on them with those (31/12/2026). How large a pixel is on the ground says which size of the picture of the water to read
+    float ground = 1.0 - smoothstep(0.22, 0.6, Water.SampleLevel(Smooth, spot, log2(max(pixel * 4.0, 1.0))));
     float3 scene = Picture.Load(int3(at.xy, 0)).rgb;
     float light = dot(scene, float3(0.30, 0.59, 0.11));
 
@@ -125,7 +128,8 @@ float4 Paint(float4 at : SV_Position) : SV_Target
     float grain = Noise(world.xy / 5200.0) * 0.6 + Noise(world.xy / 1500.0) * 0.4;
     float edge = exp(-border / 5.5);
     float much = Fill[hold].a * lerp(0.50, 0.86, edge) * (0.86 + 0.28 * grain);
-    float3 dyed = Fill[hold].rgb * (0.22 + 1.25 * light) + 0.10 * light;
+    float shade = hold >= 10 ? 0.86 + 0.07 * float((hold * 7u) % 5u) : 1.0; // every place its own shade of its side's color
+    float3 dyed = Fill[hold].rgb * shade * (0.22 + 1.25 * light) + 0.10 * light;
     if (frac(Edge[hold].a) > 0.25)
     {
         // Whoever is an enemy: stripes, so that it doesn't take the color alone
@@ -135,16 +139,18 @@ float4 Paint(float4 at : SV_Position) : SV_Target
     }
     float3 color = lerp(scene, dyed, saturate(much));
 
-    // Between two sides a dark line with the border color inside of it, between two pieces of one side only a thin broken one
+    // Between two sides a dark line with the border color inside of it, between two pieces of one side a thinner one of the same kind
     float soft = pixel * 0.9;
     float thick = max(0.55, pixel * 2.6);
     float dark = Line(border, thick * 0.55, soft);
     float bright = Line(abs(border - thick * 1.25), thick * 0.62, soft);
     color = lerp(color, Edge[hold].rgb * (0.45 + 0.75 * light), bright * 0.92 * Fill[hold].a);
     color = lerp(color, float3(0.03, 0.025, 0.02), dark * 0.85);
-    float dash = smoothstep(0.42, 0.52, Noise(world.xy / 900.0 + 5.0));
-    float inner = Line(toHold, max(0.22, pixel * 0.9), soft) * dash * step(thick * 2.2, border);
-    color = lerp(color, float3(0.03, 0.025, 0.02), inner * 0.55);
+    float inside = step(thick * 2.2, border); // between two pieces of one side
+    float narrow = max(0.3, pixel * 0.8);
+    float rim = Line(abs(toHold - narrow * 2.1), narrow * 0.9, soft) * inside;
+    color = lerp(color, Edge[hold].rgb * (0.45 + 0.75 * light), rim * 0.8 * Fill[hold].a);
+    color = lerp(color, float3(0.03, 0.025, 0.02), Line(toHold, narrow, soft) * inside * 0.82);
 
     // The land under the pointer is lighter and has its own bright hem
     if (hold == uint(Pointed.x) && Pointed.y > 0.0)
@@ -167,6 +173,7 @@ float4 Paint(float4 at : SV_Position) : SV_Target
         float around = exp(-r * r * 2.2) * (0.55 + 0.45 * beat) + 0.55 * exp(-pow((r - ring * 1.7) * 9.0, 2.0)) * (1.0 - ring);
         red += float3(1.0, 0.09, 0.03) * around * Glow[j].w;
     }
+    red *= ground;
     color = lerp(color, float3(0.75, 0.05, 0.02) * (0.35 + light), saturate(red.r * 0.72)) + red * 0.34;
     return float4(saturate(color), 1.0);
 }

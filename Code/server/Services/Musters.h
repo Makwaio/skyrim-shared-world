@@ -22,6 +22,7 @@ struct Musters
         uint8_t Side{};
         size_t Post{}; // of BattleMuster::All()
         std::optional<size_t> Goal; // they leave for there
+        std::vector<uint8_t> Via;   // over these places first
         March Walk;
         double Alone{}; // seconds without any body or player
 
@@ -41,6 +42,8 @@ struct Musters
     void Tick(War& aWar, const std::vector<Battle::Spot>& acPlayers) noexcept;
     // They fight for their city now, whoever has a body does that by himself
     void Disband(size_t aPlace) noexcept;
+    // Some of that army are in front of somebody already: those who came out of the barracks walk for it
+    [[nodiscard]] bool WalksFor(const War::Army& acArmy) const noexcept;
 
   private:
     March::Rules m_rules;

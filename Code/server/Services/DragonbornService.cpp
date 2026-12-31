@@ -2,6 +2,8 @@
 #include <Services/DragonbornService.h>
 #include <Services/HandsService.h>
 #include <Services/NpcTalkService.h>
+#include <Services/ShackleService.h>
+#include <Services/SquadService.h>
 #include <Services/WorldMemoryService.h>
 #include <Services/WorldStoreService.h>
 
@@ -122,6 +124,7 @@ DragonbornService::DragonbornService(World& aWorld, entt::dispatcher& aDispatche
     m_actionConnection = aDispatcher.sink<PacketEvent<RequestActionEvents>>().connect<&DragonbornService::OnActions>(this);
     m_itemConnection = aDispatcher.sink<PacketEvent<RequestInventoryChanges>>().connect<&DragonbornService::OnItemMoved>(this);
     m_lockConnection = aDispatcher.sink<PacketEvent<LockChangeRequest>>().connect<&DragonbornService::OnLock>(this);
+    m_jailedConnection = aDispatcher.sink<JailedEvent>().connect<&DragonbornService::OnJailed>(this);
 }
 
 bool DragonbornService::IsHim(const std::string& acPlugin, uint32_t aBaseId) noexcept
@@ -625,6 +628,15 @@ void DragonbornService::Bless(const std::string& acName, uint8_t aWhat, const Ga
     }
 }
 
+void DragonbornService::OnJailed(const JailedEvent& acEvent) noexcept
+{
+    const auto it = m_ledOff.find(World::ToInteger(acEvent.Who));
+    if (it == m_ledOff.end())
+        return;
+    m_news.emplace_back("jailed", fmt::format("{}\t{}", it->second, acEvent.City));
+    m_ledOff.erase(it);
+}
+
 void DragonbornService::OnUpdate(const UpdateEvent&) noexcept
 {
     auto& store = m_world.GetWorldStoreService();
@@ -721,6 +733,11 @@ void DragonbornService::Send(uint16_t aPort) noexcept
     const auto [cDay, cMonth, cYear] = calendar.GetDate();
     const auto cWorld = store.WorldDir().u8string();
     httplib::Params params{{"world", std::string(cWorld.begin(), cWorld.end())}, {"days", fmt::format("{:.4f}", calendar.GetDays())}, {"day", std::to_string(cDay)}, {"month", std::to_string(cMonth + 1)}, {"dated", calendar.HasDate() ? "1" : "0"}, {"mail", "1"}, {"eats", "1"}, {"snaps", "1"}, {"builder", sBuilder.c_str()}, {"wings", bWingsEveryDeath ? "every" : "first"}, {"forgives", bForgivesInWrath ? "1" : "0"}, {"quests", bQuests ? "1" : "0"}};
+    for (const auto& [who, pPlayer] : m_world.GetWorldMemoryService().AllFollowed()) // their own errands wait that long
+        params.emplace("along", fmt::format("{}\t@{}", who, NameOf(pPlayer)));
+    if (BattleService::RaisesWalls()) // then he may walk to the villages and raise their gates
+        params.emplace("raises", "1");
+    params.emplace("revives", "1"); // the line "revive" brings the dead back: plugin|id, all or city:name
     const auto where = [&](entt::entity aEntity)
     {
         const auto& cell = m_world.get<CellIdComponent>(aEntity);
@@ -810,6 +827,7 @@ void DragonbornService::Send(uint16_t aPort) noexcept
     if (const auto cHim = FindBody())
         params.emplace("holding", m_world.ctx().at<HandsService>().IsHolding(*cHim) ? "1" : "0");
     params.emplace("small", "1"); // the empty hand, guests on chairs, things in rooms, and the new work for his hands
+    params.emplace("chime", "1");   // the bell of a place at his people's word
     params.emplace("between", "1"); // the games know how he steps between a blow and whoever it's meant for
     params.emplace("callback", "1"); // and how he calls back a blow of his own
     params.emplace("arms", "1"); // he can give his friends armor
@@ -906,12 +924,24 @@ void DragonbornService::Send(uint16_t aPort) noexcept
         }
     }
     m_world.ctx().at<BattleService>().Report(params);
+    m_world.ctx().at<SquadService>().Report(params);
     params.emplace("tidies", "1");
     params.emplace("chested", fmt::format("{}:{}", m_run, m_lastMoved));
     for (const auto& moved : m_moved)
         params.emplace("chest", fmt::format("{}\t{}\t{}\t{}", moved.Number, moved.Player, moved.Item, moved.Count));
     for (const auto& name : m_fell)
         params.emplace("killed", name);
+    for (auto it = m_ledOff.begin(); it != m_ledOff.end();) // cut loose on the way, or the guard fell
+    {
+        const auto cWho = static_cast<entt::entity>(it->first);
+        if (!m_world.valid(cWho) || !m_world.ctx().at<ShackleService>().HolderOf(cWho))
+        {
+            m_news.emplace_back("free", it->second);
+            it = m_ledOff.erase(it);
+        }
+        else
+            ++it;
+    }
     for (const auto& [what, more] : m_news)
         params.emplace(what, more);
     for (const auto entity : m_world.view<CharacterComponent, CellIdComponent, MovementComponent>())
@@ -932,7 +962,8 @@ void DragonbornService::Send(uint16_t aPort) noexcept
     params.emplace("things", m_thingsEdition.empty() ? "-" : m_thingsEdition);
     params.emplace("visits", NpcTalkService::CanVisit() ? "1" : "0");
     params.emplace("acts", "1");
-    params.emplace("wires", bTripwires ? "1" : "0");
+    params.emplace("jails", "1"); // guards can walk people to jail
+    params.emplace("wires", !bTripwires ? "0" : IdOf("TogetherWires.esp|88C") ? "2" : "1"); // 2: thin cords between pegs, 1: the game's own ropes
     params.emplace("serves", "1");
     params.emplace("leans", "1");
     params.emplace("beds", "1");
@@ -957,6 +988,8 @@ void DragonbornService::Read(const std::string& acAnswer) noexcept
             continue;
         const std::string& what = cPart[0];
         if (m_world.ctx().at<BattleService>().Hear(cPart))
+            continue;
+        if (m_world.ctx().at<SquadService>().Hear(cPart))
             continue;
         if ((what == "at" || what == "go") && cPart.size() >= 6)
         {
@@ -1050,6 +1083,14 @@ void DragonbornService::Read(const std::string& acAnswer) noexcept
                 spdlog::info("The Dragonborn snaps his fingers and moves {}", cPart[1]);
             }
         }
+        else if (what == "raise" && cPart.size() >= 2) // the walls, gates and bell of a place stand
+        {
+            // His list counts the villages from 9, the war from kVillages. All other numbers agree
+            const size_t cHis = std::strtoul(cPart[1].c_str(), nullptr, 10);
+            m_world.ctx().at<BattleService>().RaiseWalls(cHis >= 9 && cHis <= 17 ? BattleRoad::kVillages + cHis - 9 : cHis);
+        }
+        else if (what == "chime" && cPart.size() >= 2) // the dusk bell of a place
+            m_world.ctx().at<BattleService>().Chime(std::strtoul(cPart[1].c_str(), nullptr, 10));
         else if (what == "weather" && cPart.size() >= 2)
             Bless({}, 0, IdOf(cPart[1]));
         else if (what == "slay" && cPart.size() >= 3) // far from every player
@@ -1100,10 +1141,17 @@ void DragonbornService::Read(const std::string& acAnswer) noexcept
             if (m_news.size() < kNews)
                 m_news.emplace_back("laid", cPart[1] + (cLies ? "\t1" : "\t0"));
         }
-        else if (what == "raise" && cPart.size() >= 2) // from the dead, wherever they are
+        else if (what == "revive" && cPart.size() >= 2 && (cPart[1] == "all" || cPart[1].rfind("city:", 0) == 0)) // everybody, or a city's
+        {
+            const uint32_t cCount = m_world.GetWorldMemoryService().RaiseAll(cPart[1] == "all" ? std::string() : Lower(cPart[1].substr(5)));
+            spdlog::info("The Dragonborn raises {}: {} alive again", cPart[1], cCount);
+            if (m_news.size() < kNews)
+                m_news.emplace_back("raised", cPart[1] + "\t" + std::to_string(cCount));
+        }
+        else if (what == "revive" && cPart.size() >= 2) // from the dead, wherever they are
         {
             const auto cBar = cPart[1].find('|');
-            const bool cIsUp = cBar != std::string::npos && m_world.GetWorldMemoryService().BringBack(Lower(cPart[1].substr(0, cBar)), static_cast<uint32_t>(std::strtoul(cPart[1].c_str() + cBar + 1, nullptr, 16)), true);
+            const bool cIsUp = cBar != std::string::npos && !m_world.GetWorldMemoryService().IsStoryDeath(Lower(cPart[1].substr(0, cBar)), static_cast<uint32_t>(std::strtoul(cPart[1].c_str() + cBar + 1, nullptr, 16))) && m_world.GetWorldMemoryService().BringBack(Lower(cPart[1].substr(0, cBar)), static_cast<uint32_t>(std::strtoul(cPart[1].c_str() + cBar + 1, nullptr, 16)), true);
             spdlog::info("The Dragonborn raises {}: {}", cPart[1], cIsUp ? "alive again" : "they weren't dead");
             if (m_news.size() < kNews)
                 m_news.emplace_back("raised", cPart[1] + (cIsUp ? "\t1" : "\t0"));
@@ -1149,6 +1197,16 @@ void DragonbornService::Read(const std::string& acAnswer) noexcept
                 to = BodyOf(cPart[3]);
             if (cWho && (to || cPart[2] != "fight"))
                 m_world.ctx().at<NpcTalkService>().Gesture(*cWho, cPart[2], to ? World::ToInteger(*to) : 0);
+        }
+        else if (what == "jail" && cPart.size() >= 4) // a guard walks an NPC to jail: guard, prisoner, days
+        {
+            const auto cGuard = BodyOf(cPart[1]), cWho = BodyOf(cPart[2]);
+            const auto* pWho = cWho ? m_world.try_get<CharacterComponent>(*cWho) : nullptr;
+            const bool cGoes = cGuard && pWho && !pWho->IsPlayer() && m_world.ctx().at<ShackleService>().LeadOff(*cWho, *cGuard, static_cast<uint32_t>(std::clamp(std::atoi(cPart[3].c_str()), 1, 30)));
+            if (cGoes)
+                m_ledOff[World::ToInteger(*cWho)] = cPart[2];
+            else if (m_news.size() < kNews)
+                m_news.emplace_back("free", cPart[2]);
         }
         else if (what == "letter" && cPart.size() >= 5)
             Deliver({static_cast<uint32_t>(std::strtoul(cPart[1].c_str(), nullptr, 10)), cPart[2], cPart[3], cPart[4]});

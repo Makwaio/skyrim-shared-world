@@ -35,9 +35,64 @@
 #include <Events/PartyLeftEvent.h>
 
 #include <PlayerCharacter.h>
+#include <Structs/BattleLeader.h>
+#include <Structs/BattleSide.h>
+#include <Games/TES.h>
+#include <Misc/BSFixedString.h>
 #include <Forms/TESWorldSpace.h>
 #include <Forms/TESObjectCELL.h>
 #include <Games/ActorExtension.h>
+
+// oath59: swearing to a side in person
+namespace
+{
+std::chrono::steady_clock::time_point s_saluteAt, s_standAt;
+uint32_t s_sworeTo{};
+
+void Animate(Actor* apActor, const char* acpEvent) noexcept
+{
+    BSFixedString name(acpEvent);
+    if (!apActor->SendAnimationEvent(&name))
+        spdlog::info("Oath: {:X} doesn't do {}", apActor->formID, acpEvent);
+}
+
+void TakeOath(const std::string& acText) noexcept
+{
+    PlayerCharacter* pPlayer = PlayerCharacter::Get();
+    if (acText.rfind("taken ", 0) != 0 || !pPlayer || !pPlayer->GetNiNode() || pPlayer->IsDead() || pPlayer->IsInCombat() || pPlayer->actorState.IsWeaponDrawn())
+        return;
+    s_sworeTo = 0;
+    if (const size_t cSide = BattleSide::Find(acText.substr(6)); cSide < BattleLeader::All().size())
+    {
+        const BattleLeader& leader = BattleLeader::All()[cSide];
+        const Mod* pMod = ModManager::Get()->GetByName(leader.cpPlugin);
+        if (pMod && pMod->IsLoaded())
+            s_sworeTo = pMod->GetFormId(leader.Id);
+    }
+    Animate(pPlayer, "IdleKneeling");
+    const auto cNow = std::chrono::steady_clock::now();
+    s_saluteAt = cNow + std::chrono::seconds(4); // when the welcome is said
+    s_standAt = cNow + std::chrono::seconds(7);
+}
+
+void UpdateOath() noexcept
+{
+    const auto cNow = std::chrono::steady_clock::now();
+    PlayerCharacter* pPlayer = PlayerCharacter::Get();
+    if (s_sworeTo && cNow >= s_saluteAt)
+    {
+        auto* pLeader = Cast<Actor>(TESForm::GetById(std::exchange(s_sworeTo, 0)));
+        if (pPlayer && pLeader && pLeader->GetNiNode() && !pLeader->IsDead() && !pLeader->IsInCombat() && std::hypot(pLeader->position.x - pPlayer->position.x, pLeader->position.y - pPlayer->position.y) < 1000.f)
+            Animate(pLeader, "IdleSalute");
+    }
+    if (s_standAt != std::chrono::steady_clock::time_point{} && cNow >= s_standAt)
+    {
+        s_standAt = {};
+        if (pPlayer && pPlayer->GetNiNode() && !pPlayer->IsDead() && !pPlayer->IsInCombat())
+            Animate(pPlayer, "IdleForceDefaultState");
+    }
+}
+} // namespace
 
 using TiltedPhoques::OverlayRenderHandler;
 using TiltedPhoques::OverlayRenderHandlerD3D11;
@@ -87,6 +142,8 @@ struct CpuRenderedOverlayApp final : OverlayApp
         spdlog::info("Overlay: CEF draws the UI on the CPU (disable-gpu, disable-gpu-compositing)");
     }
 };
+
+void PollWarTableKey() noexcept; // InputService.cpp
 
 String GetCellName(const GameId& aWorldSpaceId, const GameId& aCellId) noexcept
 {
@@ -217,6 +274,8 @@ void OverlayService::SetActive(bool aActive) noexcept
     m_active = aActive;
 
     m_pOverlay->ExecuteAsync(m_active ? "activate" : "deactivate");
+    if (!m_active)
+        m_pOverlay->ExecuteAsync("warTableClose");
 }
 
 bool OverlayService::GetActive() const noexcept
@@ -301,8 +360,10 @@ void OverlayService::SetPlayerHealthPercentage(uint32_t aFormId) const noexcept
 
 void OverlayService::OnUpdate(const UpdateEvent&) noexcept
 {
+    PollWarTableKey();
     RunDebugDataUpdates();
     RunPlayerHealthUpdates();
+    UpdateOath();
 }
 
 void OverlayService::OnConnectedEvent(const ConnectedEvent& acEvent) noexcept
@@ -366,6 +427,12 @@ void OverlayService::OnChatMessageReceived(const NotifyChatMessageBroadcast& acM
             pState->SetString(0, acMessage.ChatMessage.c_str());
             m_pOverlay->ExecuteAsync("warTableState", pState);
         }
+        return;
+    }
+
+    if (acMessage.MessageType == kSystemMessage && std::string_view(acMessage.PlayerName.c_str()) == "War oath")
+    {
+        TakeOath(acMessage.ChatMessage.c_str());
         return;
     }
 

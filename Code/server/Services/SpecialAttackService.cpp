@@ -25,7 +25,7 @@ constexpr auto kGotAway = 150ms;  // before the mark takes its blood: the light 
 constexpr float kReach = 700.f, kSpellReach = 5000.f; // more than any of them has, for a moment that's late
 constexpr uint32_t kMostAmount = 100000;
 constexpr uint32_t kMostZap = 100;
-constexpr uint32_t kMostKnocks = 20, kLastKnock = 4, kSlammed = 5; // a second from one body, the ways there are, and the ground under a jump
+constexpr uint32_t kMostKnocks = 20, kLastKnock = 4, kSlammed = 5, kHurled = 6; // a second from one body, the ways there are, the ground under a jump, and thrown back
 constexpr uint32_t kLeastHealth = 10, kLeastMagicka = 5, kLeastBlood = 25;
 
 uint32_t Ms(std::chrono::milliseconds aTime) noexcept
@@ -133,7 +133,7 @@ void SpecialAttackService::OnRequest(const PacketEvent<RequestSpecial>& acMessag
     {
         // A heavy blow threw somebody over: seen by everybody near them. Players stand their own ground
         const auto cFarOff = Between(cBy, cTarget);
-        if (!cIsSlam && (!cFarOff || *cFarOff > kReach || pTarget->IsPlayer() || !cMessage.Amount || cMessage.Amount > kLastKnock))
+        if (!cIsSlam && (!cFarOff || *cFarOff > kReach || pTarget->IsPlayer() || !cMessage.Amount || (cMessage.Amount > kLastKnock && cMessage.Amount != kHurled)))
             return;
         auto& knocks = m_knocks[cBy];
         if (Clock::now() - knocks.first > 1s)
@@ -178,7 +178,8 @@ void SpecialAttackService::OnRequest(const PacketEvent<RequestSpecial>& acMessag
         notify.Blow = cMessage.Blow;
         notify.ById = World::ToInteger(cBy);
         notify.TargetId = cMessage.TargetId;
-        pTargetOwner->GetOwner()->Send(notify);
+        if (pTargetOwner->GetOwner())
+            pTargetOwner->GetOwner()->Send(notify);
         return;
     }
     // What was done to a player counts from their own game only
@@ -226,6 +227,17 @@ void SpecialAttackService::Follow(entt::entity aBy, entt::entity aTarget, uint8_
         notify.Ms = kSeveredMs;
         Tell(notify, aTarget);
     }
+    if (aMove == SpecialMove::kLash)
+    {
+        NotifySpecial notify{};
+        notify.Kind = NotifySpecial::kBreak;
+        notify.Move = aMove;
+        notify.ById = World::ToInteger(aBy);
+        notify.TargetId = World::ToInteger(aTarget);
+        notify.Amount = kDrainedStamina;
+        Tell(notify, aTarget);
+        Heal(aBy, aMove, kDrainedStamina, 0);
+    }
     if (cMove.Breaks && !aBlow) // by the weapon itself, not by what bursts after it
     {
         NotifySpecial notify{};
@@ -248,7 +260,7 @@ void SpecialAttackService::Follow(entt::entity aBy, entt::entity aTarget, uint8_
     }
     if (aMove == SpecialMove::kHealing && !aBlow) // the blade gives back, not the bolts after it
         Heal(aBy, aMove, std::max(aAmount / 2, kLeastHealth), std::max(aAmount / 4, kLeastMagicka));
-    if ((aMove == SpecialMove::kIceCleave || aMove == SpecialMove::kIceBarrage) && !aBlow)
+    if (aMove == SpecialMove::kIceCleave || (aMove == SpecialMove::kIceBarrage && !aBlow)) // the cut, and whoever the stab into the ground reaches
         Freeze(aBy, aTarget, aMove);
     if (aMove == SpecialMove::kSacrifice && !aBlow)
     {

@@ -32,6 +32,7 @@ struct Relic
 constexpr Relic kRelics[] = {
     {0x810, "Armadyl Godsword"}, {0x811, "Bandos Godsword"}, {0x812, "Saradomin Godsword"}, {0x813, "Zamorak Godsword"},
     {0x814, "Ancient Godsword"}, {0x818, "Dragon Claws"},    {0x819, "Dark Bow"},           {0x882, "Spell Tome: Ice Barrage"},
+    {0x81A, "Abyssal Whip"},
 };
 } // namespace
 

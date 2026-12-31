@@ -1,4 +1,5 @@
 #include <Services/BattleService.h>
+#include <Services/PrisonService.h>
 #include <Services/DragonbornService.h>
 #include <Services/WorldStoreService.h>
 
@@ -144,7 +145,7 @@ bool WriteFileAtomic(const fs::path& acPath, const std::string& acData)
     }
     // Someone reading the old file (a backup program, a virus scanner) can be in the way for a moment
     bool moved = false;
-    for (int i = 0; written && !moved && i < 5; ++i)
+    for (int i = 0; written && !moved && i < 16; ++i)
     {
         moved = MoveFileExW(tmp.c_str(), acPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
         if (!moved)
@@ -518,6 +519,22 @@ bool WorldStoreService::HandleChatCommand(Player* apPlayer, const String& acMess
         return false;
     Account& account = accountIt.value();
 
+    if (command == "!ransom") // for a player who is locked up
+    {
+        if (account.LoggedIn)
+            m_world.ctx().at<PrisonService>().Ransom(apPlayer, rest);
+        return true;
+    }
+
+    if (command == "!missing" || command == "!buyback") // the public notices
+    {
+        if (account.LoggedIn)
+            m_world.ctx().at<BattleService>().Notices(apPlayer, std::string(AccountKey(account.Name).c_str()), rest, command == "!buyback");
+        else
+            Reply(apPlayer, "Log in first.");
+        return true;
+    }
+
     // The War Table speaks this way, what it says is for nobody's chat
     if (command == "!war")
     {
@@ -532,7 +549,7 @@ bool WorldStoreService::HandleChatCommand(Player* apPlayer, const String& acMess
     {
         if (account.LoggedIn)
         {
-            Reply(apPlayer, "You are already logged in.");
+            Reply(apPlayer, "You are in already, your game logged you in. Nothing to do, just play.");
             return true;
         }
         const std::string key = AccountKey(String(accountName.c_str()));
@@ -786,6 +803,10 @@ void WorldStoreService::RequestWorldUpload() noexcept
 
     if (m_upload)
         return; // one already on its way (OnUpdate gives up on it when nothing arrives any more)
+
+    // Somebody just back in the world: a save now can catch them between two places, and such a world freezes who loads it
+    if (cHolderAccount != m_accounts.end() && cHolderAccount->second.InWorld && cNow - cHolderAccount->second.InWorldSince < std::chrono::seconds(15))
+        return;
 
     Upload upload{};
     upload.TransferId = m_nextTransferId++;
@@ -2071,6 +2092,10 @@ void WorldStoreService::SendMissingRewards(Player* apPlayer) noexcept
         // (27 of 55 in the live world). They stay on record, so no number is used twice, but nobody new gets them.
         if (record.Kind == QuestReward::kItem && record.Stage == 0 && record.QuestBaseId)
             continue;
+        // The old start kit: iron sword, armor and shield, bow and arrows. The game dresses new characters itself now
+        // (ResetForNewCharacter), so only the healing potions still come from here. The name ends with a line break in the file.
+        if (record.From == "server" && record.QuestName.starts_with("Starting gear") && record.FormBaseId != 0x3EADD)
+            continue;
 
         QuestReward reward{};
         uint32_t modId = 0;
@@ -2361,6 +2386,17 @@ bool WorldStoreService::IsInQuest(const GameId& acId) const noexcept
                        [](const auto& acState)
                        { return acState.second.Running && !acState.second.Completed && std::any_of(acState.second.Objectives.begin(), acState.second.Objectives.end(), [](const auto& acObjective) { return acObjective.State == 1; }); });
         });
+}
+
+bool WorldStoreService::Needs(ConnectionId_t aOf, const GameId& acId) const noexcept
+{
+    return std::any_of(m_questStates.begin(), m_questStates.end(), [&](const auto& acQuest) {
+        const QuestStates& quest = acQuest.second;
+        const auto cState = quest.States.find(aOf);
+        return cState != quest.States.end() && cState->second.Running && !cState->second.Completed &&
+               std::any_of(cState->second.Objectives.begin(), cState->second.Objectives.end(), [](const auto& acObjective) { return acObjective.State == 1; }) &&
+               std::any_of(quest.Roles.begin(), quest.Roles.end(), [&](const auto& acRole) { return acRole.second == acId; });
+    });
 }
 
 std::string WorldStoreService::FormText(const GameId& acId) const noexcept

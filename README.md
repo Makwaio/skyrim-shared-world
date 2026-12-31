@@ -28,7 +28,7 @@ It finds Skyrim by itself. When it's done, click **Finish**.
 
 Remember them: next time you're the same person again. Skyrim starts and connects by itself, that takes a minute or two.
 
-**The very first time** it downloads the mods of our server, about 750 MB. Skyrim may close and open once by itself before that. A bar at the top of the screen shows how long the download takes. When it says **Update ready**, close Skyrim (hold **Alt** and press **F4**) and double click the icon on your desktop again. If it asks for your name and password, type the same ones. You need about 3 GB of free space on the disk Skyrim is on.
+**The very first time** it downloads the mods of our server, about 1.9 GB, so give it time. Skyrim may close and open once by itself before that. A bar at the top of the screen shows how long the download takes. When it says **Update ready**, close Skyrim (hold **Alt** and press **F4**) and double click the icon on your desktop again. If it asks for your name and password, type the same ones. You need about 7 GB of free space on the disk Skyrim is on.
 
 Then you make your character. (Does the face look strange? Pick another race once, then yours again.) When you like it, press **R**, click **Ok**, type a name and press Enter. Now you're in the world with everybody.
 
@@ -56,7 +56,7 @@ This password belongs to the server. Your own name and password are the ones you
 | It asks for your name again | Type the same name and password as before. Capital letters in the password count. |
 | "You are NOT in the shared world" | The name or password was wrong. Close Skyrim and double click the icon again. |
 | "Update ready" | Close Skyrim and double click the icon again. |
-| "There isn't enough space on the disk" | Make about 3 GB free on the disk Skyrim is on, then double click the icon again. |
+| "There isn't enough space on the disk" | Make about 7 GB free on the disk Skyrim is on, then double click the icon again. |
 | Nothing moves for more than 5 minutes, not even the bar at the top | Restart your PC and double click the icon again. A download goes on where it stopped. |
 
 Still stuck? Send a picture of your screen to the person who invited you.
@@ -133,6 +133,10 @@ The installer is made with `Installer/make.py`, which explains itself. It needs 
   - **soldierofwar and Archinatic**, for [The Great Cities](https://www.nexusmods.com/skyrimspecialedition/mods/20272).
   - **Jabr and everyone who helped**, for [Legendary Cities](https://www.nexusmods.com/skyrimspecialedition/mods/318).
   - **MadNuttah, Virakotxa and fattyzhouse**, for [Cannabis Skyrim SE](https://www.nexusmods.com/skyrimspecialedition/mods/4953).
+  - **NickNak**, for [Animated Armoury](https://www.nexusmods.com/skyrimspecialedition/mods/35978), and **Sigerious / COACHWICKWACK**, for [SIGMA - Whips](https://www.nexusmods.com/skyrimspecialedition/mods/181903).
+  - **mnikjom and Scarla**, for [Aurora Village](https://www.nexusmods.com/skyrimspecialedition/mods/17647).
+  - **The authors of** [Oakwood](https://www.nexusmods.com/skyrimspecialedition/mods/61007), [Reich Corigate](https://www.nexusmods.com/skyrimspecialedition/mods/58214), [Dunpar Wall](https://www.nexusmods.com/skyrimspecialedition/mods/60728), [Laintar Dale](https://www.nexusmods.com/skyrimspecialedition/mods/75768), [Windstad](https://www.nexusmods.com/skyrimspecialedition/mods/104145) and [Lillemyr](https://www.nexusmods.com/skyrimspecialedition/mods/163760).
+  - **Sdougiss** for [City of Bromjunaar](https://www.nexusmods.com/skyrimspecialedition/mods/77327), **Axis1211** for [Thanedom of Valdnhold](https://www.nexusmods.com/skyrimspecialedition/mods/56530), **BeauMath** for [Stonecrest](https://www.nexusmods.com/skyrimspecialedition/mods/9303) and **Skyking2020** for [Granite Hill](https://www.nexusmods.com/skyrimspecialedition/mods/14658).
   - The behavior files for the animations were made with **Pandora Behaviour Engine**.
 - The changes in this fork were written with an AI (Claude) and tested in the game.
 

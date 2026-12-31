@@ -5,6 +5,7 @@
 #include "immersive_launcher/stubs/DllBlocklist.h"
 
 #include <World.h>
+#include <Services/MapHands.h>
 
 static bool g_RequestUnpauseAll{false};
 
@@ -144,10 +145,12 @@ static void* UI_AddToActiveQueue_Hook(UI* apSelf, IMenu* apMenu, void* apFoundIt
 using TCallback = void(void*, const BSFixedString*, uint32_t, void*);
 static TCallback* UIMessageQueue__AddMessage_Real;
 
-// Useful for debugging UI related issues.
-void UIMessageQueue__AddMessage(void* a1, const BSFixedString* a2, UIMessage::UI_MESSAGE_TYPE a3, void* a4)
+void UIMessageQueue__AddMessage(void* a1, const BSFixedString* a2, uint32_t a3, void* a4)
 {
-    spdlog::info("Adding Message {} with prio {} from {}", a2->AsAscii(), a3, fmt::ptr(_ReturnAddress()));
+    // The map comes up when it is open in their hands. With something of its own to show it isn't held back
+    static const BSFixedString s_map("MapMenu");
+    if (a3 == 1 && !a4 && a2 && a2->data && a2->data == s_map.data && MapHands::HoldMapBack())
+        return;
     UIMessageQueue__AddMessage_Real(a1, a2, a3, a4);
 }
 
@@ -168,10 +171,9 @@ static TiltedPhoques::Initializer s_s(
         VersionDbPtr<uint8_t> FavoritesCanProcess(51538);
         TiltedPhoques::Put<uint16_t>(FavoritesCanProcess.Get() + 0x15, 0x9090);
 
-        // Some experiments:
-        // POINTER_SKYRIMSE(TCallback, s_start, 13631);
-        // UIMessageQueue__AddMessage_Real = s_start.Get();
-        // TP_HOOK(&UIMessageQueue__AddMessage_Real, UIMessageQueue__AddMessage);
+        POINTER_SKYRIMSE(TCallback, s_start, 13631);
+        UIMessageQueue__AddMessage_Real = s_start.Get();
+        TP_HOOK(&UIMessageQueue__AddMessage_Real, UIMessageQueue__AddMessage);
 
         // This kills the loading spinner
         // TiltedPhoques::Put<uint8_t>(0x1405D51C1, 0xEB);

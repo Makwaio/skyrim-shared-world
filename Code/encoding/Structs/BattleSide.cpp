@@ -43,8 +43,8 @@ constexpr uint8_t kPrisoners = BattleSide::kFighters, kTakesAll = BattleSide::kF
 constexpr BattleSide kSides[] = {
     // key, name, men, many, asleep, peaceful, mages, turns people, hides from the day, camp, has it, enemies, allies, rulers, captives, ready, close, decides
     {"imperials", "the Legion", "Imperials", false, false, false, false, false, false, BattleRoad::kShore, false, The({kArgonians, kSons, kForsworn, kWhiterun}), 0, 5, kTakesAll, 0, The({kDarkElves})},
-    {"argonians", "Argonian raiders", "Argonians", true, false, false, false, false, false, BattleRoad::kShore, true, The({kLegion, kSons, kDarkElves, kWhiterun}), 0, 9, kPrisoners, 0, The({kForsworn})},
-    {"stormcloaks", "Stormcloaks", "Stormcloaks", true, false, false, false, false, false, BattleRoad::kShore, false, The({kLegion, kArgonians, kForsworn, kThalmor}), 0, 5, kTakesAll, 0, The({kRedguards})},
+    {"argonians", "the Argonian raiders", "Argonians", true, false, false, false, false, false, BattleRoad::kShore, true, The({kLegion, kSons, kDarkElves, kWhiterun}), 0, 9, kPrisoners, 0, The({kForsworn})},
+    {"stormcloaks", "the Stormcloaks", "Stormcloaks", true, false, false, false, false, false, BattleRoad::kShore, false, The({kLegion, kArgonians, kForsworn, kThalmor}), 0, 5, kTakesAll, 0, The({kRedguards})},
     {"whiterun", "Whiterun", "Whiterun's men", false, true, true, false, false, false, BattleRoad::kShore, false, 0, 0, 8, kPrisoners, 25},
     {"forsworn", "the Forsworn", "Forsworn", true, false, false, false, false, false, BattleRoad::kReach, true, The({kLegion, kSons}), 0, 9, kTakesAndBuys},
     {"thalmor", "the Thalmor", "Thalmor", true, false, false, true, false, false, BattleRoad::kEmbassy, true, The({kSons, kRedguards}), 0, 9, kTakesAndBuys},
@@ -79,6 +79,11 @@ std::optional<BattleSide::Who> BattleSide::WhoIs(uint32_t aId) noexcept
     const uint32_t cStep = (aId - kFirstId) / kGear, cSide = (aId - kFirstId) % kGear / kRoles, cNumber = (aId - kFirstId) % kRoles;
     if (aId < kFirstId || cStep > 2 || cSide >= std::size(kSides))
         return std::nullopt;
+    if (cNumber >= 0x60) // healers and the special ones
+    {
+        const uint8_t cIs = cNumber < 0x70 ? kHealer : cNumber & 4 ? kOther : kSpecial;
+        return Who{static_cast<uint8_t>(cSide), static_cast<Role>((cNumber & 3) * 0x10), static_cast<uint8_t>(cIs | (cNumber & kBetter)), static_cast<uint8_t>(cStep ? cStep + 1 : 0)};
+    }
     const Role cRole = static_cast<Role>(std::min<uint32_t>(cNumber & 0x70, kPrisoner));
     return Who{static_cast<uint8_t>(cSide), cRole, static_cast<uint8_t>(cNumber - cRole), static_cast<uint8_t>(cStep ? cStep + 1 : 0)};
 }
@@ -98,11 +103,28 @@ uint8_t BattleSide::EliteOf(uint32_t aRoll) noexcept
     return s_kinds[Mixed(aRoll) % std::size(s_kinds)];
 }
 
+uint8_t BattleSide::KindOf(uint32_t aRoll, const Mix& acMix, float aBetter) noexcept
+{
+    static constexpr Mix kOf{kShield, kSword, kGreatsword, kBow, kMage, kElite, kHealer, kSpecial, kOther};
+    uint32_t all = 0;
+    for (const uint8_t cOne : acMix)
+        all += cOne;
+    if (!all)
+        return KindOf(aRoll, false, aBetter);
+    const uint32_t cRoll = Mixed(aRoll);
+    size_t is = 0;
+    for (uint32_t left = cRoll % all; left >= acMix[is]; ++is)
+        left -= acMix[is];
+    if (kOf[is] == kElite)
+        return EliteOf(aRoll / 7);
+    return static_cast<uint8_t>(kOf[is] | (static_cast<float>(cRoll / 1000 % 100) < aBetter * 100.f ? kBetter : 0));
+}
+
 uint8_t BattleSide::KindOf(uint32_t aRoll, bool aHasMages, float aBetter) noexcept
 {
     aRoll = Mixed(aRoll);
     const uint32_t cRoll = aRoll % 100;
-    const Kind cKind = cRoll < 30 ? kShield : cRoll < 50 ? kSword : cRoll < 70 ? kGreatsword : kBow;
+    const Kind cKind = cRoll < 50 ? kShield : cRoll < 70 ? kGreatsword : kBow;
     const Kind cIs = aHasMages && aRoll / 100 % 3 == 0 ? kMage : cKind;
     return static_cast<float>(aRoll / 300 % 100) < aBetter * 100.f ? static_cast<uint8_t>(cIs | kBetter) : static_cast<uint8_t>(cIs);
 }

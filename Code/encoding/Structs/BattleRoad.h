@@ -38,13 +38,36 @@ struct BattleRoad
         kSeat = kVillages + 9, // the Dragonborn's farm and town, theirs from the start
         kFarms,                // the farms, mills, mines, inn and orc strongholds where people live
         kTowns = kFarms + 27, // the towns of the city mods
-        kPlaces = kTowns + 8,
+        kSettlements = kTowns + 8, // and those that are new on the map
+        kTents = kSettlements + 40, // the camps of those without a city, one each
+        kNewCities = kTents + 9, // Bromjunaar, Valdnhold, Stonecrest and Granite Hill
+        kPlaces = kNewCities + 4,
     };
 
     // Between any two of them, or another way around that has little in common with the usual one, if there is one. From kRounds + the
     // number of one of BattleMuster::All() it's the way out of there and around the place where they gather, wherever it's said to go
     [[nodiscard]] static const BattleRoad* Of(size_t aFrom, size_t aTo, bool aIsAround = false) noexcept;
+    // One road over several places, one after the other: From, those in between, To. None when a piece of it is missing. With nothing in
+    // between it's the usual one, and from a place to itself the one around it
+    [[nodiscard]] static const BattleRoad* Along(size_t aFrom, std::span<const uint8_t> aVia, size_t aTo) noexcept;
+    // The last of the places in between can be a gate of the last place: kInto + its number. The road ends in front of that gate then, and
+    // not where it usually does. Without one there it's the usual one
+    static constexpr uint8_t kInto = 240;
+    [[nodiscard]] static bool HasInto(size_t aPlace, uint8_t aGate) noexcept;
+    // Once around the land of a place, on roads and paths, and back to where it begins: for its patrols. None where nobody has laid one
+    [[nodiscard]] static const BattleRoad* Around(size_t aPlace) noexcept;
+    // On foot from the road up to a lookout place (LookoutPlaces.h), or down again. None where nobody has laid one. Along knows it as
+    // {kSpur, twice its number, and one more: down} between a place and itself
+    static constexpr uint8_t kSpur = 239;
+    [[nodiscard]] static const BattleRoad* Spur(uint32_t aLookout, bool aIsDown) noexcept;
+    struct Watch // where men stand who watch the road from a place towards another
+    {
+        uint8_t Place{}, Past{};
+        BattleGround::Point At;
+    };
+    [[nodiscard]] static std::span<const Watch> Watches(size_t aPlace) noexcept;
     static constexpr size_t kRounds = 128, kMostRounds = 128;
+    static_assert(kPlaces <= kRounds && kRounds + kMostRounds <= 256, "NotifyBattle::Army sends them as one byte");
 
     [[nodiscard]] double GetLength() const noexcept { return m_ways.back(); }
     // Around the gathering place once, 0 on every other road. Behind the way out of the door it goes around twice, so whoever is in the
@@ -62,6 +85,7 @@ struct BattleRoad
     [[nodiscard]] double GetWayTo(size_t aStop) const noexcept { return m_ways[m_stops[aStop]]; }
 
   private:
+    [[nodiscard]] static const BattleRoad* Into(size_t aFrom, size_t aTo, uint8_t aGate) noexcept;
     BattleRoad(std::span<const BattleGround::Point> aPoints, bool aIsBack, double aBetweenStops) noexcept;
 
     std::vector<BattleGround::Point> m_points;

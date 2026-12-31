@@ -201,6 +201,7 @@ void SharedMapService::UpdateOwnSpot() noexcept
     {
         std::scoped_lock _(m_drawLock);
         m_ownMapWorldId = worldId;
+        m_ownSpot = position;
     }
 
     RequestMapUpdate request{};
@@ -211,6 +212,65 @@ void SharedMapService::UpdateOwnSpot() noexcept
     request.Position.y = position.y;
     request.Position.z = position.z;
     m_transport.Send(request);
+}
+
+std::vector<std::pair<NiPoint3, std::string>> SharedMapService::ListFarPlayers() noexcept
+{
+    std::vector<std::pair<NiPoint3, std::string>> all;
+    PlayerCharacter* const pMe = PlayerCharacter::Get();
+    const TESWorldSpace* const cpLand = pMe ? pMe->GetWorldSpace() : nullptr;
+    if (!cpLand)
+        return all; // in a house there's no north to go by
+    std::vector<NiPoint3> loaded;
+    const auto cView = m_world.view<FormIdComponent, PlayerComponent>();
+    for (const auto entity : cView)
+    {
+        if (const Actor* pOther = Cast<Actor>(TESForm::GetById(cView.get<FormIdComponent>(entity).Id)))
+            loaded.push_back(pOther->position);
+    }
+    std::scoped_lock _(m_drawLock);
+    for (const Spot& spot : m_players)
+    {
+        if (spot.IsDragonborn || spot.MapWorldId != m_ownMapWorldId)
+            continue;
+        // A city's own land can lie elsewhere than on the map
+        NiPoint3 at = spot.Position;
+        if (cpLand->formID != m_ownMapWorldId)
+        {
+            at.x += pMe->position.x - m_ownSpot.x;
+            at.y += pMe->position.y - m_ownSpot.y;
+        }
+        if (std::none_of(loaded.begin(), loaded.end(), [&](const NiPoint3& acOne) { return std::hypot(acOne.x - at.x, acOne.y - at.y) < 3000.f; }))
+            all.emplace_back(at, spot.Name);
+    }
+    return all;
+}
+
+namespace
+{
+constexpr uint32_t kSkyrim = 0x3C;
+}
+
+std::optional<NiPoint3> SharedMapService::GetOwnSpot() noexcept
+{
+    std::scoped_lock _(m_drawLock);
+    return m_ownMapWorldId == kSkyrim ? std::optional(m_ownSpot) : std::nullopt;
+}
+
+std::optional<NiPoint3> SharedMapService::FromMap(NiPoint3 aPoint) noexcept
+{
+    PlayerCharacter* const pMe = PlayerCharacter::Get();
+    const TESWorldSpace* const cpLand = pMe ? pMe->GetWorldSpace() : nullptr;
+    if (!cpLand)
+        return std::nullopt;
+    if (cpLand->formID == kSkyrim)
+        return aPoint;
+    std::scoped_lock _(m_drawLock);
+    if (m_ownMapWorldId != kSkyrim)
+        return std::nullopt;
+    aPoint.x += pMe->position.x - m_ownSpot.x;
+    aPoint.y += pMe->position.y - m_ownSpot.y;
+    return aPoint;
 }
 
 void SharedMapService::OnMapUpdate(const NotifyMapUpdate& acMessage) noexcept

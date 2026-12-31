@@ -50,7 +50,11 @@ std::vector<uint32_t> Struggle::Step(const Rules& acRules, std::span<const Force
     {
         const auto cMore = static_cast<uint32_t>(std::clamp((might[best] / std::max(next, 1.) - 1.) * 20., 1., static_cast<double>(std::min(acRules.Hands, acForces[best].Men))));
         const Flagpole::Crowd cCrowd{acForces[best].Side, cMore};
-        aFlags[*cFlag].Stand(acRules.Flags, {&cCrowd, 1}, kStep);
+        Flagpole::Rules rules = acRules.Flags;
+        if (acForces[best].Men < rules.Least && !acForces[best].IsHome)
+            return fell;
+        rules.Least = 1; // cMore is by how many they are more
+        aFlags[*cFlag].Stand(rules, {&cCrowd, 1}, kStep);
     }
     return fell;
 }

@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+#include <Structs/BattleSide.h>
+
 /**
  * @brief What the war costs and who pays for it, nothing else: no armies, no battles, no world. War tells it what happens.
  *
@@ -18,23 +20,24 @@ struct Treasury
     struct Step // of the gear
     {
         double Costs{}, Hours{};
-        double Dearer{1.};   // times as much for a fighter
-        double Strength{1.}; // in a battle that nobody watches. In front of players the armor does that
+        // What a fighter costs and is worth in it stands in WarBalance.h
     };
     struct Rules
     {
         bool IsOn{};
         double PerHead{12.};   // gold a day
         double Least{125.};    // an hour, taxes and what comes from home
-        double Fighter{125.};  // for one of them, with a captain, the best and the mages in it
+        double Fighter{125.};  // for a usual one of all the sides in the first gear. What one of a side costs goes by WarBalance.h
         double Fastest{3.};    // of them in an hour
         double Start{2000.};
+        double Landless{25.}; // usual soldiers a day of the game for whoever has no city, on top of taxes (War::HomeGold)
+        double SmallTimes{4.}; // and its places bring so many times as much
         double Keeps{};        // above that everything goes to the smiths, however patient the ruler is. 0 when that depends on the ruler
         double Asleep{6250.};  // nobody who keeps out of the war saves more than that
         double LootDays{5.};   // of taxes for whoever takes a city, as long as that came together since it was last taken
         double SeatShare{0.5}; // of the war chest, when it's the city it stands in
         double New{0.5}, Taken{0.7}, NewFor{72.}; // who pays in a city that was taken, and for how many hours it's fewer
-        std::array<Step, 4> Steps{{{0., 0., 1., 1.}, {4000., 24., 1.2, 1.15}, {12000., 48., 1.5, 1.35}, {30000., 72., 2., 1.6}}};
+        std::array<Step, 4> Steps{{{0., 0.}, {4000., 24.}, {12000., 48.}, {30000., 72.}}};
     };
     struct Purse
     {
@@ -65,9 +68,10 @@ struct Treasury
 
     // Gold in an hour from that city
     [[nodiscard]] double TaxOf(size_t aCity, bool aIsTaken) const noexcept;
-    // What a fighter costs that side now
-    [[nodiscard]] double PriceOf(uint8_t aSide) const noexcept { return m_rules.Fighter * m_rules.Steps[Of(aSide).Gear].Dearer; }
-    [[nodiscard]] double StrengthOf(uint8_t aSide) const noexcept { return m_rules.IsOn ? m_rules.Steps[Of(aSide).Gear].Strength : 1.; }
+    // What a fighter costs that side now, one of the usual lot
+    [[nodiscard]] double PriceOf(uint8_t aSide) const noexcept;
+    [[nodiscard]] double PriceOf(uint8_t aSide, const BattleSide::Mix& acMix) const noexcept;
+    [[nodiscard]] uint8_t GearOf(uint8_t aSide) const noexcept { return m_rules.IsOn ? Of(aSide).Gear : uint8_t{0}; }
 
     // Time goes by for the cities and the smiths. The step a side has reached with that, for the news
     [[nodiscard]] std::vector<uint8_t> Pass(double aHours) noexcept;

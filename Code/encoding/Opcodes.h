@@ -77,6 +77,16 @@ enum ClientOpcode : unsigned char
     kRequestSpecial,
     kRequestAround,
     kRequestHands,
+    kRequestCut,
+    kRequestShackle,
+    kRequestCaptivity,
+    kRequestExecution,
+    kRequestRuinHit,
+    kRequestSquad,
+    kRequestGate,
+    kRequestBrawl,
+    kRequestTakedown,
+    kRequestSight,
     kClientOpcodeMax
 };
 
@@ -170,5 +180,17 @@ enum ServerOpcode : unsigned char
     kNotifyStep,
     kNotifyAround,
     kNotifyHands,
+    kNotifyCut,
+    kNotifyShackles,
+    kNotifyCaptivity,
+    kNotifyExecution,
+    kNotifyRuins,
+    kNotifySquad,
+    kNotifyGates,
+    kNotifyBrawl,
+    kNotifyTakedown,
+    kNotifySight,
+    kNotifyOutposts,
+    kNotifyShadows,
     kServerOpcodeMax
 };

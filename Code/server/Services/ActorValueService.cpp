@@ -4,6 +4,7 @@
 #include <Messages/RequestHealthChangeBroadcast.h>
 #include <Messages/RequestDeathStateChange.h>
 #include <Services/ActorValueService.h>
+#include <Services/GoreService.h>
 #include <World.h>
 #include <Services/BattleService.h>
 #include <GameServer.h>
@@ -152,6 +153,7 @@ void ActorValueService::OnDeathStateChange(const PacketEvent<RequestDeathStateCh
         }
     }
     characterComponent.SetDead(message.IsDead);
+    m_world.ctx().at<GoreService>().OnDeath(*it, message.IsDead);
     spdlog::debug("Updating death state {:x}:{}", message.Id, message.IsDead);
 
     NotifyDeathStateChange notify;

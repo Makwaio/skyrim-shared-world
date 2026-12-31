@@ -1,4 +1,5 @@
 #include <TiltedOnlinePCH.h>
+#include <Services/ModKeys.h>
 
 #include <TiltedOnlineApp.h>
 
@@ -151,7 +152,7 @@ void TiltedOnlineApp::InstallHooks2()
     TiltedPhoques::Initializer::RunAll();
 
     TiltedPhoques::DInputHook::Install();
-    TiltedPhoques::DInputHook::Get().SetToggleKeys({DIK_F2, DIK_RCONTROL});
+    TiltedPhoques::DInputHook::Get().SetToggleKeys({ModKeys::Button(ModKeys::Code(ModKeys::kChat)), DIK_RCONTROL});
 }
 
 void TiltedOnlineApp::UninstallHooks()

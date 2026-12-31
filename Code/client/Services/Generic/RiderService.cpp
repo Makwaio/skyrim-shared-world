@@ -28,14 +28,18 @@
 #include <Interface/UI.h>
 #include <BSCore/BSTSmartPointer.h>
 #include <PlayerCharacter.h>
+#include <Projectiles/Projectile.h>
 #include <World.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <mutex>
 #include <random>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace
 {
@@ -78,8 +82,14 @@ constexpr float kPassBeside = 120.f, kRideOn = 700.f; // how far beside them the
 constexpr float kSwingEarly = 310.f;                  // at a gallop the blade arrives this much later
 constexpr auto kChargeLasts = 7s;
 constexpr int kChargeFirst = 4000, kChargeEvery = 11000, kChargeMore = 9000; // milliseconds
-constexpr uint32_t kRidersSword = 0x135B8;                                   // every rider carries one
+constexpr size_t kWeaponKind = 0x195; // of a TESObjectWEAP, as in GoreService: 1 sword, 2 dagger, 3 axe, 4 mace
+constexpr float kCrowd = 300.f;        // 31/12: "archers on horseback that can get off and use a sword"
+constexpr int kCrowdMen = 2;           // so many enemies so close
+constexpr auto kCrowdedFor = 3s;
 constexpr float kSpreadWorst = 0.045f, kSpreadBest = 0.012f;       // of a beginner, and from level 40 on, in radians
+// For shots a ridden horse is one tall block with its rider inside. How far beside the middle of the rider a shot may pass, how much there
+// is above the head's bone, and how far before and behind the block's side the rider can be
+constexpr float kBodyWide = 22.f, kHeadWide = 14.f, kSkull = 13.f, kBodyBefore = 60.f, kBodyBehind = 220.f;
 
 std::mutex s_lock;
 std::unordered_set<uint32_t> s_up, s_circling;
@@ -92,12 +102,34 @@ struct Prey
     RiderService::Clock::time_point At{};
 };
 std::unordered_map<uint32_t, Prey> s_preys; // who they shoot at, by rider, under s_lock
+struct Saddle
+{
+    uint32_t RiderHandle{}, HorseId{};
+};
+std::vector<Saddle> s_saddles; // everybody around who rides, but this player. Under s_lock
+std::atomic<bool> s_someRide{};
+struct Shot
+{
+    uint32_t FormId{}, HorseId{}, RiderHandle{};
+};
+std::array<Shot, 64> s_shots; // the latest that met a ridden horse and were meant for the rider, under s_lock
+size_t s_nextShot{};
 
 // 1.7.104: Actor::Dismount, and the one that makes whoever sits, lies or rides get up before a fight
 using TDismount = bool(Actor*);
 using TGetUp = uint64_t(Actor*);
 TDismount* RealDismount = nullptr;
 TGetUp* RealGetUp = nullptr;
+
+// AIProcess::KnockExplosion. A dying horse throws off whoever sat on it last, also when their body has been taken away since. Then the game
+// has no AIProcess to call it on, and crashes
+using TThrow = void(AIProcess*, Actor*, const NiPoint3*, float);
+TThrow* RealThrow = nullptr;
+void HookThrow(AIProcess* apProcess, Actor* apActor, const NiPoint3* apFrom, float aForce)
+{
+    if (apProcess && apActor)
+        RealThrow(apProcess, apActor, apFrom, aForce);
+}
 
 bool HookDismount(Actor* apActor)
 {
@@ -114,15 +146,95 @@ uint64_t HookGetUp(Actor* apActor)
     return RiderService::StaysUp(apActor) ? 0 : RealGetUp(apActor);
 }
 
+// 1.7.104: what a flying thing does with whomever it met, one for each kind
+enum Flying
+{
+    kArrow,
+    kMissile,
+    kStream,
+    kRay,
+    kFlyings
+};
+using TAddImpact = void*(Projectile*, TESObjectREFR*, const NiPoint3*, const NiPoint3*, void*, uint32_t, uint8_t);
+TAddImpact* RealAddImpact[kFlyings]{};
+// What a spell does to them. The game asks this for every kind, true: it flies on
+using TMeets = bool(Projectile*, TESObjectREFR*, const NiPoint3*, const NiPoint3*, uint32_t, uint32_t, bool*);
+TMeets* RealMeets = nullptr;
+// What an arrow does to them
+using TStrikes = void(Projectile*, Actor*);
+TStrikes* RealStrikes = nullptr;
+// Every step of an arrow, a bolt or an aimed spell
+using TFlyOn = void(Projectile*, float);
+TFlyOn* RealFlyOn = nullptr;
+
+bool MeetsRider(const Projectile* apShot, TESObjectREFR* apMet, const NiPoint3& acFrom, Actor*& arRider, NiPoint3& arAt, void*& arBody) noexcept;
+Actor* MeantFor(const Projectile* apShot, Actor* apWhom) noexcept;
+void MeetRiderAhead(Projectile* apShot, float aSeconds) noexcept;
+
+template <Flying Kind> void* HookAddImpact(Projectile* apShot, TESObjectREFR* apMet, const NiPoint3* apAt, const NiPoint3* apBack, void* apBody, uint32_t aPart, uint8_t aFlag)
+{
+    Actor* pRider = nullptr;
+    NiPoint3 at;
+    void* pBody = nullptr;
+    if (s_someRide && apShot && apMet && apAt && apBack && MeetsRider(apShot, apMet, *apAt, pRider, at, pBody))
+        return RealAddImpact[Kind](apShot, pRider, &at, apBack, pBody, 0xFFFFFFFF, aFlag);
+    return RealAddImpact[Kind](apShot, apMet, apAt, apBack, apBody, aPart, aFlag);
+}
+
+bool HookMeets(Projectile* apShot, TESObjectREFR* apMet, const NiPoint3* apAt, const NiPoint3* apSide, uint32_t aLayer, uint32_t aMaterial, bool* apDone)
+{
+    Actor* pRider = nullptr;
+    NiPoint3 at;
+    void* pBody = nullptr;
+    if (s_someRide && apShot && apMet && apAt && MeetsRider(apShot, apMet, *apAt, pRider, at, pBody))
+        return RealMeets(apShot, pRider, &at, apSide, aLayer, aMaterial, apDone);
+    return RealMeets(apShot, apMet, apAt, apSide, aLayer, aMaterial, apDone);
+}
+
+void HookStrikes(Projectile* apShot, Actor* apWhom)
+{
+    RealStrikes(apShot, s_someRide ? MeantFor(apShot, apWhom) : apWhom);
+}
+
+void HookFlyOn(Projectile* apShot, float aSeconds)
+{
+    if (s_someRide && apShot)
+        MeetRiderAhead(apShot, aSeconds);
+    RealFlyOn(apShot, aSeconds);
+}
 TiltedPhoques::Initializer s_riderHooks(
     []()
     {
         POINTER_SKYRIMSE(TDismount, s_dismount, 37906);
         POINTER_SKYRIMSE(TGetUp, s_getUp, 37569);
+        POINTER_SKYRIMSE(TThrow, s_throw, 39895);
+        RealThrow = s_throw.Get();
+        TP_HOOK(&RealThrow, HookThrow);
         RealDismount = s_dismount.Get();
         RealGetUp = s_getUp.Get();
         TP_HOOK(&RealDismount, HookDismount);
         TP_HOOK(&RealGetUp, HookGetUp);
+        POINTER_SKYRIMSE(TAddImpact, s_arrow, 43710);
+        POINTER_SKYRIMSE(TAddImpact, s_missile, 44041);
+        POINTER_SKYRIMSE(TAddImpact, s_stream, 43903);
+        POINTER_SKYRIMSE(TAddImpact, s_ray, 43757);
+        POINTER_SKYRIMSE(TMeets, s_meets, 44205);
+        POINTER_SKYRIMSE(TStrikes, s_strikes, 44218);
+        POINTER_SKYRIMSE(TFlyOn, s_flyOn, 44027);
+        RealAddImpact[kArrow] = s_arrow.Get();
+        RealAddImpact[kMissile] = s_missile.Get();
+        RealAddImpact[kStream] = s_stream.Get();
+        RealAddImpact[kRay] = s_ray.Get();
+        RealMeets = s_meets.Get();
+        RealStrikes = s_strikes.Get();
+        RealFlyOn = s_flyOn.Get();
+        TP_HOOK(&RealAddImpact[kArrow], HookAddImpact<kArrow>);
+        TP_HOOK(&RealAddImpact[kMissile], HookAddImpact<kMissile>);
+        TP_HOOK(&RealAddImpact[kStream], HookAddImpact<kStream>);
+        TP_HOOK(&RealAddImpact[kRay], HookAddImpact<kRay>);
+        TP_HOOK(&RealMeets, HookMeets);
+        TP_HOOK(&RealStrikes, HookStrikes);
+        TP_HOOK(&RealFlyOn, HookFlyOn);
     });
 
 bool IsOnMount(const Actor* apActor) noexcept
@@ -197,6 +309,22 @@ bool TieToHorse(Actor* apRider) noexcept
     return spInteraction->IsTied || (s_tie.Get()(spInteraction.get()) == 0 && spInteraction->IsTied);
 }
 
+// The blade they carry beside the bow
+TESForm* SwordOf(Actor* apActor) noexcept
+{
+    auto* pItems = Cast<TESContainer>(apActor->baseForm);
+    for (uint32_t i = 0; pItems && i < pItems->count; ++i)
+    {
+        TESForm* pForm = pItems->entries[i] ? pItems->entries[i]->form : nullptr;
+        if (!pForm || pForm->formType != FormType::Weapon)
+            continue;
+        const uint8_t cIs = *(reinterpret_cast<const uint8_t*>(pForm) + kWeaponKind);
+        if (cIs >= 1 && cIs <= 4)
+            return pForm;
+    }
+    return nullptr;
+}
+
 bool IsHostileTo(Actor* apActor, Actor* apOther) noexcept
 {
     PAPYRUS_FUNCTION(bool, Actor, IsHostileToActor, Actor*);
@@ -210,6 +338,242 @@ float Flat(const NiPoint3& acA, const NiPoint3& acB) noexcept
 
 
 
+// A blow of this player at somebody who isn't their enemy. In the middle of somebody else's fight it was meant for whoever that is, and it's
+// never meant for a friend
+bool IsMeant(Actor* apRider, Actor* apBy) noexcept
+{
+    PAPYRUS_FUNCTION(bool, Actor, IsPlayerTeammate);
+    PAPYRUS_FUNCTION(int32_t, Actor, GetFactionReaction, Actor*); // 0 none, 1 enemies, 2 allies, 3 friends
+    return apBy == PlayerCharacter::Get() && !apRider->IsInCombat() && !s_pIsPlayerTeammate(apRider) && s_pGetFactionReaction(apRider, apBy) < 2;
+}
+// Who sits on it, and their handle. The player of this game isn't among them
+Actor* RiderOf(const Actor* apHorse, uint32_t& arHandle) noexcept
+{
+    {
+        std::scoped_lock _(s_lock);
+        const auto cIt = std::find_if(s_saddles.begin(), s_saddles.end(), [&](const Saddle& acSaddle) { return acSaddle.HorseId == apHorse->formID; });
+        arHandle = cIt != s_saddles.end() ? cIt->RiderHandle : 0;
+    }
+    Actor* const pRider = arHandle ? Cast<Actor>(TESObjectREFR::GetByHandle(arHandle)) : nullptr;
+    return pRider && IsOnMount(pRider) ? pRider : nullptr;
+}
+
+void LookWhoRides() noexcept
+{
+    using TGetInteraction = bool(TESObjectREFR*, BSTSmartPointer<InSaddle>*);
+    POINTER_SKYRIMSE(TGetInteraction, s_getInteraction, 19649);
+    std::vector<Saddle> saddles;
+    ProcessLists* const pLists = ProcessLists::Get();
+    for (uint32_t i = 0; pLists && i < pLists->highActorHandleArray.length; ++i)
+    {
+        Actor* const pRider = Cast<Actor>(TESObjectREFR::GetByHandle(pLists->highActorHandleArray[i]));
+        if (!pRider || pRider->IsDead() || !IsOnMount(pRider))
+            continue;
+        BSTSmartPointer<InSaddle> spInteraction;
+        if (!s_getInteraction.Get()(pRider, &spInteraction) || !spInteraction)
+            continue;
+        if (const TESObjectREFR* pHorse = TESObjectREFR::GetByHandle(spInteraction->HorseHandle))
+            saddles.push_back({spInteraction->RiderHandle, pHorse->formID});
+    }
+    std::scoped_lock _(s_lock);
+    s_someRide = !saddles.empty();
+    s_saddles = std::move(saddles);
+}
+
+// Whether a straight way goes through somebody's body or head, from the hips up, and where. As far as from aFrom to aTo along it
+enum class Struck
+{
+    kNo,
+    kBody,
+    kHead
+};
+Struck GoesThrough(Actor* apWhom, NiPoint3& arAt, const NiPoint3& acWay, float aFrom, float aTo) noexcept
+{
+    static BSFixedString s_head("NPC Head [Head]"), s_hips("NPC Pelvis [Pelv]");
+    constexpr size_t kPlaceInWorld = 0xA0; // of a node
+    if (!apWhom->GetNiNode())
+        return Struck::kNo;
+    const auto* pHead = reinterpret_cast<const uint8_t*>(apWhom->GetNiNode()->GetByName(s_head));
+    const auto* pHips = reinterpret_cast<const uint8_t*>(apWhom->GetNiNode()->GetByName(s_hips));
+    if (!pHead || !pHips)
+        return Struck::kNo;
+    const NiPoint3 cHead = *reinterpret_cast<const NiPoint3*>(pHead + kPlaceInWorld), cHips = *reinterpret_cast<const NiPoint3*>(pHips + kPlaceInWorld);
+    const float cUpX = cHead.x - cHips.x, cUpY = cHead.y - cHips.y, cUpZ = cHead.z - cHips.z;
+    const float cTall = std::sqrt(cUpX * cUpX + cUpY * cUpY + cUpZ * cUpZ);
+    if (!(cTall > 5.f) || cTall > 120.f)
+        return Struck::kNo;
+
+    constexpr int kSteps = 16;
+    float closest = 1.f, on = 0.f; // of 1, which is the side of the body
+    Struck struck = Struck::kNo;
+    for (int i = 0; i <= kSteps; ++i)
+    {
+        const float cUp = (cTall + kSkull) * i / kSteps, cPart = cUp / cTall;
+        const float cX = cHips.x + cUpX * cPart - arAt.x, cY = cHips.y + cUpY * cPart - arAt.y, cZ = cHips.z + cUpZ * cPart - arAt.z;
+        const float cOn = cX * acWay.x + cY * acWay.y + cZ * acWay.z;
+        if (cOn < aFrom || cOn > aTo)
+            continue;
+        const bool cIsHead = cUp > cTall - 5.f;
+        const float cBeside = std::sqrt(std::max(0.f, cX * cX + cY * cY + cZ * cZ - cOn * cOn)) / (cIsHead ? kHeadWide : kBodyWide);
+        if (cBeside < closest)
+        {
+            closest = cBeside;
+            on = cOn;
+            struck = cIsHead ? Struck::kHead : Struck::kBody;
+        }
+    }
+    if (struck != Struck::kNo)
+    {
+        arAt.x += acWay.x * on;
+        arAt.y += acWay.y * on;
+        arAt.z += acWay.z * on;
+    }
+    return struck;
+}
+const NiPoint3& SpeedOf(const Projectile* apShot) noexcept
+{
+    constexpr size_t kSpeed = 0xF8; // 1.7.104, units a second
+    return *reinterpret_cast<const NiPoint3*>(reinterpret_cast<const uint8_t*>(apShot) + kSpeed);
+}
+
+// The way from one place to another, one unit long. Nothing when they're the same
+bool WayTo(const NiPoint3& acFrom, const NiPoint3& acTo, NiPoint3& arWay) noexcept
+{
+    const float cX = acTo.x - acFrom.x, cY = acTo.y - acFrom.y, cZ = acTo.z - acFrom.z, cFar = std::sqrt(cX * cX + cY * cY + cZ * cZ);
+    if (!(cFar > 1.f))
+        return false;
+    arWay.x = cX / cFar;
+    arWay.y = cY / cFar;
+    arWay.z = cZ / cFar;
+    return true;
+}
+
+// The game's own search for the limb there, it also puts the place on the skin. Havok's body of it, the arrow sticks to that
+void* LimbAt(Actor* apWhom, NiPoint3& arAt, const NiPoint3& acWay) noexcept
+{
+    constexpr size_t kCollision = 0x40; // of a node
+    using TFindLimb = uint8_t*(Actor*, NiPoint3*, const NiPoint3*);
+    POINTER_SKYRIMSE(TFindLimb, s_findLimb, 37632);
+    uint8_t* pStep = s_findLimb.Get()(apWhom, &arAt, &acWay);
+    pStep = pStep ? *reinterpret_cast<uint8_t**>(pStep + kCollision) : nullptr;
+    pStep = pStep ? *reinterpret_cast<uint8_t**>(pStep + 0x20) : nullptr; // the game's own body around Havok's
+    pStep = pStep ? *reinterpret_cast<uint8_t**>(pStep + 0x10) : nullptr;
+    return pStep ? pStep + 0x20 : nullptr;
+}
+
+// Whose shot at somebody in the saddle this is. Nullptr: nobody's that counts. An NPC's shot at a player on a horse stays what it was
+Actor* ShooterAt(const Projectile* apShot, Actor* apRider) noexcept
+{
+    Actor* const pBy = Cast<Actor>(TESObjectREFR::GetByHandle(apShot->hShooter));
+    return pBy && pBy != apRider && (!apRider->GetExtension()->IsPlayer() || pBy->GetExtension()->IsPlayer()) ? pBy : nullptr;
+}
+
+// A shot met a ridden horse. When its way goes on through the rider's body or head it was meant for them (29/12: "without hitting the
+// horse when aiming directly at their body"), otherwise the horse has it
+bool MeetsRider(const Projectile* apShot, TESObjectREFR* apMet, const NiPoint3& acFrom, Actor*& arRider, NiPoint3& arAt, void*& arBody) noexcept
+{
+    Actor* const pHorse = Cast<Actor>(apMet);
+    if (!pHorse || !pHorse->IsMount())
+        return false;
+    uint32_t handle{};
+    Actor* const pRider = RiderOf(pHorse, handle);
+    Actor* const pBy = pRider && !pRider->IsDead() ? ShooterAt(apShot, pRider) : nullptr;
+    // Flames come with the place of whom they met, their own is nearer to the truth
+    const bool cIsPlaceOfHorse = std::abs(acFrom.x - pHorse->position.x) < 0.1f && std::abs(acFrom.y - pHorse->position.y) < 0.1f;
+    arAt = cIsPlaceOfHorse ? apShot->position : acFrom;
+    // Lightning is there at once, it has no speed
+    NiPoint3 way;
+    if (!pBy || (!WayTo({}, SpeedOf(apShot), way) && !WayTo(apShot->position, arAt, way)))
+        return false;
+    const Struck cStruck = GoesThrough(pRider, arAt, way, -kBodyBefore, kBodyBehind);
+    std::unique_lock lock(s_lock);
+    const auto cIt = std::find_if(s_shots.begin(), s_shots.end(), [&](const Shot& acShot) { return acShot.FormId == apShot->formID && acShot.HorseId == pHorse->formID; });
+    const bool cIsKnown = cIt != s_shots.end();
+    if (cStruck == Struck::kNo)
+    {
+        if (cIsKnown)
+            *cIt = {};
+        return false;
+    }
+    (cIsKnown ? *cIt : s_shots[s_nextShot++ % s_shots.size()]) = {apShot->formID, pHorse->formID, handle};
+    lock.unlock();
+    arBody = LimbAt(pRider, arAt, way);
+    arRider = pRider;
+    if (!cIsKnown)
+        spdlog::info("Riders: a shot by {:X} hits the rider {:X} and not the horse, {}", pBy->formID, pRider->formID, cStruck == Struck::kHead ? "head" : "body");
+    return true;
+}
+
+// An arrow's damage goes by whom the game found there, so it asks once more
+Actor* MeantFor(const Projectile* apShot, Actor* apWhom) noexcept
+{
+    if (!apShot || !apWhom || !apWhom->IsMount())
+        return apWhom;
+    uint32_t handle{};
+    {
+        std::scoped_lock _(s_lock);
+        const auto cIt = std::find_if(s_shots.begin(), s_shots.end(), [&](const Shot& acShot) { return acShot.FormId == apShot->formID && acShot.HorseId == apWhom->formID; });
+        handle = cIt != s_shots.end() ? cIt->RiderHandle : 0;
+    }
+    Actor* const pRider = handle ? Cast<Actor>(TESObjectREFR::GetByHandle(handle)) : nullptr;
+    return pRider ? pRider : apWhom;
+}
+
+// Somebody in the saddle has no body of their own for the game: whatever flies above the horse's block goes right through their chest and
+// head. So whoever is on the shot's way in this step is met from here, the way the game itself does it (44204)
+void MeetRiderAhead(Projectile* apShot, float aSeconds) noexcept
+{
+    struct InFlight // 1.7.104: a Projectile
+    {
+        uint8_t Pad0[0xA0];
+        void* FirstMet;
+        void* MoreMet;
+        uint8_t PadB0[0x1D4 - 0xB0];
+        uint32_t Flags;
+        uint8_t Pad1D8[0x1E0 - 0x1D8];
+        uint32_t Result;
+    };
+    static_assert(offsetof(InFlight, Flags) == 0x1D4 && offsetof(InFlight, Result) == 0x1E0);
+    constexpr uint32_t kIsOver = 1 << 22, kBody = 8; // the layer of bodies
+    constexpr size_t kAddImpact = 0xBD;
+
+    const auto* pFlight = reinterpret_cast<const InFlight*>(apShot);
+    const NiPoint3 cSpeed = SpeedOf(apShot);
+    NiPoint3 way;
+    if (pFlight->FirstMet || pFlight->MoreMet || pFlight->Result || (pFlight->Flags & kIsOver) || !(aSeconds > 0.f) || !WayTo({}, cSpeed, way))
+        return;
+    std::vector<Saddle> saddles;
+    {
+        std::scoped_lock _(s_lock);
+        saddles = s_saddles;
+    }
+    const float cFar = std::min(std::sqrt(cSpeed.x * cSpeed.x + cSpeed.y * cSpeed.y + cSpeed.z * cSpeed.z) * aSeconds, 1000.f) + 5.f;
+    for (const Saddle& cSaddle : saddles)
+    {
+        Actor* const pRider = Cast<Actor>(TESObjectREFR::GetByHandle(cSaddle.RiderHandle));
+        if (!pRider || pRider->IsDead() || !IsOnMount(pRider) || Flat(pRider->position, apShot->position) > cFar + 200.f)
+            continue;
+        NiPoint3 at = apShot->position;
+        const Struck cStruck = GoesThrough(pRider, at, way, 0.f, cFar);
+        Actor* const pBy = cStruck != Struck::kNo ? ShooterAt(apShot, pRider) : nullptr;
+        if (!pBy || (!pBy->GetExtension()->IsPlayer() && !IsHostileTo(pRider, pBy)))
+            continue;
+        void* const pBody = LimbAt(pRider, at, way);
+        spdlog::info("Riders: a shot by {:X} hits the rider {:X} above the horse, {}", pBy->formID, pRider->formID, cStruck == Struck::kHead ? "head" : "body");
+        NiPoint3 back;
+        back.x = -cSpeed.x;
+        back.y = -cSpeed.y;
+        back.z = -cSpeed.z;
+        NiPoint3 side;
+        side.x = -way.x;
+        side.y = -way.y;
+        side.z = -way.z;
+        bool isDone = false;
+        if (!RealMeets(apShot, pRider, &at, &side, kBody, 0, &isDone))
+            (*reinterpret_cast<TAddImpact***>(apShot))[kAddImpact](apShot, pRider, &at, &back, pBody, 0xFFFFFFFF, isDone);
+        return;
+    }
+}
 // How far round somebody is: 0 ahead, to the right up to pi, to the left down to -pi
 float SideOf(const Actor* apActor, const NiPoint3& acAt) noexcept
 {
@@ -311,7 +675,7 @@ bool Sees(Actor* apActor, Actor* apOther) noexcept
 } // namespace
 
 // A blow from close by finds the horse: from the ground Skyrim's reach and aim get no further. So whoever swings at the horse of an enemy
-// hits the one who sits on it (29/12: "I can't damage enemies on horseback"). Arrows and spells still hit what they fly into.
+// hits the one who sits on it (29/12: "I can't damage enemies on horseback"). Shots are decided in MeetsRider.
 Actor* RiderService::StruckInstead(Actor* apHorse, void* apHit) noexcept
 {
     struct Blow // 1.7.104: the start of a HitData
@@ -322,30 +686,19 @@ Actor* RiderService::StruckInstead(Actor* apHorse, void* apHit) noexcept
     static_assert(offsetof(Blow, Target) == 0x1C && offsetof(Blow, Source) == 0x20);
 
     Blow* const pBlow = static_cast<Blow*>(apHit);
-    ProcessLists* const pLists = ProcessLists::Get();
-    if (!apHorse || !pBlow || !pLists || !apHorse->IsMount() || pBlow->Source || !pBlow->Aggressor)
+    if (!apHorse || !pBlow || !apHorse->IsMount() || pBlow->Source || !pBlow->Aggressor)
         return nullptr;
     Actor* const pBy = Cast<Actor>(TESObjectREFR::GetByHandle(pBlow->Aggressor));
     if (!pBy)
         return nullptr;
 
-    for (uint32_t i = 0; i < pLists->highActorHandleArray.length; ++i)
-    {
-        Actor* pRider = Cast<Actor>(TESObjectREFR::GetByHandle(pLists->highActorHandleArray[i]));
-        if (!pRider || pRider == pBy || pRider->GetExtension()->IsPlayer() || pRider->IsDead() || !IsOnMount(pRider))
-            continue;
-        using TGetInteraction = bool(TESObjectREFR*, BSTSmartPointer<InSaddle>*);
-        POINTER_SKYRIMSE(TGetInteraction, s_getInteraction, 19649);
-        BSTSmartPointer<InSaddle> spInteraction;
-        if (!s_getInteraction.Get()(pRider, &spInteraction) || !spInteraction || TESObjectREFR::GetByHandle(spInteraction->HorseHandle) != apHorse)
-            continue;
-        if (!IsHostileTo(pRider, pBy))
-            return nullptr;
-        pBlow->Target = spInteraction->RiderHandle;
-        spdlog::info("Riders: a blow by {:X} at the horse {:X} goes to the rider {:X}", pBy->formID, apHorse->formID, pRider->formID);
-        return pRider;
-    }
-    return nullptr;
+    uint32_t handle{};
+    Actor* const pRider = RiderOf(apHorse, handle);
+    if (!pRider || pRider == pBy || pRider->GetExtension()->IsPlayer() || pRider->IsDead() || (!IsHostileTo(pRider, pBy) && !IsMeant(pRider, pBy)))
+        return nullptr;
+    pBlow->Target = handle;
+    spdlog::info("Riders: a blow by {:X} at the horse {:X} goes to the rider {:X}", pBy->formID, apHorse->formID, pRider->formID);
+    return pRider;
 }
 RiderService::RiderService(World& aWorld, entt::dispatcher& aDispatcher, TransportService& aTransport) noexcept
     : m_world(aWorld)
@@ -510,6 +863,12 @@ void RiderService::OnUpdate(const UpdateEvent& acEvent) noexcept
 {
     TurnBodies(static_cast<float>(acEvent.Delta));
     const auto cNow = Clock::now();
+    static Clock::time_point s_nextLook;
+    if (cNow > s_nextLook)
+    {
+        s_nextLook = cNow + 100ms;
+        LookWhoRides();
+    }
     if (cNow < m_nextStep || (m_riders.empty() && m_loose.empty()))
         return;
     m_nextStep = cNow + kStep;
@@ -671,6 +1030,12 @@ const char* RiderService::Ride(Rider& aRider, Actor* apRider, Actor* apHorse, bo
         aRider.LastY = apRider->position.y;
         aRider.MovedAt = aNow;
     }
+    if (aRider.CrowdedSince != Clock::time_point{} && aNow - aRider.CrowdedSince > kCrowdedFor)
+    {
+        if (TESForm* pSword = SwordOf(apRider))
+            EquipManager::Get()->Equip(apRider, pSword, nullptr, 1, DefaultObjectManager::Get().rightEquipSlot, false, true, false, false);
+        return "too many around the horse, on with the sword";
+    }
     if (apRider->IsInCombat() && aNow - aRider.MovedAt > kStands && aNow - aRider.SwungAt > kFoughtLately)
         return "gets nowhere";
     return nullptr;
@@ -770,7 +1135,7 @@ bool RiderService::Charge(Rider& aRider, Actor* apRider, Actor* apTarget, Clock:
         if (aNow < aRider.NextCharge || cAway < kChargeFrom || cAway > kChargeTo || apTarget->actorState.IsBleedingOut() || apRider->actorState.GetAttackState() != 0 ||
             std::abs(apTarget->position.z - apRider->position.z) > 300.f)
             return false;
-        TESForm* pSword = TESForm::GetById(kRidersSword);
+        TESForm* pSword = SwordOf(apRider);
         TESForm* pBow = apRider->GetEquippedWeapon(0);
         if (!pBow || pBow == pSword)
             pBow = apRider->GetEquippedWeapon(1);
@@ -861,10 +1226,12 @@ void RiderService::Fight(Rider& aRider, Actor* apRider, Clock::time_point aNow) 
     const bool cLooks = cWay == Way::kHunt && !aRider.IsCharging && aNow >= aRider.NextHunt;
     const Actor* pTarget = cWay == Way::kFight && cIsFighting ? apRider->GetCombatTarget() : nullptr;
     const float cHeight = aRider.IsCharging ? kHeight + 90.f : kHeight; // from the saddle, on uneven ground
+    int crowd = 0;
     ForEachNear([&](Actor* apOther) {
         if (apOther == apRider || apOther->formID == aRider.HorseId || apOther->IsMount() || apOther->IsDead())
             return;
         const float cAway = Flat(apOther->position, apRider->position), cAbove = std::abs(apOther->position.z - apRider->position.z);
+        crowd += cAway < kCrowd && cAbove < kCrowd && crowd < kCrowdMen && IsHostileTo(apRider, apOther);
         if (cAway >= (cLooks ? prey : beside) || cAbove > (cAway < kReach ? cHeight : 500.f) || !((cCircles && apOther->formID == aRider.PreyId) || IsHostileTo(apRider, apOther)))
             return;
         if (cLooks && !apOther->actorState.IsBleedingOut()) // some can't die, no arrow helps there
@@ -879,6 +1246,10 @@ void RiderService::Fight(Rider& aRider, Actor* apRider, Clock::time_point aNow) 
         }
     });
 
+    if (crowd < kCrowdMen || aRider.IsCharging)
+        aRider.CrowdedSince = {};
+    else if (aRider.CrowdedSince == Clock::time_point{})
+        aRider.CrowdedSince = aNow;
     if (cLooks)
     {
         aRider.NextHunt = aNow + 2s;

@@ -6,8 +6,15 @@
 #include <array>
 #include <map>
 
+uint32_t RoadsFingerprint() noexcept; // BattleRoad.cpp
+#ifdef NEIGHBORS_ANEW
+extern uint32_t s_madeFrom;
+#endif
+
 namespace
 {
+#include "Neighbors.inl" // kMadeFrom, kNextTo: made beforehand, looking all the roads up takes many seconds
+
 constexpr uint32_t kCityWorth = 100, kVillageWorth = 25, kCampWorth = 30;
 
 std::vector<Settlement> Make() noexcept
@@ -36,6 +43,8 @@ std::vector<Settlement> Make() noexcept
             one.pShelter = &ground.Shelter;
             one.Folk = ground.Folk;
         }
+        else if (BattleGround::Has(place) && !BattleGround::Of(place).People.empty())
+            one.pShelter = &BattleGround::Of(place).Refuge();
     }
     return places;
 }
@@ -91,6 +100,22 @@ const std::vector<size_t>& Settlement::NeighborsOf(size_t aPlace) noexcept
 {
     static const auto s_neighbors = [] {
         std::array<std::vector<size_t>, BattleRoad::kPlaces> all;
+        uint32_t made = RoadsFingerprint();
+        for (const Settlement& one : All())
+        {
+            for (const int64_t cValue : {static_cast<int64_t>(one.Place), static_cast<int64_t>(one.Middle.X), static_cast<int64_t>(one.Middle.Y)})
+                made = (made ^ static_cast<uint32_t>(cValue)) * 16777619u;
+        }
+#ifdef NEIGHBORS_ANEW
+        s_madeFrom = made;
+#else
+        if (made == kMadeFrom)
+        {
+            for (size_t i = 0; i + 1 < std::size(kNextTo); i += 2)
+                all[kNextTo[i]].push_back(kNextTo[i + 1]);
+            return all;
+        }
+#endif
         const auto cLink = [&](size_t aOne, size_t aOther) {
             if (std::find(all[aOne].begin(), all[aOne].end(), aOther) == all[aOne].end())
                 all[aOne].push_back(aOther);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Events/PacketEvent.h>
+#include <Events/JailedEvent.h>
 #include <Messages/NotifyDragonborn.h>
 #include <Messages/NotifyHome.h>
 #include <Services/NpcWires.h>
@@ -101,6 +102,8 @@ struct DragonbornService
     // Hand in hand: acWho goes along with acWhom. "-" is he, "@name" a player, anybody else goes by their key. Both empty: he lets go
     void HoldHands(const std::string& acWho, const std::string& acWhom) noexcept;
     [[nodiscard]] std::optional<entt::entity> BodyOf(const std::string& acKey) const noexcept;
+    std::map<uint32_t, std::string> m_ledOff; // NPCs a guard walks to jail for the helper: server id, key
+    void OnJailed(const JailedEvent& acEvent) noexcept;
     void Deliver(const Letter& acLetter) noexcept;
     void SendLetter(const Player* apPlayer, const Letter& acLetter, bool aIsNew) const noexcept;
     void Shelve(const Book& acBook) noexcept;
@@ -186,4 +189,5 @@ struct DragonbornService
     std::chrono::steady_clock::time_point m_nextCount{};
     entt::scoped_connection m_itemConnection;
     entt::scoped_connection m_lockConnection;
+    entt::scoped_connection m_jailedConnection;
 };

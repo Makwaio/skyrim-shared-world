@@ -7,7 +7,7 @@ bool ServerSettings::operator==(const ServerSettings& acRhs) const noexcept
 {
     return Difficulty == acRhs.Difficulty && GreetingsEnabled == acRhs.GreetingsEnabled && PvpEnabled == acRhs.PvpEnabled && SyncPlayerHomes == acRhs.SyncPlayerHomes && DeathSystemEnabled == acRhs.DeathSystemEnabled && AutoPartyJoin == acRhs.AutoPartyJoin && ConsoleCommandsAllowed == acRhs.ConsoleCommandsAllowed &&
            GoldDropMultiplier == acRhs.GoldDropMultiplier && DodgeEnabled == acRhs.DodgeEnabled && QuickCastEnabled == acRhs.QuickCastEnabled && NpcDodgeEnabled == acRhs.NpcDodgeEnabled && NpcJumpAttackEnabled == acRhs.NpcJumpAttackEnabled && NpcArmsByDistanceEnabled == acRhs.NpcArmsByDistanceEnabled && DoubleJumpEnabled == acRhs.DoubleJumpEnabled && TerritoryMapEnabled == acRhs.TerritoryMapEnabled &&
-           DamageDealtPercent == acRhs.DamageDealtPercent && DamageTakenPercent == acRhs.DamageTakenPercent && MovingCharacters == acRhs.MovingCharacters && SpecialEnergyPerMinute == acRhs.SpecialEnergyPerMinute && EnemyNoticeTimes == acRhs.EnemyNoticeTimes && EnemyHealPercent == acRhs.EnemyHealPercent;
+           DamageDealtPercent == acRhs.DamageDealtPercent && DamageTakenPercent == acRhs.DamageTakenPercent && MovingCharacters == acRhs.MovingCharacters && SpecialEnergyPerMinute == acRhs.SpecialEnergyPerMinute && GoreEnabled == acRhs.GoreEnabled && EnemyNoticeTimes == acRhs.EnemyNoticeTimes && EnemyHealPercent == acRhs.EnemyHealPercent;
 }
 
 bool ServerSettings::operator!=(const ServerSettings& acRhs) const noexcept
@@ -37,6 +37,7 @@ void ServerSettings::Serialize(TiltedPhoques::Buffer::Writer& aWriter) const noe
     Serialization::WriteVarInt(aWriter, DamageTakenPercent);
     Serialization::WriteVarInt(aWriter, MovingCharacters);
     Serialization::WriteVarInt(aWriter, SpecialEnergyPerMinute);
+    Serialization::WriteBool(aWriter, GoreEnabled);
     Serialization::WriteVarInt(aWriter, EnemyNoticeTimes);
     Serialization::WriteVarInt(aWriter, EnemyHealPercent);
 }
@@ -63,6 +64,7 @@ void ServerSettings::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcep
     DamageTakenPercent = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
     MovingCharacters = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
     SpecialEnergyPerMinute = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
+    GoreEnabled = Serialization::ReadBool(aReader);
     EnemyNoticeTimes = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
     EnemyHealPercent = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
 }

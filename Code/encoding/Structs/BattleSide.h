@@ -1,9 +1,11 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 
 /**
@@ -18,7 +20,7 @@ struct BattleSide
     enum Kind : uint8_t
     {
         kShield, // and a sword
-        kSword,
+        kSword, // since 64 the archer on a horse, he has a bow and a sword
         kGreatsword,
         kBow,
         kMage,
@@ -26,8 +28,14 @@ struct BattleSide
         kElite,
         kEliteBow,
         kBetter = 8,
-        kLord = kEliteBow | kBetter, // a vampire lord, one goes with every army of theirs
+        kLord = kEliteBow | kBetter, // a vampire lord, one goes with every army of theirs. Of any other side their leader in person
+        // These have numbers of their own in the plugin, see WarBalance.h
+        kHealer = 0x10,
+        kSpecial = 0x11, // the two that only this side has
+        kOther = 0x12,
     };
+    // How many of each: shield, archer on a horse, greatsword, bow, mage, elite, healer and the two special ones of the side. All 0: as it comes
+    using Mix = std::array<uint8_t, 9>;
     static constexpr uint32_t kPlatoon = 20; // and so many have one who commands them, he counts among them
     static constexpr uint32_t kBattalion = 50, kElites = 5; // and so many of the best in each
     // Who of them it is in TogetherBattles.esp: they look the same, but the game has to know whose enemies they are
@@ -70,6 +78,14 @@ struct BattleSide
 
     // The numbers are saved with the world and sent to the games, new ones go to the end. The first four are NotifyBattle::Enemies
     [[nodiscard]] static std::span<const BattleSide> All() noexcept;
+    // "the Imperials", but "Whiterun's men": whose name says who they are needs no article
+    static std::string TheMen(size_t aSide, bool aIsStart = false)
+    {
+        const std::string cMen = All()[aSide].cpMen;
+        if (cMen.starts_with("the ") || cMen.starts_with("Whiterun's"))
+            return aIsStart && cMen[0] == 't' ? "T" + cMen.substr(1) : cMen;
+        return (aIsStart ? "The " : "the ") + cMen;
+    }
     // By its key, any case. All().size() when there's no such side
     [[nodiscard]] static size_t Find(std::string_view aKey) noexcept;
 
@@ -77,6 +93,11 @@ struct BattleSide
     // it's the better armor that makes the difference, after that all of them wear something else
     [[nodiscard]] static constexpr uint32_t IdOf(size_t aSide, Role aRole, uint8_t aKind = kShield, uint8_t aGear = 0) noexcept
     {
+        if (aKind & kHealer)
+        {
+            const uint32_t cOne = aKind & 7 ? 0x70u + ((aKind & 7u) - 1u) * 4u : 0x60u;
+            return kFirstId + static_cast<uint32_t>(aSide) * kRoles + cOne + aRole / 0x10u + (aGear < 2 ? aKind & kBetter : (aGear < 3 ? 1u : 2u) * kGear);
+        }
         const uint32_t cId = kFirstId + static_cast<uint32_t>(aSide) * kRoles + aRole;
         if (aGear < 2 || aRole >= kRuler || aKind == kLord)
             return cId + aKind;
@@ -95,6 +116,8 @@ struct BattleSide
     // Any number makes a soldier of it, the same one always the same: three of ten with a sword and a shield or with a bow, two with
     // a sword or a big one, and that part of them in the better armor. A third of those who know magic use nothing else
     [[nodiscard]] static uint8_t KindOf(uint32_t aRoll, bool aHasMages, float aBetter = 0.5f) noexcept;
+    // The same, of what their leader had trained
+    [[nodiscard]] static uint8_t KindOf(uint32_t aRoll, const Mix& acMix, float aBetter = 0.5f) noexcept;
     // One of the best
     [[nodiscard]] static uint8_t EliteOf(uint32_t aRoll) noexcept;
     [[nodiscard]] static constexpr bool IsCaptain(uint8_t aKind) noexcept { return (aKind & ~kBetter) == kCaptain; }

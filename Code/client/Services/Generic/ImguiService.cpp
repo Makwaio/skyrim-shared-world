@@ -1,6 +1,7 @@
 #include <TiltedOnlinePCH.h>
 
 #include <Services/BattleBoard.h>
+#include <Services/SquadWheel.h>
 #include <Services/ImguiService.h>
 #include <Systems/RenderSystemD3D11.h>
 #include <d3d11.h>
@@ -42,6 +43,7 @@ void ImguiService::Create(RenderSystemD3D11* apRenderSystem, HWND aHwnd)
     RECT window{};
     GetClientRect(aHwnd, &window);
     BattleBoard::AddFonts(*pFonts, static_cast<float>(window.bottom - window.top));
+    SquadWheel::AddFonts(*pFonts, static_cast<float>(window.bottom - window.top));
 }
 
 void ImguiService::Render() const

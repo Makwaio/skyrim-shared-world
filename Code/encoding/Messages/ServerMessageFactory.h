@@ -58,6 +58,8 @@
 #include <Messages/NotifyStep.h>
 #include <Messages/NotifyBattle.h>
 #include <Messages/NotifyAround.h>
+#include <Messages/NotifyBrawl.h>
+#include <Messages/NotifyTakedown.h>
 #include <Messages/NotifyPlayerDialogue.h>
 #include <Messages/NotifyActorTeleport.h>
 #include <Messages/NotifyPlayerLeft.h>
@@ -89,8 +91,18 @@
 #include <Messages/NotifyModPackChunk.h>
 #include <Messages/NotifyModEffect.h>
 #include <Messages/NotifyDodge.h>
+#include <Messages/NotifyGates.h>
+#include <Messages/NotifyRuins.h>
+#include <Messages/NotifyShackles.h>
+#include <Messages/NotifyCaptivity.h>
 #include <Messages/NotifySpecial.h>
 #include <Messages/NotifyHands.h>
+#include <Messages/NotifySquad.h>
+#include <Messages/NotifySight.h>
+#include <Messages/NotifyOutposts.h>
+#include <Messages/NotifyShadows.h>
+#include <Messages/NotifyCut.h>
+#include <Messages/NotifyExecution.h>
 #include <Messages/NotifyWorldAreas.h>
 
 using TiltedPhoques::UniquePtr;
@@ -106,7 +118,7 @@ struct ServerMessageFactory
             NotifyActorValueChanges, NotifyPartyJoined, NotifyPartyLeft, NotifyActorMaxValueChanges, NotifyHealthChangeBroadcast, NotifyActivate, NotifyLockChange, AssignObjectsResponse, NotifyDeathStateChange, NotifyOwnershipTransfer, NotifyObjectInventoryChanges, NotifySpellCast,
             NotifyProjectileLaunch, NotifyInterruptCast, NotifyAddTarget, NotifyScriptAnimation, NotifyDrawWeapon, NotifyMount, NotifyNewPackage, NotifyRespawn, NotifySyncExperience, NotifyEquipmentChanges, NotifyChatMessageBroadcast, TeleportCommandResponse, NotifyPlayerRespawn, NotifyDialogue,
             NotifySubtitle, NotifyPlayerDialogue, NotifyActorTeleport, NotifyPlayerLeft, NotifyPlayerJoined, NotifyDialogue, NotifySubtitle, NotifyPlayerDialogue, NotifyPlayerLevel, NotifyPlayerCellChanged, NotifyTeleport, NotifyPlayerHealthUpdate, NotifySettingsChange,
-            NotifyWeatherChange, NotifySetWaypoint, NotifyRemoveWaypoint, NotifySetTimeResult, NotifyRemoveSpell, NotifyActionEvents, NotifyTimeSkip, NotifyWorldChunk, NotifyWorldSaveRequest, NotifyCharacterData, NotifyAccountStatus, NotifyQuestRewards, NotifyMapUpdate, NotifySpawnEnemies, NotifyActorsKilled, NotifyTradeItem, NotifyWorldMarks, NotifyWorldDrops, NotifyQuestState, NotifyUpdateChunk, NotifyWorldAreas, NotifyModPackChunk, NotifyModEffect, NotifyDodge, NotifySpecial, NotifyHands, NotifyNpcTalk, NotifyVoiceText, NotifyNpcVoice, NotifyNpcsAway, NotifyJoint, NotifyDragonborn, NotifyLetter, NotifyHome, NotifyStep, NotifyBlessing, NotifyBattle, NotifyAround>;
+            NotifyWeatherChange, NotifySetWaypoint, NotifyRemoveWaypoint, NotifySetTimeResult, NotifyRemoveSpell, NotifyActionEvents, NotifyTimeSkip, NotifyWorldChunk, NotifyWorldSaveRequest, NotifyCharacterData, NotifyAccountStatus, NotifyQuestRewards, NotifyMapUpdate, NotifySpawnEnemies, NotifyActorsKilled, NotifyTradeItem, NotifyWorldMarks, NotifyWorldDrops, NotifyQuestState, NotifyUpdateChunk, NotifyWorldAreas, NotifyModPackChunk, NotifyModEffect, NotifyDodge, NotifyGates, NotifyRuins, NotifyShackles, NotifyCaptivity, NotifySpecial, NotifyCut, NotifyExecution, NotifyHands, NotifyNpcTalk, NotifyVoiceText, NotifyNpcVoice, NotifyNpcsAway, NotifyJoint, NotifyDragonborn, NotifyLetter, NotifyHome, NotifyStep, NotifyBlessing, NotifyBattle, NotifyAround, NotifyBrawl, NotifyTakedown, NotifySight, NotifyOutposts, NotifyShadows, NotifySquad>;
 
         return s_visitor(std::forward<T>(func));
     }

@@ -14,6 +14,7 @@
 
 #include <World.h>
 #include <PlayerCharacter.h>
+#include <Services/BrawlService.h>
 #include <Services/CombatMovesService.h>
 #include <Services/SpecialAttackService.h>
 
@@ -30,7 +31,9 @@ uint8_t TP_MAKE_THISCALL(HookPerformAction, ActorMediator, TESActionData* apActi
 
     if (!pExtension->IsRemote() || g_forceAnimation)
     {
-        if (!g_forceAnimation && apAction->action && SpecialAttackService::IsStiff(static_cast<Actor*>(pActor), apAction->action->formID))
+        if (!g_forceAnimation && apAction->action && (SpecialAttackService::IsStiff(static_cast<Actor*>(pActor), apAction->action->formID) || BrawlService::IsStiff(static_cast<Actor*>(pActor), apAction->action->formID)))
+            return 0;
+        if (!g_forceAnimation && apAction->action && CombatMovesService::IsTurning(static_cast<Actor*>(pActor), apAction->action->formID))
             return 0;
         auto blow = CombatMovesService::Blow::kUsual;
         if (!g_forceAnimation && apAction->action && pActor == PlayerCharacter::Get())

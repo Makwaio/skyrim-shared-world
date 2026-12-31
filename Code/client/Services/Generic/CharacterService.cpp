@@ -3,14 +3,17 @@
 #include "Forms/TESWorldSpace.h"
 #include "Services/PapyrusService.h"
 #include <Services/BattleService.h>
+#include <Services/ShackleService.h>
 #include <Services/WorldActorsService.h>
 #include <Services/PartyService.h>
 
 #include <Services/CharacterService.h>
+#include <Services/FeetGuard.h>
 #include <Services/InventoryService.h>
 #include <Services/QuestService.h>
 #include <Services/RiderService.h>
 #include <Services/SpecialAttackService.h>
+#include <Services/BrawlService.h>
 #include <Services/SharedCharacter.h>
 #include <Games/Skyrim/SharedDeath.h>
 #include <Services/TransportService.h>
@@ -325,6 +328,7 @@ struct Release
     std::chrono::steady_clock::time_point At{};
 };
 static std::unordered_map<uint32_t, Release> s_releases; // By form id
+static std::set<uint32_t> s_hadAtDrop; // By form id: in this game when the connection went, and ever since
 constexpr auto kStaysOurs = std::chrono::milliseconds(1500);
 
 // Somebody who was in bed when their place loaded, and is then put where the server has them, keeps the sleeping pose at
@@ -386,7 +390,7 @@ static void ProcessStuckSleepers() noexcept
             continue;
         }
         const float cHeight = *reinterpret_cast<const float*>(pHead + kWorldHeight) - *reinterpret_cast<const float*>(pHips + kWorldHeight);
-        const bool cLies = std::abs(cHeight) < 18.f;
+        const bool cLies = std::abs(cHeight) < 18.f && !BrawlService::IsInHands(pActor);
         if (cLies && !seen.IsLogged)
         {
             seen.IsLogged = true;
@@ -412,6 +416,24 @@ static void ProcessStuckSleepers() noexcept
         const bool cStands = pActor->SendAnimationEvent(&stand);
         spdlog::info("Actor {:X} is up but still lies there like in bed, getting it on its feet ({}): {} {}, hips {:.0f} up, moved {:.0f}", cFormId, seen.Tries, cLeaves, cStands, cHips, cMoved);
     }
+}
+
+static std::unordered_set<uint32_t> s_takenAway; // By server id: bodies this game has cleared away, others may still show them
+static std::unordered_set<uint32_t> s_clearedBodies; // The same by form id, for as long as the game runs: asked to show one again it says no
+
+// This game has cleared somebody away for good: Skyrim does it by itself with bodies when many lie around, the battles with soldiers, the
+// riders with horses. Not when only their place isn't loaded any more, and not while a body is being carried somewhere.
+static bool IsTakenAway(const uint32_t aFormId, const bool aWasDead) noexcept
+{
+    if (SharedCharacter::IsLoadingScreenUp())
+        return false;
+    const Actor* pActor = Cast<Actor>(TESForm::GetById(aFormId));
+    if (aFormId >= 0xFF000000)
+        return !pActor || pActor->IsDeleted() || pActor->IsDisabled();
+    if (!pActor || !pActor->IsDisabled() || !(aWasDead || pActor->IsDead()))
+        return false;
+    const TESObjectCELL* pCell = pActor->GetParentCellEx();
+    return pCell && pCell->IsAttached() && !World::Get().ctx().at<WorldActorsService>().IsLaying(aFormId);
 }
 
 void CharacterService::DeleteRemoteEntityComponents(entt::entity aEntity) const noexcept
@@ -623,6 +645,7 @@ void CharacterService::OnActorRemoved(const ActorRemovedEvent& acEvent) noexcept
         pActor->GetExtension()->Reconciliation = ActorExtension::ReconciliationStage::None;
 
     m_pendingLeveledConforms.erase(acEvent.FormId);
+    s_hadAtDrop.erase(acEvent.FormId);
 
     auto view = m_world.view<FormIdComponent>();
     const auto entityIt = std::find_if(view.begin(), view.end(), [view, formId = acEvent.FormId](auto aEntity) { return view.get<FormIdComponent>(aEntity).Id == formId; });
@@ -641,6 +664,19 @@ void CharacterService::OnActorRemoved(const ActorRemovedEvent& acEvent) noexcept
     if (auto* pActor = Cast<Actor>(TESForm::GetById(acEvent.FormId)); pActor && pActor->IsTemporary() && pActor->unk10 == 0xFFFF && !m_world.all_of<RemoteComponent>(cId) && !pActor->GetExtension()->IsPlayer())
         World::Get().GetRunner().Queue([formId = acEvent.FormId]() { CharacterService::DeleteTempActor(formId); });
 
+    // Another game runs this body. Without a word the server would send it again, and it would stand there for a moment
+    if (const auto* pRemote = m_world.try_get<RemoteComponent>(cId); pRemote && pRemote->IsDead && m_transport.IsOnline() && IsTakenAway(formIdComponent.Id, true))
+    {
+        s_takenAway.insert(pRemote->Id);
+        if (formIdComponent.Id < 0xFF000000)
+            s_clearedBodies.insert(formIdComponent.Id);
+        RequestOwnershipTransfer request{};
+        request.ServerId = pRemote->Id;
+        request.OwnershipEpoch = pRemote->OwnershipEpoch;
+        request.Reason = OwnershipReleaseReason::TakenAway;
+        m_transport.Send(request);
+        spdlog::info("Body {:X} is cleared away here, server id: {:X}", formIdComponent.Id, pRemote->Id);
+    }
     CancelServerAssignment(*entityIt, formIdComponent.Id);
 
     m_world.remove<EarlyAnimationBufferComponent>(cId);
@@ -712,6 +748,7 @@ void CharacterService::OnUpdate(const UpdateEvent& acUpdateEvent) noexcept
     RunLocalUpdates();
     RunFactionsUpdates();
     RunRemoteUpdates();
+    FeetGuard::Update();
     RunExperienceUpdates();
     ProcessLeveledConforms();
     ProcessNewlyOwned();
@@ -770,6 +807,14 @@ void CharacterService::OnConnected(const ConnectedEvent& acConnectedEvent) const
 
 void CharacterService::OnDisconnected(const DisconnectedEvent& acDisconnectedEvent) const noexcept
 {
+    // A game that stays open while the server starts again knows better where its people are than the server's notes from before
+    s_hadAtDrop.clear();
+    for (const auto view = m_world.view<FormIdComponent>(); const auto entity : view)
+    {
+        if (m_world.any_of<LocalComponent, RemoteComponent>(entity))
+            s_hadAtDrop.insert(view.get<FormIdComponent>(entity).Id);
+    }
+
     auto remoteView = m_world.view<FormIdComponent, RemoteComponent>();
     for (auto entity : remoteView)
     {
@@ -804,6 +849,7 @@ void CharacterService::OnDisconnected(const DisconnectedEvent& acDisconnectedEve
     m_newlyOwned.clear();
     s_sharedPoses.clear();
     s_releases.clear();
+    s_takenAway.clear();
     m_deadThere.clear();
     m_missingSpawns.clear();
     m_standIns.clear();
@@ -962,7 +1008,11 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
             pActor->GetExtension()->SetRemote(true);
             ReconcileActorData(cEntity, pActor, acMessage.OwnershipEpoch, actorData, true, true);
             ApplyLeveledNpcPick(pActor, acMessage.LeveledNpcPickId);
-            PlaceLikeServer(pActor, acMessage.WorldSpaceId, acMessage.CellId, acMessage.Position);
+            // Who was here all the while the connection was gone is where this game has them, the server's note is older (Gerdur, 29/12 13:47)
+            if (s_hadAtDrop.erase(pActor->formID) && pActor->GetNiNode())
+                spdlog::info("Actor {:X} stays where it is, this game had it while the connection was gone", pActor->formID);
+            else
+                PlaceLikeServer(pActor, acMessage.WorldSpaceId, acMessage.CellId, acMessage.Position);
         }
 
         auto& localAnimationComponent = m_world.emplace_or_replace<LocalAnimationComponent>(cEntity);
@@ -1151,6 +1201,23 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
             return;
         }
 
+        // A body this game has cleared away stays away: shown again it would stand there dead for a moment (Dawnstar, 29/12)
+        if (s_clearedBodies.contains(cActorId))
+        {
+            if (acMessage.IsDead && pActor->IsDead() && pActor->IsDisabled())
+            {
+                s_takenAway.insert(acMessage.ServerId);
+                RequestOwnershipTransfer request{};
+                request.ServerId = acMessage.ServerId;
+                request.OwnershipEpoch = acMessage.OwnershipEpoch;
+                request.Reason = OwnershipReleaseReason::TakenAway;
+                m_transport.Send(request);
+                spdlog::info("Body {:X} stays cleared away here, server id: {:X}", cActorId, acMessage.ServerId);
+                return;
+            }
+            s_clearedBodies.erase(cActorId); // alive again, or the game shows it by itself
+        }
+
         const auto view = m_world.view<FormIdComponent>();
         const auto itor = std::find_if(std::begin(view), std::end(view), [cActorId, view](entt::entity entity) { return view.get<FormIdComponent>(entity).Id == cActorId; });
 
@@ -1166,6 +1233,7 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
         return;
     }
 
+    s_takenAway.erase(acMessage.ServerId);
     spdlog::info("CharacterSpawnRequest, server id: {:X}, form id: {:X}, dead: {}", acMessage.ServerId, pActor->formID, acMessage.IsDead);
     m_deadThere[pActor->formID] = acMessage.IsDead;
 
@@ -1491,7 +1559,7 @@ void CharacterService::OnReferencesMoveRequest(const ServerReferencesMoveRequest
         {
             const auto cEntity = Utils::FindEntityByServerId(serverId);
             const bool cIsKnown = (cEntity && m_world.any_of<LocalComponent, RemoteComponent>(*cEntity)) || m_missingSpawns.find(serverId) != m_missingSpawns.end();
-            if (!cIsKnown && IsMissing(serverId))
+            if (!cIsKnown && !s_takenAway.contains(serverId) && IsMissing(serverId))
             {
                 RequestOwnershipClaim request{};
                 request.ServerId = serverId; // without an epoch it's a question
@@ -1727,6 +1795,7 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
 void CharacterService::OnRemoveCharacter(const NotifyRemoveCharacter& acMessage) const noexcept
 {
     m_missingSpawns.erase(acMessage.ServerId);
+    s_takenAway.erase(acMessage.ServerId);
     const auto entity = Utils::FindEntityByServerId(acMessage.ServerId);
     if (!entity || !m_world.any_of<LocalComponent, RemoteComponent>(*entity))
         return;
@@ -1743,6 +1812,25 @@ void CharacterService::OnRemoveCharacter(const NotifyRemoveCharacter& acMessage)
             pActor = pBody;
     }
 
+    // The body goes for everybody. Asked for again it would be handed around forever
+    if (acMessage.IsTakenAway)
+    {
+        spdlog::info("Server id {:X} is taken away for everybody, form id: {:X}", acMessage.ServerId, pActor ? pActor->formID : 0);
+        if (m_world.all_of<LocalComponent>(cEntity))
+            m_world.remove<LocalAnimationComponent, LocalComponent>(cEntity);
+        else
+            DeleteRemoteEntityComponents(cEntity);
+        if (pActor && pActor->IsTemporary())
+            CharacterService::DeleteTempActor(pActor->formID);
+        else if (pActor)
+        {
+            pActor->GetExtension()->SetRemote(false);
+            if (pActor->IsDead() && !pActor->IsDisabled())
+                pActor->Disable();
+        }
+        return;
+    }
+
     if (m_world.all_of<LocalComponent>(cEntity))
     {
         // The server only drops an actor once nobody accepts it, so we can still be holding it as local when our assignment
@@ -1750,7 +1838,7 @@ void CharacterService::OnRemoveCharacter(const NotifyRemoveCharacter& acMessage)
         // A soldier the server doesn't need any more is really gone. Asked for again they'd be there twice, once here and once
         // wherever the army is by then. One this game took over from another has no tag here (232 stood around Whiterun when the
         // battle knew of 25, 29/12, 06:05).
-        const bool cIsSoldier = pActor && pActor->IsTemporary() && (NotifySpawnEnemies::IsOurs(m_world.ctx().at<WorldActorsService>().GetSpawnTag(pActor->formID)) || m_world.ctx().at<BattleService>().IsFromWar(pActor));
+        const bool cIsSoldier = pActor && pActor->IsTemporary() && (m_world.ctx().at<WorldActorsService>().GetSpawnTag(pActor->formID).ModId == NotifySpawnEnemies::kPartnerTag || m_world.ctx().at<WorldActorsService>().GetSpawnTag(pActor->formID).ModId == NotifySpawnEnemies::kCartTag || m_world.ctx().at<WorldActorsService>().GetSpawnTag(pActor->formID).ModId == NotifySpawnEnemies::kThiefTag || ShackleService::IsSeated(pActor) || NotifySpawnEnemies::IsOurs(m_world.ctx().at<WorldActorsService>().GetSpawnTag(pActor->formID)) || m_world.ctx().at<BattleService>().IsFromWar(pActor));
         if (!cIsSoldier)
             spdlog::warn("Server removed actor {:X} while it is still owned locally", acMessage.ServerId);
         m_world.remove<LocalAnimationComponent, LocalComponent>(cEntity);
@@ -2590,7 +2678,14 @@ void CharacterService::CancelServerAssignment(const entt::entity aEntity, const 
         RequestOwnershipTransfer request{};
         request.ServerId = localComponent.Id;
         request.OwnershipEpoch = localComponent.OwnershipEpoch;
-        request.Reason = OwnershipReleaseReason::Relinquish;
+        const bool cIsTakenAway = IsTakenAway(aFormId, localComponent.IsDead);
+        request.Reason = cIsTakenAway ? OwnershipReleaseReason::TakenAway : OwnershipReleaseReason::Relinquish;
+        if (cIsTakenAway && localComponent.IsDead)
+        {
+            s_takenAway.insert(localComponent.Id);
+            if (aFormId < 0xFF000000)
+                s_clearedBodies.insert(aFormId);
+        }
         bool isStillHere = false;
         IsBouncing(aFormId); // counts for the ones this game runs too
 
@@ -2620,8 +2715,8 @@ void CharacterService::CancelServerAssignment(const entt::entity aEntity, const 
 
         spdlog::info(
             "Transferring ownership of local actor, server id: {:X}, epoch: {}, worldspace: {:X}, cell: {:X}, position: "
-            "({}, {}, {})",
-            request.ServerId, request.OwnershipEpoch, request.WorldSpaceId.BaseId, request.CellId.BaseId, request.Position.x, request.Position.y, request.Position.z);
+            "({}, {}, {}){}",
+            request.ServerId, request.OwnershipEpoch, request.WorldSpaceId.BaseId, request.CellId.BaseId, request.Position.x, request.Position.y, request.Position.z, cIsTakenAway ? ", cleared away here" : "");
 
         if (isStillHere)
             s_releases[aFormId] = {request, std::chrono::steady_clock::now()};
@@ -2972,6 +3067,7 @@ static void ProcessStandingBodies(World& aWorld) noexcept
         it->second.Since = cNow;
         ++it->second.Tries;
         spdlog::warn("Dead actor {:X} stands (head {:.0f}, hips {:.0f}), laying it down, try {}", cFormId, head, hips, it->second.Tries);
+        pActor->actorState.SetKnockState(0); // a fall doesn't start in any other state
         SharedDeath::LayDown(pActor);
     }
 }
@@ -3215,7 +3311,7 @@ void CharacterService::ProcessLyingDown() noexcept
         if (!pActor || pActor == PlayerCharacter::Get() || !pActor->GetNiNode() || pActor->IsDeleted() || pActor->IsDisabled() || pActor->IsDead() || pActor->GetExtension()->IsPlayer() ||
             pActor->GetExtension()->Reconciliation != ActorExtension::ReconciliationStage::None)
             continue;
-        if (!pActor->actorState.IsKnockedDown() || pActor->GetActorValue(cParalysis) > 0.f)
+        if (!pActor->actorState.IsKnockedDown() || pActor->GetActorValue(cParalysis) > 0.f || BrawlService::IsInHands(pActor))
             continue;
         const auto [it, first] = m_lyingDown.try_emplace(cFormId, LyingDown{cNow});
         it.value().IsSeen = true;
@@ -3230,6 +3326,10 @@ void CharacterService::ProcessLyingDown() noexcept
             it = m_lyingDown.erase(it);
             continue;
         }
+        // Hidden for a moment isn't gone: DiscoveryService keeps whoever has one of these
+        auto& cStandsUp = pActor->GetExtension()->Reconciliation;
+        if (!entry.IsHidden && entry.Tries && cStandsUp == ActorExtension::ReconciliationStage::WaitingFor3D && (cNow - entry.Since > 10s || (pActor->GetNiNode() && cNow - entry.Since > 1s)))
+            cStandsUp = ActorExtension::ReconciliationStage::None;
         if (entry.IsHidden)
         {
             if (pActor->IsDisabled() && !pActor->GetNiNode())
@@ -3237,9 +3337,13 @@ void CharacterService::ProcessLyingDown() noexcept
                 pActor->EnableImpl();
                 entry.IsHidden = false;
                 entry.Since = cNow;
+                cStandsUp = ActorExtension::ReconciliationStage::WaitingFor3D;
             }
             else if (!pActor->IsDisabled() && cNow - entry.Since > 10s) // something else did
+            {
                 entry.IsHidden = false;
+                cStandsUp = ActorExtension::ReconciliationStage::None;
+            }
             ++it;
             continue;
         }
@@ -3258,6 +3362,7 @@ void CharacterService::ProcessLyingDown() noexcept
             entry.Since = cNow;
             entry.IsHidden = true;
             spdlog::info("Actor {:X} has been on the ground for 12 seconds, putting it on its feet ({})", it->first, entry.Tries);
+            cStandsUp = ActorExtension::ReconciliationStage::WaitingForDisable;
             pActor->DisableImpl();
         }
         ++it;
@@ -3282,7 +3387,7 @@ void CharacterService::ProcessFrozenFighters() noexcept
         const uint32_t cFormId = view.get<FormIdComponent>(entity).Id;
         Actor* pActor = Cast<Actor>(TESForm::GetById(cFormId));
         if (!pActor || pActor == PlayerCharacter::Get() || !pActor->GetNiNode() || pActor->IsDead() || pActor->IsDisabled() || !pActor->IsInCombat() || !pActor->GetCombatTarget() ||
-            pActor->actorState.GetWeaponState() != 0 || pActor->actorState.IsKnockedDown() || SpecialAttackService::IsFrozen(pActor))
+            pActor->actorState.GetWeaponState() != 0 || pActor->actorState.IsKnockedDown() || SpecialAttackService::IsFrozen(pActor) || BrawlService::IsInHands(pActor))
         {
             m_frozenFighters.erase(cFormId);
             continue;

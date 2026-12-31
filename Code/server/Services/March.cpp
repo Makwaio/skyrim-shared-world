@@ -1,6 +1,7 @@
 #include "March.h"
 
 #include <algorithm>
+#include <map>
 #include <cmath>
 #include <limits>
 #include <utility>
@@ -76,6 +77,50 @@ void March::Start(const BattleRoad& acRoad, const Rules& acRules, uint32_t aSold
         group.HasLord = m_rules.HasLord && group.HasCaptain && group.Alive > 1 && std::none_of(m_groups.begin(), m_groups.end(), [](const Group& acGroup) { return acGroup.HasLord; });
         m_groups.push_back(std::move(group));
     }
+    m_areMounted = false;
+    Mount();
+    for (size_t i = 1; i < m_groups.size() && m_areMounted; ++i) // horses need more room
+        m_groups[i].Way = std::clamp(m_groups[i - 1].Way - RoomOf(i - 1), 0., acRoad.GetLength());
+}
+
+void March::Mount() noexcept
+{
+    constexpr size_t kHorses = 1; // in BattleSide::Mix
+    if (!m_pRoad || IsRound())
+        return;
+    const auto cShare = [](const BattleSide::Mix& acMix) {
+        uint32_t all = 0;
+        for (const uint8_t cOne : acMix)
+            all += cOne;
+        return all ? static_cast<double>(acMix[kHorses]) / all : -1.;
+    };
+    std::map<uint32_t, std::vector<size_t>> platoons;
+    for (size_t i = 0; i < m_groups.size(); ++i)
+    {
+        if (i * m_rules.PerGroup >= m_rules.Riders)
+            platoons[m_rules.Platoons.empty() ? 0 : PlatoonOf(i).value_or(0)].push_back(i);
+    }
+    double due = 0.;
+    m_areMounted = false;
+    for (const auto& [platoon, groups] : platoons)
+    {
+        double share = platoon < m_rules.Platoons.size() ? cShare(m_rules.Platoons[platoon].Mix) : -1.;
+        if (share < 0.)
+            share = cShare(m_rules.Mix);
+        const auto cIsSeen = [&](const Group& acGroup) { return acGroup.Bodies || acGroup.Until > std::max(m_last, 0.); };
+        for (const size_t cAt : groups)
+            due += std::max(share, 0.) * m_groups[cAt].Alive - (m_groups[cAt].Rides && cIsSeen(m_groups[cAt]) ? m_groups[cAt].Alive : 0.);
+        for (auto it = groups.rbegin(); it != groups.rend(); ++it)
+        {
+            Group& group = m_groups[*it];
+            if (!cIsSeen(group))
+            {
+                group.Rides = share > 0. && group.Alive && !group.HasCaptain && !group.HasLord && due >= 0.5 * group.Alive;
+                due -= group.Rides ? group.Alive : 0.;
+            }
+            m_areMounted = m_areMounted || group.Rides;
+        }
+    }
 }
 
 void March::Gather(const BattleRoad& acRound, const Rules& acRules, std::vector<Battle::Spot> aDoors, uint32_t aSeed) noexcept
@@ -85,13 +130,67 @@ void March::Gather(const BattleRoad& acRound, const Rules& acRules, std::vector<
     rules.Riders = 0;
     Start(acRound, rules, 0, 0., aSeed);
     m_doors = std::move(aDoors);
+    m_stands.clear();
+    m_inside.clear();
+    m_range.clear();
+    m_guards = 0;
     m_rushUntil = -1.;
     m_near.clear();
     m_waiting = m_fallen = 0;
 }
 
+// Everybody who is outside has a place: a commander and his group at the gates or as many as the town has guards, the others at the
+// outposts. Whoever is too many for that rests in the barracks. A place only gets free when the one who had it is gone
+void March::Post(uint32_t aCount) noexcept
+{
+    const uint32_t cInside = static_cast<uint32_t>(std::min<size_t>(m_inside.size(), std::max(std::min(m_guards, aCount), std::min<uint32_t>(BattleSide::kPlatoon, aCount / 2))));
+    const uint32_t cShooting = static_cast<uint32_t>(std::min<size_t>(m_range.size(), aCount - cInside));
+    const uint32_t cOutside = static_cast<uint32_t>(std::min<size_t>(m_stands.size(), aCount - cInside - cShooting));
+    std::vector<const Battle::Spot*> places;
+    for (uint32_t i = 0; i < cInside; ++i)
+        places.push_back(&m_inside[i]);
+    for (uint32_t i = 0; i < cShooting; ++i)
+        places.push_back(&m_range[i]);
+    for (uint32_t i = 0; i < cOutside; ++i)
+        places.push_back(&m_stands[i]);
+    m_waiting = static_cast<uint32_t>(places.size());
+    uint32_t alive = GetAlive();
+    for (size_t i = m_groups.size(); i-- > 0 && alive > m_waiting;)
+    {
+        if (m_groups[i].Alive && !m_groups[i].Bodies && m_groups[i].Until <= 0.)
+        {
+            m_groups[i].Alive = 0;
+            --alive;
+        }
+    }
+    const auto cIsFree = [&](const Battle::Spot& acAt) { return std::none_of(m_groups.begin(), m_groups.end(), [&](const Group& acGroup) { return acGroup.Alive && acGroup.Stand && Flat(*acGroup.Stand, acAt) < 1.f; }); };
+    for (size_t i = 0; alive < m_waiting; ++i)
+    {
+        if (i == m_groups.size())
+            m_groups.emplace_back();
+        Group& group = m_groups[i];
+        if (group.Alive || group.Bodies)
+            continue;
+        const auto cPlace = std::find_if(places.begin(), places.end(), [&](const Battle::Spot* apAt) { return cIsFree(*apAt); });
+        if (cPlace == places.end())
+            break;
+        std::vector<uint32_t> dead = std::move(group.Dead);
+        group = {};
+        group.Dead = std::move(dead);
+        group.Way = m_pRoad->GetWayOut();
+        group.Alive = 1;
+        group.HasCaptain = LeadsPlatoon(i);
+        group.Stand = **cPlace;
+        group.Shoots = std::any_of(m_range.begin(), m_range.end(), [&](const Battle::Spot& acSpot) { return &acSpot == *cPlace; });
+        group.HasCaptain = group.HasCaptain && !group.Shoots;
+        ++alive;
+    }
+}
+
 void March::SetWaiting(uint32_t aCount) noexcept
 {
+    if (m_areIndoors)
+        return Post(aCount);
     const bool cAreNew = !m_groups.empty();
     m_waiting = aCount;
     uint32_t alive = GetAlive();
@@ -123,6 +222,24 @@ void March::SetWaiting(uint32_t aCount) noexcept
             group.Door = m_nextDoor++ % m_doors.size();
         ++alive;
     }
+    // Half of them at the most, never their commander: he is with the others
+    size_t second = 1;
+    while (second < aCount && !LeadsPlatoon(second))
+        ++second;
+    const bool cGoesIn = second < aCount; // the second commander takes his group in
+    const size_t cGuards = std::min<size_t>({m_inside.size(), m_guards, aCount / 4});
+    const size_t cIn = cGoesIn ? std::max(cGuards, std::min<size_t>({m_inside.size(), BattleSide::kPlatoon, aCount - second})) : cGuards;
+    const size_t cWatch = std::min<size_t>(m_stands.size(), aCount / 2 - (cGoesIn ? 0 : cGuards));
+    const size_t cFirst = std::max(cGoesIn ? std::min<size_t>(second, aCount - cIn) : 0, cWatch + 1), cLast = cFirst + cIn;
+    for (size_t i = 1; i < m_groups.size(); ++i)
+    {
+        Group& group = m_groups[i];
+        if (group.Bodies || group.Until > 0.)
+            continue;
+        group.Stand = i <= cWatch ? std::optional(m_stands[i - 1]) : i >= cFirst && i < cLast ? std::optional(m_inside[i - cFirst]) : std::nullopt;
+        if (group.Stand)
+            group.Door.reset(); // he has been out there all along
+    }
 }
 
 std::optional<Battle::Spot> March::Head() const noexcept
@@ -136,12 +253,41 @@ std::optional<Battle::Spot> March::Head() const noexcept
     return pFirst && m_pRoad ? std::optional(SpotOf(*pFirst)) : std::nullopt;
 }
 
-void March::Turn(const BattleRoad& acRoad) noexcept
+std::vector<March::Lead> March::Leads() const noexcept
+{
+    std::vector<Lead> all;
+    if (!m_pRoad)
+        return all;
+    uint32_t before = 0; // who walks in front of the first commander goes with him
+    for (const Group& group : m_groups)
+    {
+        if (group.HasCaptain && group.Alive)
+            all.push_back({SpotOf(group), std::exchange(before, 0u)});
+        (all.empty() ? before : all.back().Men) += group.Alive;
+    }
+    if (const auto cHead = before ? Head() : std::nullopt)
+        all.push_back({*cHead, before});
+    return all;
+}
+
+std::vector<March::Lead> March::Unseen() const noexcept
+{
+    std::vector<Lead> all;
+    for (const Group& group : m_groups)
+    {
+        if (m_pRoad && group.Alive > group.Bodies)
+            all.push_back({SpotOf(group), group.Alive - group.Bodies});
+    }
+    return all;
+}
+
+void March::Turn(const BattleRoad& acRoad, double aUpTo) noexcept
 {
     for (Group& group : m_groups)
     {
         const auto cAt = SpotOf(group);
-        group.Way = acRoad.Find(cAt.X, cAt.Y, 0., acRoad.GetLength());
+        group.Stand.reset();
+        group.Way = acRoad.Find(cAt.X, cAt.Y, 0., aUpTo > 0. ? std::min(aUpTo, acRoad.GetLength()) : acRoad.GetLength());
         group.MovedTo = group.Way;
         group.AskFrom = 0.;
         group.Until = 0.;
@@ -161,18 +307,78 @@ void March::Keep(uint32_t aCount) noexcept
     }
 }
 
-void March::SetOut(const BattleRoad& acRoad) noexcept
+void March::SetOut(const BattleRoad& acRoad, uint32_t aMore) noexcept
 {
     for (Group& group : m_groups)
     {
         const auto cAt = SpotOf(group);
         if (!group.Bodies)
             group.Alive = 0;
+        group.Stand.reset();
         group.Way = acRoad.Find(cAt.X, cAt.Y, 0., acRoad.GetLength());
         group.Door.reset();
     }
+    const uint32_t cHere = GetAlive();
+    const size_t cHouses = m_doors.size();
+    for (uint32_t i = cHere; i < aMore && cHouses; ++i)
+    {
+        Group& group = m_groups.emplace_back();
+        group.Alive = 1;
+        group.HasCaptain = LeadsPlatoon(m_groups.size() - 1);
+        group.Door = i % cHouses;
+        // Whoever shoots comes from the archery range
+        if (!m_range.empty() && (KindOf(m_groups.size() - 1, 0) & ~BattleSide::kBetter) == BattleSide::kBow)
+        {
+            if (m_doors.size() == cHouses)
+                m_doors.push_back(m_range.front());
+            group.Door = cHouses;
+        }
+        group.Way = acRoad.Find(m_doors[*group.Door].X, m_doors[*group.Door].Y, 0., acRoad.GetLength());
+    }
     m_pRoad = &acRoad;
     m_areLeaving = true;
+}
+
+// Two at a time and at every door, for whoever stands close enough to see it. The army has all of them as a number
+void March::ComeOut(double aNow, const View& acView, Step& aStep) noexcept
+{
+    if (aNow < m_next)
+        return;
+    uint32_t given = 0;
+    for (size_t i = 0; i < m_groups.size() && given < 2 * m_doors.size(); ++i)
+    {
+        Group& group = m_groups[i];
+        if (!group.Alive || !group.Door || group.Bodies || group.Until > 0.)
+            continue;
+        const Battle::Spot& at = m_doors[*group.Door];
+        const Seen cSeen = Look(at, acView);
+        const Player* pHost = nullptr;
+        auto least = std::numeric_limits<std::ptrdiff_t>::max();
+        for (const Player* pPlayer : cSeen.Hosts)
+        {
+            const auto cAround = std::count_if(acView.Bodies.begin(), acView.Bodies.end(), [&](const Body& acBody) { return !acBody.IsDead && IsLoaded(*pPlayer, acBody.At); }) +
+                                 std::count_if(m_groups.begin(), m_groups.end(), [&](const Group& acOther) { return !acOther.Bodies && acOther.Until > aNow; });
+            const auto cOwns = std::count_if(acView.Bodies.begin(), acView.Bodies.end(), [&](const Body& acBody) { return !acBody.IsDead && acBody.OwnerId == pPlayer->Id; });
+            if (cAround < m_rules.AtOnce && cAround + pPlayer->Others < m_rules.Movable && cOwns < least)
+            {
+                least = cOwns;
+                pHost = pPlayer;
+            }
+        }
+        if (cSeen.Hosts.empty())
+        {
+            group.Alive = 0;
+            group.Door.reset();
+            continue;
+        }
+        if (!pHost)
+            break; // as soon as the first of them are down the road
+        group.Until = aNow + kArrives;
+        aStep.Orders.push_back({pHost->Id, static_cast<uint32_t>(i), at, {KindOf(i, 0)}});
+        ++given;
+    }
+    if (given)
+        m_next = aNow + std::max(m_rules.Pause, 1.5);
 }
 
 uint32_t March::GetAlive() const noexcept
@@ -181,6 +387,15 @@ uint32_t March::GetAlive() const noexcept
     for (const Group& group : m_groups)
         alive += group.Alive;
     return alive;
+}
+
+double March::Reach(double aWay) const noexcept
+{
+    constexpr double kStopsBefore = 700.;
+    if (!m_pRoad || !CountBodies())
+        return aWay;
+    const double cLength = m_pRoad->GetLength();
+    return std::min(aWay, std::max(cLength - kStopsBefore, std::min(aWay, cLength) * 0.5));
 }
 
 uint32_t March::CountBodies() const noexcept
@@ -201,10 +416,73 @@ std::optional<uint32_t> March::PlaceOf(size_t aGroup, uint32_t aSoldier) const n
 bool March::LeadsPlatoon(size_t aGroup) const noexcept
 {
     const auto cPlace = PlaceOf(aGroup, 0);
+    if (const auto cPlatoon = m_rules.Platoons.empty() ? std::nullopt : PlatoonOf(aGroup))
+        return *cPlatoon < m_rules.Platoons.size() && m_rules.Platoons[*cPlatoon].IsLed && (aGroup == 0 || PlatoonOf(aGroup - 1) != cPlatoon);
     if (!m_rules.HasCaptains || !cPlace)
         return false;
     const size_t cFoot = aGroup - (m_rules.Riders + m_rules.PerGroup - 1) / m_rules.PerGroup;
     return cFoot * m_rules.PerGroup % BattleSide::kPlatoon < m_rules.PerGroup;
+}
+
+// Whole groups, so the last one of a platoon can have fewer
+std::optional<uint32_t> March::PlatoonOf(size_t aGroup) const noexcept
+{
+    const size_t cRiders = (m_rules.Riders + m_rules.PerGroup - 1) / m_rules.PerGroup;
+    if (aGroup < cRiders)
+        return std::nullopt;
+    size_t before = aGroup - cRiders;
+    for (uint32_t i = 0; i < m_rules.Platoons.size(); ++i)
+    {
+        const size_t cGroups = std::max<size_t>(1, (m_rules.Platoons[i].Size + m_rules.PerGroup - 1) / m_rules.PerGroup);
+        if (before < cGroups)
+            return i;
+        before -= cGroups;
+    }
+    return static_cast<uint32_t>(m_rules.Platoons.size() + before * m_rules.PerGroup / BattleSide::kPlatoon);
+}
+
+void March::SetPlatoons(std::vector<Platoon> aPlatoons) noexcept
+{
+    m_rules.Platoons = std::move(aPlatoons);
+    for (size_t i = 0; i < m_groups.size(); ++i)
+        m_groups[i].HasCaptain = LeadsPlatoon(i);
+    Mount();
+}
+
+void March::DressPlatoons(const std::vector<BattleSide::Mix>& acMixes) noexcept
+{
+    for (size_t i = 0; i < m_rules.Platoons.size() && i < acMixes.size(); ++i)
+        m_rules.Platoons[i].Mix = acMixes[i];
+    Mount();
+}
+
+std::vector<uint32_t> March::PlatoonMen() const noexcept
+{
+    std::vector<uint32_t> men(m_rules.Platoons.size());
+    for (size_t i = 0; i < m_groups.size(); ++i)
+    {
+        if (const auto cPlatoon = PlatoonOf(i); cPlatoon && *cPlatoon < men.size())
+            men[*cPlatoon] += m_groups[i].Alive;
+    }
+    return men;
+}
+
+bool March::IsPlatoonLed(uint32_t aPlatoon) const noexcept
+{
+    for (size_t i = 0; i < m_groups.size(); ++i)
+    {
+        if (m_groups[i].HasCaptain && m_groups[i].Alive && PlatoonOf(i) == aPlatoon)
+            return true;
+    }
+    return false;
+}
+
+uint32_t March::CountOnFoot() const noexcept
+{
+    uint32_t men = 0;
+    for (size_t i = 0; i < m_groups.size(); ++i)
+        men += IsRiding(i) ? 0u : m_groups[i].Alive;
+    return men;
 }
 
 uint32_t March::CountCaptains() const noexcept
@@ -215,6 +493,19 @@ uint32_t March::CountCaptains() const noexcept
 bool March::HasLord() const noexcept
 {
     return std::any_of(m_groups.begin(), m_groups.end(), [](const Group& acGroup) { return acGroup.HasLord && acGroup.Alive; });
+}
+
+bool March::AddLord() noexcept
+{
+    if (HasLord())
+        return true;
+    auto it = std::find_if(m_groups.begin(), m_groups.end(), [](const Group& acGroup) { return acGroup.HasCaptain && acGroup.Alive > 1; });
+    if (it == m_groups.end())
+        it = std::find_if(m_groups.begin(), m_groups.end(), [](const Group& acGroup) { return acGroup.Alive != 0; });
+    if (it == m_groups.end())
+        return false;
+    it->HasLord = true;
+    return true;
 }
 
 void March::LoseCaptain() noexcept
@@ -233,8 +524,8 @@ void March::LoseLord() noexcept
 uint32_t March::CountUnseenRiders() const noexcept
 {
     uint32_t riders = 0;
-    for (size_t i = 0; i < m_groups.size() && IsRiding(i); ++i)
-        riders += m_groups[i].Alive - std::min(m_groups[i].Alive, m_groups[i].Bodies);
+    for (size_t i = 0; i < m_groups.size(); ++i)
+        riders += !IsRiding(i) ? 0 : m_groups[i].Alive - std::min(m_groups[i].Alive, m_groups[i].Bodies);
     return riders;
 }
 
@@ -256,8 +547,18 @@ double March::GetWay() const noexcept
     return way;
 }
 
+float March::AwayFrom(const Battle::Spot& acAt) const noexcept
+{
+    float away = std::numeric_limits<float>::max();
+    for (const Group& group : m_groups)
+        away = group.Alive ? std::min(away, Flat(SpotOf(group), acAt)) : away;
+    return away;
+}
+
 Battle::Spot March::SpotOf(const Group& acGroup) const noexcept
 {
+    if (acGroup.Stand)
+        return *acGroup.Stand;
     const auto cPlace = m_pRoad->At(acGroup.Way);
     return {cPlace.X, cPlace.Y, cPlace.Z};
 }
@@ -272,27 +573,23 @@ uint8_t March::KindOf(size_t aGroup, uint32_t aSoldier) const noexcept
 {
     const uint32_t cRoll = Mixed(m_seed + static_cast<uint32_t>(aGroup) * m_rules.PerGroup + aSoldier);
     const Group& group = m_groups[aGroup];
+    if (group.Shoots)
+        return static_cast<uint8_t>(BattleSide::kBow | (cRoll / 1000 % 100 < m_rules.Better * 100.f ? BattleSide::kBetter : 0));
     const uint8_t cCaptain = BattleSide::kCaptain | (m_seed % 2 ? BattleSide::kBetter : 0);
     if (aSoldier < static_cast<uint32_t>(group.HasCaptain + group.HasLord))
         return aSoldier || !group.HasCaptain ? static_cast<uint8_t>(BattleSide::kLord) : cCaptain;
-    if (const auto cPlace = PlaceOf(aGroup, aSoldier); cPlace && m_rules.HasCaptains && *cPlace <= BattleSide::kElites + m_rules.HasLord)
+    // What their leader had trained. Without anybody's word some of each, and the best in front
+    const auto cPlatoon = m_rules.Platoons.empty() ? std::nullopt : PlatoonOf(aGroup);
+    const bool cHasOwn = cPlatoon && *cPlatoon < m_rules.Platoons.size() && std::any_of(m_rules.Platoons[*cPlatoon].Mix.begin(), m_rules.Platoons[*cPlatoon].Mix.end(), [](uint8_t aOne) { return aOne != 0; });
+    BattleSide::Mix mix = cHasOwn ? m_rules.Platoons[*cPlatoon].Mix : m_rules.Mix;
+    if (m_areMounted && !group.Rides && std::any_of(mix.begin(), mix.end(), [&](const uint8_t& acOne) { return acOne && &acOne != &mix[1]; }))
+        mix[1] = 0; // those of them who have a horse ride together
+    const bool cIsMixed = std::any_of(mix.begin(), mix.end(), [](uint8_t aOne) { return aOne != 0; });
+    if (const auto cPlace = PlaceOf(aGroup, aSoldier); !cIsMixed && cPlace && m_rules.HasCaptains && *cPlace <= BattleSide::kElites + m_rules.HasLord)
         return BattleSide::EliteOf(cRoll);
-    uint8_t cKind = BattleSide::KindOf(cRoll, m_rules.HasMages, m_rules.Better);
-    // What their leader wants of them, the better armor stays as it is
-    static constexpr std::array<uint8_t, 6> kOf{BattleSide::kShield, BattleSide::kSword, BattleSide::kGreatsword, BattleSide::kBow, BattleSide::kMage, BattleSide::kElite};
-    uint32_t wanted = 0;
-    for (size_t i = 0; i < kOf.size(); ++i)
-        wanted += i == 4 && !m_rules.HasMages ? 0u : m_rules.Mix[i];
-    for (uint32_t i = 0, roll = wanted ? (cRoll / 7u) % wanted : 0u; wanted && i < kOf.size(); ++i)
-    {
-        const uint32_t cOfIt = i == 4 && !m_rules.HasMages ? 0u : m_rules.Mix[i];
-        if (roll < cOfIt)
-        {
-            cKind = kOf[i] == BattleSide::kElite ? static_cast<uint8_t>(BattleSide::kElite) : static_cast<uint8_t>(kOf[i] | (cKind & BattleSide::kBetter));
-            break;
-        }
-        roll -= cOfIt;
-    }
+    const uint8_t cKind = cIsMixed ? BattleSide::KindOf(cRoll, mix, m_rules.Better) : BattleSide::KindOf(cRoll, m_rules.HasMages, m_rules.Better);
+    if (group.Rides)
+        return static_cast<uint8_t>(BattleSide::kSword | (cRoll / 1000 % 100 < m_rules.Better * 100.f ? BattleSide::kBetter : 0));
     return IsRiding(aGroup) ? static_cast<uint8_t>(BattleSide::kBow | (cKind & BattleSide::kBetter)) : cKind;
 }
 
@@ -334,7 +631,8 @@ void March::OnDeath(uint32_t aId, uint32_t aGroup, uint8_t aKind) noexcept
     group.Dead.push_back(aId);
     --group.Alive;
     ++m_fallen;
-    m_fallenCaptains += BattleSide::IsCaptain(aKind);
+    if (const auto cPlatoon = BattleSide::IsCaptain(aKind) ? PlatoonOf(aGroup) : std::nullopt)
+        m_fallenLeads.push_back(*cPlatoon);
     group.HasCaptain = group.HasCaptain && !BattleSide::IsCaptain(aKind);
     group.HasLord = group.HasLord && aKind != BattleSide::kLord;
 }
@@ -346,6 +644,19 @@ bool March::Leave(uint32_t aGroup) noexcept
     --m_groups[aGroup].Alive;
     m_groups[aGroup].Bodies -= std::min(m_groups[aGroup].Bodies, 1u);
     return true;
+}
+
+bool March::Rejoin() noexcept
+{
+    Group* pFewest = nullptr;
+    for (Group& group : m_groups)
+    {
+        if (group.Alive && (!pFewest || group.Alive < pFewest->Alive))
+            pFewest = &group;
+    }
+    if (pFewest)
+        ++pFewest->Alive;
+    return pFewest;
 }
 
 void March::LoseOne() noexcept
@@ -393,9 +704,15 @@ March::Step March::Tick(double aNow, const View& acView) noexcept
     else if (IsRound())
         Wait(aNow, acView, step);
     else
-        Walk(aNow, cTime, acView, step);
+    {
+        for (Group& group : m_groups)
+            group.MovedAt = m_isHalting ? aNow : group.MovedAt; // they aren't stuck
+        Walk(aNow, m_isHalting ? 0. : cTime, acView, step);
+    }
     if (!m_areLeaving)
         GiveBodies(aNow, acView, step);
+    else
+        ComeOut(aNow, acView, step);
     return step;
 }
 
@@ -426,6 +743,9 @@ void March::Wait(double aNow, const View& acView, Step& aStep) noexcept
             group.MovedTo = group.Way;
             group.MovedAt = aNow;
         }
+        // Whoever stands where he's meant to isn't stuck: from afar they were seen to vanish and come back once a minute
+        if (group.Stand || group.Way >= m_pRoad->GetWayOut())
+            group.MovedAt = aNow;
         const bool cIsUnseen = std::min(Look(SpotOf(group), acView).Nearest, Nearest(i, acView)) > kNobodyLooks;
         const bool cIsTooMany = alive > m_waiting && cIsUnseen;
         if (cIsTooMany || aNow - group.UnseenAt > kLoses || (aNow - group.MovedAt > kStuck && cIsUnseen))
@@ -447,6 +767,10 @@ void March::Leave(double aNow, const View& acView, Step& aStep) noexcept
     for (size_t i = 0; i < m_groups.size(); ++i)
     {
         Group& group = m_groups[i];
+        if (group.Bodies)
+            group.Door.reset();
+        else if (group.Alive && (group.Until > aNow || (group.Door && group.Until <= 0.)))
+            continue; // still on his way out of the barracks
         if (group.Alive && (!group.Bodies || aNow - group.UnseenAt > kLoses || std::min(Look(SpotOf(group), acView).Nearest, Nearest(i, acView)) > kNobodyLooks))
         {
             TakeBack(i, aNow, acView, aStep);
@@ -461,8 +785,10 @@ void March::Count(double aNow, const View& acView) noexcept
     struct Sum
     {
         double X{}, Y{};
-        uint32_t Count{};
+        uint32_t Count{}, Asleep{}, Away{};
         bool IsLoaded{};
+        double Off{}, MidX{}, MidY{};
+        uint32_t Mids{};
     };
     std::vector<Sum> sums(m_groups.size());
     for (const Body& body : acView.Bodies)
@@ -475,16 +801,41 @@ void March::Count(double aNow, const View& acView) noexcept
             continue;
         }
         Sum& sum = sums[body.Group];
+        if (body.IsAway)
+        {
+            ++sum.Away;
+            continue;
+        }
         sum.X += body.At.X;
         sum.Y += body.At.Y;
         ++sum.Count;
+        sum.Asleep += body.IsAsleep;
         sum.IsLoaded = sum.IsLoaded || std::any_of(acView.Players.begin(), acView.Players.end(), [&](const Player& acPlayer) { return IsLoaded(acPlayer, body.At); });
     }
+    // Who has fallen far behind doesn't count for where they are
+    const auto cEach = [&](auto&& acDo) {
+        for (const Body& body : acView.Bodies)
+        {
+            if (body.Group < sums.size() && !body.IsDead && !body.IsAway && sums[body.Group].Count > 1)
+                acDo(sums[body.Group], body, std::hypot(body.At.X - sums[body.Group].X / sums[body.Group].Count, body.At.Y - sums[body.Group].Y / sums[body.Group].Count));
+        }
+    };
+    cEach([](Sum& aSum, const Body&, double aOff) { aSum.Off += aOff; });
+    cEach([](Sum& aSum, const Body& acBody, double aOff) {
+        constexpr double kStraggles = 1200.;
+        if (aOff > std::max(kStraggles, aSum.Off / aSum.Count * 1.25))
+            return;
+        aSum.MidX += acBody.At.X;
+        aSum.MidY += acBody.At.Y;
+        ++aSum.Mids;
+    });
     for (size_t i = 0; i < m_groups.size(); ++i)
     {
         Group& group = m_groups[i];
         const Sum& sum = sums[i];
-        if (!sum.Count)
+        group.Away = sum.Away;
+        group.IsAsleep = sum.Asleep == sum.Count && !sum.IsLoaded && sum.Count + sum.Away; // or all of them are somewhere else
+        if (!sum.Count && !sum.Away)
         {
             // The game that had them let go
             if (std::exchange(group.Bodies, 0u))
@@ -496,13 +847,20 @@ void March::Count(double aNow, const View& acView) noexcept
             group.UnseenAt = aNow;
             group.MovedAt = aNow;
         }
-        group.Bodies = sum.Count;
+        group.Bodies = sum.Count + sum.Away;
         group.Until = 0.;
         group.AskFrom = 0.;
-        if (sum.IsLoaded)
+        if (sum.IsLoaded || sum.Asleep || sum.Away)
             group.UnseenAt = aNow;
+        if (group.IsAsleep) // Walk takes them along
+        {
+            group.MovedAt = aNow;
+            continue;
+        }
         float off = 0.f;
-        const double cWay = m_pRoad->Find(static_cast<float>(sum.X / sum.Count), static_cast<float>(sum.Y / sum.Count), std::max(0., group.Way - 1500.), group.Way + 3500., &off);
+        const bool cHasMiddle = sum.Mids * 2 >= sum.Count && sum.Mids;
+        const double cX = cHasMiddle ? sum.MidX / sum.Mids : sum.X / sum.Count, cY = cHasMiddle ? sum.MidY / sum.Mids : sum.Y / sum.Count;
+        const double cWay = m_pRoad->Find(static_cast<float>(cX), static_cast<float>(cY), std::max(0., group.Way - 1500.), group.Way + 3500., &off);
         if (off < kOffTheRoad)
             group.Way = std::max(group.Way, cWay);
     }
@@ -516,9 +874,9 @@ void March::TakeDoubles(const View& acView, Step& aStep) noexcept
         left[i] = m_groups[i].Alive;
     for (const Body& body : acView.Bodies)
     {
-        if (body.IsDead || body.Group >= m_groups.size())
+        if (body.IsDead || body.IsAway || body.Group >= m_groups.size())
             continue;
-        if (left[body.Group])
+        if (left[body.Group] > m_groups[body.Group].Away)
             --left[body.Group];
         else if (Look(body.At, acView).Nearest > kNobodyLooks)
             aStep.Gone.push_back(body.Id);
@@ -529,7 +887,7 @@ void March::TakeBack(size_t aGroup, double aNow, const View& acView, Step& aStep
 {
     for (const Body& body : acView.Bodies)
     {
-        if (body.Group == aGroup && !body.IsDead)
+        if (body.Group == aGroup && !body.IsDead && !body.IsAway)
             aStep.Gone.push_back(body.Id);
     }
     m_groups[aGroup].Bodies = 0;
@@ -547,7 +905,29 @@ void March::Walk(double aNow, double aTime, const View& acView, Step& aStep) noe
         Group& group = m_groups[i];
         if (!group.Alive)
             continue;
-        if (group.Bodies)
+        if (group.Bodies && group.IsAsleep)
+        {
+            double way = group.Way + m_rules.Pace * aTime;
+            if (pAhead)
+                way = std::min(way, pAhead->Way - room);
+            way = std::clamp(way, group.Way, cEnd);
+            const double cOn = way - group.Way;
+            for (const Body& body : acView.Bodies)
+            {
+                if (cOn <= 0. || body.Group != i || body.IsDead || !body.IsAsleep || body.IsAway)
+                    continue;
+                // Beside the road as before, but no further than the ground there is even
+                const double cIs = m_pRoad->Find(body.At.X, body.At.Y, std::max(0., group.Way - 1500.), group.Way + 1500.);
+                const auto cFrom = m_pRoad->At(cIs);
+                const auto cTo = m_pRoad->At(std::min(cEnd, cIs + cOn));
+                const float cX = body.At.X - cFrom.X, cY = body.At.Y - cFrom.Y, cAside = std::max(std::hypot(cX, cY), 1.f), cKeeps = std::min(cAside, 110.f) / cAside;
+                aStep.Moved.push_back({body.Id, {cTo.X + cX * cKeeps, cTo.Y + cY * cKeeps, cTo.Z + 10.f}});
+            }
+            group.Way = way;
+            group.MovedTo = way;
+            group.MovedAt = aNow;
+        }
+        else if (group.Bodies)
         {
             if (group.Way > group.MovedTo + kAStep || group.Way >= cEnd - m_rules.Doorstep)
             {
@@ -625,7 +1005,7 @@ bool March::MakeRoom(const Player& acPlayer, float aBeyond, double aNow, const V
     for (size_t i = 0; i < m_groups.size(); ++i)
     {
         const Battle::Spot cAt = SpotOf(m_groups[i]);
-        if (!m_groups[i].Bodies || !IsLoaded(acPlayer, cAt))
+        if (!m_groups[i].Bodies || m_groups[i].Away || !IsLoaded(acPlayer, cAt))
             continue;
         if (const float cNearest = std::min(Look(cAt, acView).Nearest, Nearest(i, acView)); cNearest > aBeyond)
         {

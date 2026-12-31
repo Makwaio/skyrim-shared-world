@@ -73,7 +73,7 @@ void PlayerService::HandleGridCellShift(const PacketEvent<ShiftGridCellRequest>&
         // Use the same worldspace/position range as movement broadcasts, including dragon range.
         const bool isInRange = cell.IsInRange(characterCellComponent, characterComponent.IsDragon());
 
-        if (!isInRange)
+        if (!isInRange || m_world.GetCharacterService().HasTakenAway(pPlayer, character))
         {
             continue;
         }
@@ -142,7 +142,7 @@ void PlayerService::HandleInteriorCellEnter(const PacketEvent<EnterInteriorCellR
         if (ownedComponent.GetOwner() == pPlayer)
             continue;
 
-        if (message.CellId != characterView.get<CellIdComponent>(character).Cell)
+        if (message.CellId != characterView.get<CellIdComponent>(character).Cell || m_world.GetCharacterService().HasTakenAway(pPlayer, character))
             continue;
 
         CharacterSpawnRequest spawnMessage;

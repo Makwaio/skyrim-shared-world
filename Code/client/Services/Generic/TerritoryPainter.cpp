@@ -3,6 +3,7 @@
 #include "TerritoryPainter.h"
 #include "TerritoryMap.inl"
 #include "TerritoryShader.inl"
+#include "TerritoryWater.inl"
 
 #include <d3dcompiler.h>
 
@@ -62,7 +63,7 @@ bool Invert(const float (*acpFrom)[4], float (&aTo)[4][4]) noexcept
 // Everything this changes on the device, put back at the end: the game and its menus remember what they set and don't set it again
 struct Restore
 {
-    static constexpr UINT kViews = 3, kPorts = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+    static constexpr UINT kViews = 4, kPorts = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
 
     explicit Restore(ID3D11DeviceContext* apContext) noexcept
         : pContext(apContext)
@@ -140,6 +141,7 @@ struct TerritoryPainter::Work
 {
     TerritoryField Field;
     std::vector<TerritoryField::Place> Places; // the land is cut up for these
+    std::vector<TerritoryField::Spot> Cities;
     Com<ID3DBlob> Vertex, Pixel, Under;
 };
 
@@ -160,10 +162,11 @@ std::shared_ptr<TerritoryPainter::Work> TerritoryPainter::DoWork(std::shared_ptr
         if (!work->Field.Unpack(kMapRuns, kMapWide, kMapHigh) || !cCompile("Corners", "vs_5_0", work->Vertex) || !cCompile("Paint", "ps_5_0", work->Pixel) || !cCompile("Under", "ps_5_0", work->Under))
             return nullptr;
     }
-    if (cIsNew || work->Places != aPlaces)
+    if (cIsNew || work->Places != aPlaces || work->Cities != aCities)
     {
         work->Field.Divide(aCities, aPlaces);
         work->Places = std::move(aPlaces);
+        work->Cities = std::move(aCities);
     }
     work->Field.Measure(aSides);
     return work;
@@ -199,7 +202,42 @@ bool TerritoryPainter::Create(ID3D11Device* apDevice, const Work& acWork) noexce
             return false;
     }
 
-    return CreateMap(apDevice, acWork.Field);
+    return CreateWater(apDevice) && CreateMap(apDevice, acWork.Field);
+}
+
+// Where water is, in every size down to a single point: from far away a river is thinner than a pixel, and must not flicker
+bool TerritoryPainter::CreateWater(ID3D11Device* apDevice) noexcept
+{
+    static_assert(kWaterWide == kMapWide * 4 && kWaterHigh == kMapHigh * 4);
+    std::vector<std::vector<uint8_t>> sizes(1);
+    sizes[0].reserve(size_t(kWaterWide) * kWaterHigh);
+    for (size_t i = 0; i < std::size(kWaterRuns); ++i)
+        sizes[0].insert(sizes[0].end(), kWaterRuns[i], i % 2 ? 255 : 0);
+    if (sizes[0].size() != size_t(kWaterWide) * kWaterHigh)
+        return false;
+    std::vector<D3D11_SUBRESOURCE_DATA> data{{sizes[0].data(), kWaterWide, 0}};
+    for (uint32_t wide = kWaterWide, high = kWaterHigh; wide > 1 || high > 1;)
+    {
+        const uint32_t cWas = wide, cWasHigh = high;
+        wide = std::max(1u, wide / 2), high = std::max(1u, high / 2);
+        std::vector<uint8_t> next(size_t(wide) * high);
+        const std::vector<uint8_t>& from = sizes.back();
+        for (uint32_t y = 0; y < high; ++y)
+        {
+            const uint8_t *cpLow = from.data() + size_t(std::min(y * 2, cWasHigh - 1)) * cWas, *cpUp = from.data() + size_t(std::min(y * 2 + 1, cWasHigh - 1)) * cWas;
+            for (uint32_t x = 0; x < wide; ++x)
+            {
+                const uint32_t cLeft = std::min(x * 2, cWas - 1), cRight = std::min(x * 2 + 1, cWas - 1);
+                next[size_t(y) * wide + x] = static_cast<uint8_t>((cpLow[cLeft] + cpLow[cRight] + cpUp[cLeft] + cpUp[cRight] + 2) / 4);
+            }
+        }
+        sizes.push_back(std::move(next));
+        data.push_back({sizes.back().data(), wide, 0});
+    }
+    const CD3D11_TEXTURE2D_DESC cKind(DXGI_FORMAT_R8_UNORM, kWaterWide, kWaterHigh, 1, static_cast<UINT>(data.size()), D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_IMMUTABLE);
+    CD3D11_SAMPLER_DESC smooth{CD3D11_DEFAULT{}}; // between the points and the sizes, and nothing beyond the edge
+    Com<ID3D11Texture2D> texture;
+    return SUCCEEDED(apDevice->CreateTexture2D(&cKind, data.data(), &texture)) && SUCCEEDED(apDevice->CreateShaderResourceView(texture.Get(), nullptr, &m_water)) && SUCCEEDED(apDevice->CreateSamplerState(&smooth, &m_smooth));
 }
 
 bool TerritoryPainter::CreateMap(ID3D11Device* apDevice, const TerritoryField& acField) noexcept
@@ -216,7 +254,7 @@ bool TerritoryPainter::CreateMap(ID3D11Device* apDevice, const TerritoryField& a
 
 void TerritoryPainter::SetPlaces(std::vector<TerritoryField::Spot> aCities, std::vector<TerritoryField::Place> aPlaces) noexcept
 {
-    if (aPlaces == m_places && !m_cities.empty())
+    if (aPlaces == m_places && aCities == m_cities)
         return;
     m_cities = std::move(aCities);
     m_places = std::move(aPlaces);
@@ -337,7 +375,8 @@ void TerritoryPainter::Paint(ID3D11DeviceContext* apContext, ID3D11ShaderResourc
     apContext->HSSetShader(nullptr, nullptr, 0);
     apContext->DSSetShader(nullptr, nullptr, 0);
     apContext->PSSetShader(m_pixel.Get(), nullptr, 0);
-    ID3D11ShaderResourceView* const cViews[Restore::kViews]{apDepth, m_pictureView.Get(), m_map.Get()};
+    ID3D11ShaderResourceView* const cViews[Restore::kViews]{apDepth, m_pictureView.Get(), m_map.Get(), m_water.Get()};
+    apContext->PSSetSamplers(0, 1, m_smooth.GetAddressOf());
     apContext->PSSetShaderResources(0, Restore::kViews, cViews);
     apContext->PSSetConstantBuffers(0, 1, m_constants.GetAddressOf());
     apContext->Draw(3, 0);

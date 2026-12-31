@@ -1,6 +1,10 @@
 #include <TiltedOnlinePCH.h>
 
 #include <Services/FirstPersonBody.h>
+#include <Services/CombatMovesService.h>
+
+#include <AI/AIProcess.h>
+#include <Interface/UI.h>
 
 #include <Camera/PlayerCamera.h>
 #include <Forms/TESRace.h>
@@ -15,6 +19,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <unordered_map>
 
 // The game keeps the whole body for the third person and hides it in the first, where only two arms are drawn. Here it
 // is shown in first person too: moved a bit back, so the eyes aren't inside the chest, and without the head when that
@@ -139,19 +144,58 @@ void Shrink(NiAVObject* apBody, const BSFixedString& acName) noexcept
            });
 }
 
+// The game works out where everything is anew before each picture, but not always: a part it leaves alone still stands
+// where this put it, and was then shrunk and moved a second and a third time, up into the eyes. So it is remembered, and
+// what hasn't changed since is put back first
+struct Kept
+{
+    Placed Was;
+    Placed Made;
+};
+
+template <class TDo> void EachPlaced(NiAVObject* apBody, const TDo& acDo) noexcept
+{
+    EachBelow(apBody,
+              [&](NiAVObject* apNode)
+              {
+                  acDo(WorldOf(apNode));
+                  EachFlatBone(apNode, [&](FlatBone* apBones, uint32_t, uint32_t aAt) { acDo(apBones[aAt].World); });
+              });
+}
+
+// In a jump the body does other things than the eyes: cloth and shoulders got into the whole picture. A step down a
+// stair is in the air too, for a moment, and is no jump
+bool IsInAir(PlayerCharacter* apPlayer) noexcept
+{
+    static std::chrono::steady_clock::time_point s_since{};
+    static bool s_was = false;
+    const auto* pController = apPlayer->currentProcess ? apPlayer->currentProcess->GetCharController() : nullptr;
+    // 1.7.104: of the controller, at 0x200: 0 on the ground, 1 jumps, 2 falls
+    const uint32_t cState = pController ? *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(pController) + 0x200) : 0;
+    const bool cOff = cState == 1 || cState == 2;
+    const auto cNow = std::chrono::steady_clock::now();
+    if (cOff && !s_was)
+        s_since = cNow;
+    s_was = cOff;
+    return cState == 1 || (cOff && cNow - s_since > std::chrono::milliseconds(200));
+}
+
 struct Names
 {
     BSFixedString Head{"NPC Head [Head]"}, Neck{"NPC Neck [Neck]"}, LeftArm{"NPC L UpperArm [LUar]"}, RightArm{"NPC R UpperArm [RUar]"}, Magic{"NPC Head MagicNode [Hmag]"};
+    BSFixedString Chest{"NPC Spine2 [Spn2]"}, TweenMenu{"TweenMenu"};
 };
 
 // From first-person-body.txt next to the program, read once a second: "off", or how far the body stands behind the eyes
-// then how near to the eyes the picture starts, then how far under the eyes the head is
+// then how near to the eyes the picture starts (0: as the game has it), then how far under the eyes the head is. A nearer
+// start than the game's leaves less depth for everything far: the sky and the effects flickered with 5
 struct Wish
 {
     bool IsOff{};
-    float Back{14.f};
-    float Near{5.f};
+    float Back{19.f};
+    float Near{0.f};
     float Under{12.f};
+    float Lean{59.f}; // how far forward the feet go, seen from above; parts higher up go less far
 };
 
 const Wish& WishNow() noexcept
@@ -178,6 +222,8 @@ const Wish& WishNow() noexcept
             s_wish.Near = cNumber;
         else if (numbers == 3)
             s_wish.Under = cNumber;
+        else if (numbers == 4)
+            s_wish.Lean = cNumber;
     }
     return s_wish;
 }
@@ -271,19 +317,32 @@ void FirstPersonBody::Draw() noexcept
     }
 
     static const Names s_names; // made once, the game counts how often each is in use
+    static std::unordered_map<Placed*, Kept> s_kept;
+    EachPlaced(pBody,
+               [&](Placed& aWorld)
+               {
+                   const auto it = s_kept.find(&aWorld);
+                   if (it != s_kept.end() && std::memcmp(&aWorld, &it->second.Made, sizeof(Placed)) == 0)
+                       aWorld = it->second.Was;
+               });
+    s_kept.clear();
     const auto cNode = [&](const BSFixedString& acName) { return pBody->GetByName(const_cast<BSFixedString&>(acName)); };
 
     NiAVObject* pHead = nullptr;
-    NiAVObject* pEyes = pCamera->TESCamera::cameraRoot.object;
+    NiNode* pRoot = pCamera->TESCamera::cameraRoot.object;
+    NiAVObject* pEyes = pRoot;
+    // The picture is taken from the lens, which the feel of a blow pushes and turns on top: a punch leans it forward and
+    // down, and a body placed by the unmoved eyes then had its shoulders all over the picture
+    NiAVObject* pLens = pRoot && pRoot->children.length && pRoot->children.data[0] ? pRoot->children.data[0] : pEyes;
     if (NiNode* pArms = pPlayer->GetNiNode(); pEyes && pArms != pBody)
         LiftGlow(pArms, pEyes, s_names.Magic);
     const Wish& wish = WishNow();
     SetLookWhileSitting(!wish.IsOff);
-    bool isShown = !wish.IsOff && pEyes && !pPlayer->IsDead() && !pPlayer->actorState.IsKnockedDown() && !(pPlayer->race && pPlayer->race->formID == kWerewolf) && !pPlayer->IsVampireLord() && (pHead = cNode(s_names.Head));
+    bool isShown = !wish.IsOff && pEyes && !CombatMovesService::IsRooted() && !IsInAir(pPlayer) && !(UI::Get() && UI::Get()->GetMenuOpen(s_names.TweenMenu)) && !pPlayer->IsDead() && !pPlayer->actorState.IsKnockedDown() && !(pPlayer->race && pPlayer->race->formID == kWerewolf) && !pPlayer->IsVampireLord() && (pHead = cNode(s_names.Head));
     if (isShown)
     {
         // In a flip or a roll the head is nowhere near the eyes, and the body would be all over the picture
-        const float cBelow = WorldOf(pEyes).At.z - WorldOf(pHead).At.z;
+        const float cBelow = WorldOf(pLens).At.z - WorldOf(pHead).At.z;
         isShown = cBelow > -25.f && cBelow < 60.f;
     }
     if (!isShown)
@@ -303,17 +362,44 @@ void FirstPersonBody::Draw() noexcept
     // little smaller from the ground up, so the feet stay where they are and nothing is pulled out of shape
     const Vec cGround = WorldOf(pBody).At;
     const float cTall = WorldOf(pHead).At.z - cGround.z;
-    const float cSize = cTall > 30.f ? std::clamp((WorldOf(pEyes).At.z - wish.Under - cGround.z) / cTall, 0.75f, 1.f) : 1.f;
-    // And the head goes where the eyes are, less a step back
+    const float cSize = cTall > 30.f ? std::clamp((WorldOf(pLens).At.z - wish.Under - cGround.z) / cTall, 0.75f, 1.f) : 1.f;
+    // And the head goes where the eyes are, less a step back: long enough that shoulders and collar are not right in front
+    // of the eyes, where the picture would cut them open
+    const float cBack = wish.Back;
     const Vec cHead = cGround + (WorldOf(pHead).At - cGround) * cSize;
     const Vec cAhead{std::sin(pPlayer->rotation.z), std::cos(pPlayer->rotation.z), 0.f};
-    const Vec cBy{WorldOf(pEyes).At.x - cAhead.x * wish.Back - cHead.x, WorldOf(pEyes).At.y - cAhead.y * wish.Back - cHead.y, 0.f};
+    Vec cBy{WorldOf(pLens).At.x - cAhead.x * cBack - cHead.x, WorldOf(pLens).At.y - cAhead.y * cBack - cHead.y, 0.f};
 
+    // Some movements hold the body higher or further forward than the eyes expect, and the shoulders would fill the
+    // picture. Neck, shoulders and chest stay below the eyes and behind them, the body goes down and back as far as that takes
+    float high = 0.f, forward = 0.f;
+    for (const BSFixedString* pName : {&s_names.Neck, &s_names.LeftArm, &s_names.RightArm, &s_names.Chest})
+    {
+        NiAVObject* pPart = cNode(*pName);
+        if (!pPart)
+            continue;
+        const Vec cAt = cGround + (WorldOf(pPart).At - cGround) * cSize + cBy - WorldOf(pLens).At;
+        high = std::max(high, cAt.z + wish.Under + 5.f);
+        forward = std::max(forward, glm::dot(cAt, cAhead) + cBack - 8.f);
+    }
+    cBy.z -= std::min(high, 60.f);
+    const float cPush = std::min(forward, 40.f);
+
+    EachPlaced(pBody, [&](Placed& aWorld) { s_kept[&aWorld].Was = aWorld; });
+
+    // Feet right under a body that stands behind the eyes are never in the picture, not even with a kick. So the body
+    // slants: nothing at the height of the head, all of it at the ground. Sneaking and sitting leave it straight
+    const float cTop = cHead.z + cBy.z;
+    const float cHigh = cHead.z - cGround.z;
+    const float cStanding = std::clamp((cHigh - 80.f) / 25.f, 0.f, 1.f);
+    const float cLean = wish.Lean * cStanding;
     uint32_t bones = 0;
     const auto cMove = [&](Placed& aWorld)
     {
         aWorld.At = cGround + (aWorld.At - cGround) * cSize + cBy;
         aWorld.Scale *= cSize;
+        const float cDown = std::clamp((cTop - aWorld.At.z) / std::max(cHigh, 30.f), 0.f, 1.f);
+        aWorld.At = aWorld.At + cAhead * (cLean * cDown - cPush * (1.f - cDown * cStanding));
     };
     EachBelow(pBody,
               [&](NiAVObject* apNode)
@@ -341,4 +427,5 @@ void FirstPersonBody::Draw() noexcept
         Shrink(pBody, s_names.LeftArm);
         Shrink(pBody, s_names.RightArm);
     }
+    EachPlaced(pBody, [&](Placed& aWorld) { s_kept[&aWorld].Made = aWorld; });
 }

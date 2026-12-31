@@ -4,6 +4,11 @@
 #include <Packet.hpp>
 #include <Services/AroundService.h>
 #include <Services/BattleService.h>
+#include <Services/SquadService.h>
+#include <Services/RuinService.h>
+#include <Services/ExecutionService.h>
+#include <Services/ShackleService.h>
+#include <Services/PrisonService.h>
 
 #include <Events/CharacterRemoveEvent.h>
 #include <Events/OwnershipTransferEvent.h>
@@ -65,11 +70,17 @@ Console::Setting bDoubleJump{"Gameplay:bDoubleJump", "Jump again in the air for 
 Console::Setting bNpcArmsByDistance{"Gameplay:bNpcArmsByDistance", "People and enemies fight with a blade up close and with a bow, a staff or spells from far away, if they carry both", false};
 Console::Setting bNpcJumpAttack{"Gameplay:bNpcJumpAttack", "People and enemies with a sword, an axe or a mace jump at whoever they fight now and then, better fighters more often. Needs the jump attack in the mod pack", false};
 Console::Setting uMovingCharacters{"Gameplay:uMovingCharacters", "How many characters a player's game moves around them, dead ones and horses among them. Skyrim by itself stops at 128 and leaves the rest standing frozen. 128 to 512", 128u};
+Console::Setting uExecutions{"Gameplay:uExecutions", "People lose their heads on the block of a city. 0 never, 1 whoever is brought there with bound hands, 2 for tests: anybody", 0u};
+Console::Setting uExecutionMinutes{"Gameplay:uExecutionMinutes", "So often a city executes one of its captives by itself while players are around, in minutes, roughly. 0 never", 180u};
+Console::Setting bGore{"Gameplay:bGore", "Heads, arms, legs and halves come off people who are killed with a blade or an axe. Never children. Needs the togethergore files in the mod pack", false};
+Console::Setting uGoreChance{"Gameplay:uGoreChance", "How likely that is, in percent of the normal chance (about every third deadly blow). 0 to 1000", 100u};
 Console::Setting bSpecialAttacks{"Gameplay:bSpecialAttacks", "The godswords and the other relics have their special attacks, on the Y key or the middle mouse button. Needs TogetherRelics.esp in the mod pack", false};
 Console::Setting uSpecialEnergy{"Gameplay:uSpecialEnergy", "How much energy for special attacks comes back in a minute. Most of them cost 50 of 100", 20u};
+Console::Setting bMartialArts{"Gameplay:bMartialArts", "Bare hands know kicks, combinations, grips, throws and takedowns. Needs their animations (TgFst) in the mod pack", false};
+Console::Setting bTakedowns{"Gameplay:bTakedowns", "Thieves may take people down from behind and stab them. Needs the animations TgFstSlay and TgFstSlain in the mod pack", false};
 Console::Setting uEnemyNoticeTimes{"Gameplay:uEnemyNoticeTimes", "Enemies notice players from this many times further away, by sight and by the sound of their steps. 1 to 10, 1 is as Skyrim has it", 1u};
 Console::Setting uEnemyHealPercent{"Gameplay:uEnemyHealPercent", "How much of their health comes back every second to people, enemies and animals who are not fighting, in percent (0 to 10). 0 leaves it to the game", 0u};
-Console::Setting uFreezeSeconds{"Gameplay:uFreezeSeconds", "How long Ice Barrage and the Ice Cleave hold somebody. 0 to 60", 10u};
+Console::Setting uFreezeSeconds{"Gameplay:uIceHoldSeconds", "How long Ice Barrage and the Ice Cleave hold somebody: the ice, and four seconds flat on the ground. 0 to 60", 7u};
 // ModPolicy Stuff
 Console::Setting bEnableModCheck{"ModPolicy:bEnableModCheck", "Refuse clients whose mods do not match Data/loadorder.txt", false, Console::SettingsFlags::kLocked};
 Console::Setting bAllowSKSE{"ModPolicy:bAllowSKSE", "Allow players using SKSE to join. Applies even when bEnableModCheck is off", true, Console::SettingsFlags::kLocked};
@@ -191,6 +202,7 @@ ServerSettings GetSettings(const Player* apPlayer)
     settings.DoubleJumpEnabled = bDoubleJump;
     settings.SpecialEnergyPerMinute = bSpecialAttacks ? uSpecialEnergy.value_as<uint32_t>() : 0;
     settings.TerritoryMapEnabled = bTerritoryMap;
+    settings.GoreEnabled = bGore;
     settings.EnemyNoticeTimes = std::min(std::max(uEnemyNoticeTimes.value_as<uint32_t>(), 1u), 10u);
     settings.EnemyHealPercent = std::min(uEnemyHealPercent.value_as<uint32_t>(), 10u);
     settings.QuickCastEnabled = GameServer::Get()->GetWorld().GetWorldStoreService().IsQuickCaster(apPlayer);
@@ -461,12 +473,54 @@ void GameServer::BindServerCommands()
         });
 
     m_commands.RegisterLineCommand(
+        "shackle", "Bound people and prisoner carts, without anything it says what there is",
+        [this](Console::ArgStack& aStack)
+        {
+            const auto cLine = aStack.Pop<String>();
+            m_pWorld->ctx().at<ShackleService>().Command(std::string(cLine.c_str(), cLine.size()));
+        });
+
+    m_commands.RegisterLineCommand(
+        "prison", "Players who are locked up, without anything it says who",
+        [this](Console::ArgStack& aStack)
+        {
+            const auto cLine = aStack.Pop<String>();
+            m_pWorld->ctx().at<PrisonService>().Command(std::string(cLine.c_str(), cLine.size()));
+        });
+
+    m_commands.RegisterLineCommand(
+        "execution", "The blocks of the cities: /execution, /execution now <city> [count] [hour], stop <city>, spare <city>, stir <city> beg|protest|block, rescue <city>",
+        [this](Console::ArgStack& aStack)
+        {
+            const auto cLine = aStack.Pop<String>();
+            m_pWorld->ctx().at<ExecutionService>().Command(std::string(cLine.c_str(), cLine.size()));
+        });
+
+    m_commands.RegisterLineCommand(
+        "ruin", "Houses and walls: /ruin, /ruin list <place>, /ruin <place> <number or all> burn, hit <damage>, open, fall, frame or whole",
+        [this](Console::ArgStack& aStack)
+        {
+            const auto cLine = aStack.Pop<String>();
+            m_pWorld->ctx().at<RuinService>().Command(std::string(cLine.c_str(), cLine.size()));
+        });
+
+    m_commands.RegisterLineCommand(
+        "gate", "City gates, siege camps and rams, without anything it says how they stand",
+        [this](Console::ArgStack& aStack)
+        {
+            const auto cLine = aStack.Pop<String>();
+            m_pWorld->ctx().at<BattleService>().GateCommand(std::string(cLine.c_str(), cLine.size()));
+        });
+
+    m_commands.RegisterLineCommand(
         "battle", "The battle for a city: /battle defend [imperials or argonians], /battle attack, /battle stop, /battle status",
         [this](Console::ArgStack& aStack)
         {
             const auto cLine = aStack.Pop<String>();
             m_pWorld->ctx().at<BattleService>().Command(std::string(cLine.c_str(), cLine.size()));
         });
+
+    m_commands.RegisterCommand<>("squads", "Whom each player leads and what they do", [this](Console::ArgStack&) { spdlog::get("ConOut")->info("{}", m_pWorld->ctx().at<SquadService>().Report()); });
 
     m_commands.RegisterCommand<int64_t, int64_t>(
         "SetTime", "Set ingame hour and minute",

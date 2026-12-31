@@ -10,6 +10,7 @@
 #include <SaveLoad.h>
 
 #include <PlayerCharacter.h>
+#include <EquipManager.h>
 #include <Forms/TESNPC.h>
 #include <Forms/BGSOutfit.h>
 #include <Forms/TESRace.h>
@@ -1491,6 +1492,27 @@ void StartWithNewFace() noexcept
     pPlayer->QueueUpdate();
 }
 
+// What new players start with
+constexpr const char* kFlutedPlugin = "TogetherFlutedArmor.esp";
+constexpr const char* kMetalsPlugin = "TogetherMetals.esp";
+constexpr uint32_t kIronHelm = 0x824, kIronBody = 0x825, kIronGauntlets = 0x826, kIronGreaves = 0x827;
+constexpr uint32_t kIronScimitar = 0x811, kIronKiteshield = 0x821;
+
+static uint32_t StartGear(const char* acpPlugin, uint32_t aId) noexcept
+{
+    const Mod* pMod = ModManager::Get()->GetByName(acpPlugin);
+    return pMod && pMod->IsLoaded() ? pMod->GetFormId(aId) : 0;
+}
+
+void PutOnStartHelm() noexcept
+{
+    PlayerCharacter* pPlayer = PlayerCharacter::Get();
+    const uint32_t cHelm = StartGear(kFlutedPlugin, kIronHelm);
+    TESForm* pHelm = pPlayer && cHelm ? TESForm::GetById(cHelm) : nullptr;
+    if (pHelm)
+        EquipManager::Get()->Equip(pPlayer, pHelm, nullptr, 1, nullptr, false, true, false, false);
+}
+
 void ResetForNewCharacter(World& aWorld) noexcept
 {
     PlayerCharacter* pPlayer = PlayerCharacter::Get();
@@ -1507,16 +1529,32 @@ void ResetForNewCharacter(World& aWorld) noexcept
     // Flames and Healing, like a new game (racial powers come with the race); no perks, shouts or dragon souls
     for (uint32_t spellId : {0x00012FCDu, 0x00012FCCu})
         fresh.Spells.push_back(spellId);
-    // Prisoner's rags and shoes, worn
-    for (uint32_t itemId : {0x0003C9FEu, 0x0003CA00u})
+    // Iron fluted armor, the iron scimitar and kiteshield worn, a hunting bow with iron arrows in the bag. The helmet goes on
+    // after the race menu (PutOnStartHelm), or nobody sees the face they're making.
+    const auto cGive = [&](uint32_t aFormId, int32_t aCount, bool aWorn)
     {
         Inventory::Entry entry{};
-        if (!aWorld.GetModSystem().GetServerModId(itemId, entry.BaseId))
-            continue;
-        entry.Count = 1;
-        entry.ExtraWorn = true;
+        if (!aFormId || !TESForm::GetById(aFormId) || !aWorld.GetModSystem().GetServerModId(aFormId, entry.BaseId))
+            return false;
+        entry.Count = aCount;
+        entry.ExtraWorn = aWorn;
         fresh.Items.Entries.push_back(std::move(entry));
+        return true;
+    };
+    if (cGive(StartGear(kFlutedPlugin, kIronBody), 1, true))
+    {
+        cGive(StartGear(kFlutedPlugin, kIronGauntlets), 1, true);
+        cGive(StartGear(kFlutedPlugin, kIronGreaves), 1, true);
+        cGive(StartGear(kFlutedPlugin, kIronHelm), 1, false);
     }
+    else // the armor's plugin is missing: prisoner's rags and shoes
+        for (uint32_t itemId : {0x0003C9FEu, 0x0003CA00u})
+            cGive(itemId, 1, true);
+    if (!cGive(StartGear(kMetalsPlugin, kIronScimitar), 1, true))
+        cGive(0x00012EB7, 1, true); // Iron Sword
+    cGive(StartGear(kMetalsPlugin, kIronKiteshield), 1, true);
+    cGive(0x00013985, 1, false);  // Hunting Bow
+    cGive(0x0001397D, 60, false); // Iron Arrow
     fresh.Nature = OwnNature::MakeNone();
     ApplyState(aWorld, fresh);
     ApplyFollowers(fresh);

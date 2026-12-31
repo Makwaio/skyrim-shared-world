@@ -28,6 +28,11 @@ struct HandsService
 
     // Before a picture is drawn, every body stands where it stands in it
     void Bend() noexcept;
+    // Both hands of somebody on something, and the whole of them moved by acShift. Right before a picture is drawn. aLeftAt keeps
+    // where the body was left, so that nothing is done twice while the game stands still
+    static void Hold(Actor* apActor, const glm::vec3& acLeft, const glm::vec3& acRight, const glm::vec3& acShift, float aHow, std::array<float, 3>& aLeftAt) noexcept;
+    // Somebody on a ladder: where the hands take hold of it, where the ankles are, and which way it goes up
+    static void Climb(Actor* apActor, const glm::vec3& acLeft, const glm::vec3& acRight, const glm::vec3& acLeftFoot, const glm::vec3& acRightFoot, const glm::vec3& acAhead, float aHow, std::array<float, 3>& aLeftAt) noexcept;
     // Somebody moves them already, by the hand of somebody else
     [[nodiscard]] bool IsLed(uint32_t aFormId) const noexcept;
 

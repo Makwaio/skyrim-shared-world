@@ -46,6 +46,7 @@ struct WorldMemoryService
     ~WorldMemoryService() noexcept = default;
 
     TP_NOCOPYMOVE(WorldMemoryService);
+    friend struct PrisonService; // it keeps what a prisoner carried, written the same way
 
     // Someone picked up a thing like this that was lying around, a moment ago
     [[nodiscard]] bool WasJustPickedUp(const GameId& acForm) const noexcept;
@@ -60,6 +61,8 @@ struct WorldMemoryService
     // The same without a word. Plugin in lower case. False when they weren't dead
     // aIsHere: they stand up where they lie, called by the Dragonborn, instead of waking up at home
     bool BringBack(const std::string& acPlugin, uint32_t aId, bool aIsHere = false) noexcept;
+    uint32_t RaiseAll(const std::string& acCity) noexcept;
+    [[nodiscard]] bool IsStoryDeath(const std::string& acPlugin, uint32_t aId) const noexcept;
     // Somebody whom no game has loaded loses all they carry of this item (plugin|id). Plugin in lower case. False when there is nothing to take
     bool TakeFromFar(const std::string& acPlugin, uint32_t aId, const std::string& acItem) noexcept;
     // Something somebody dropped is picked up without a player: gone in every game. False when it isn't that, or isn't there any more
@@ -87,6 +90,9 @@ struct WorldMemoryService
     // aIsVictim: of a battle for their city
     bool KillFar(const std::string& acPlugin, uint32_t aId, bool aIsLair = false, bool aIsForQuest = false, bool aIsVictim = false) noexcept;
     [[nodiscard]] bool IsKilled(const std::string& acPlugin, uint32_t aId) const noexcept;
+    [[nodiscard]] bool DiedForStory(const std::string& acPlugin, uint32_t aId) const noexcept; // and doesn't come back
+    // Where somebody was when the last player went away, only under the sky: the world as plugin|id. Plugin in lower case
+    [[nodiscard]] std::optional<std::pair<std::string, glm::vec3>> WhereLeft(const std::string& acPlugin, uint32_t aId) const noexcept;
     // Somebody carried this body somewhere else, it lies there in every game from now on. Plugin in lower case. acCell and acWorld:
     // plugin|id, indoors only the cell, outdoors only the world. False when there's no such body, or it has to stay where it is
     bool LayBody(const std::string& acPlugin, uint32_t aId, const std::string& acCell, const std::string& acWorld, const glm::vec3& acPosition) noexcept;
@@ -110,6 +116,8 @@ struct WorldMemoryService
     void KeepObject(entt::entity aEntity) noexcept;
     // The same for what's left on a body
     void KeepBody(entt::entity aEntity) noexcept;
+    // A game cleared the body away. True when it's gone for everybody
+    bool ClearAway(entt::entity aBody) noexcept;
     // Where the last player left an NPC, how hurt, and for random enemies who it was and what it carried
     void KeepNpc(entt::entity aEntity) noexcept;
     // Someone else's game loads it now. True when that game has to make it like the server has it.
@@ -118,6 +126,8 @@ struct WorldMemoryService
     void WentHome(const std::string& acPlugin, uint32_t aId) noexcept;
     // The player this one follows, if they're here
     [[nodiscard]] Player* GetFollowed(const GameId& acId) const noexcept;
+    // Everybody who goes along with a player right now: skyrim.esm:01a689, and whom they follow
+    [[nodiscard]] std::vector<std::pair<std::string, Player*>> AllFollowed() const noexcept;
 
   protected:
     void OnUpdate(const UpdateEvent&) noexcept;
@@ -152,9 +162,15 @@ struct WorldMemoryService
         double CarriedAt{};
         std::string By; // who did, plugin and id
         bool Beast{};   // no person, those are back sooner
+        double Turn{};  // a villager: the in-game day of this world when it's their turn to come back. 0: nobody of a village, or not given yet
         [[nodiscard]] bool HasPlace() const noexcept { return Buried || !Cell.empty() || !World.empty(); }
     };
     [[nodiscard]] bool IsBack(const Key& acKey, const KillRecord& acRecord) const noexcept;
+    [[nodiscard]] bool IsGuard(const Key& acKey) const noexcept;
+    // Every dead villager without a turn gets one, whoever died first goes first
+    void GiveTurns() noexcept;
+    [[nodiscard]] bool IsWatched(const KillRecord& acRecord) const noexcept;
+    std::set<Key> m_stored; // containers a player has put something in
     struct RollRecord
     {
         double Age{};

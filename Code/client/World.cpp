@@ -32,13 +32,22 @@
 #include <Services/DragonbornService.h>
 #include <Services/HandsService.h>
 #include <Services/BattleService.h>
+#include <Services/GateService.h>
 #include <Services/TerritoryService.h>
+#include <Services/CompassService.h>
 #include <Services/AroundService.h>
 #include <Services/CityFloorService.h>
 #include <Services/CombatMovesService.h>
 #include <Services/NpcMovesService.h>
 #include <Services/RiderService.h>
+#include <Services/RuinService.h>
+#include <Services/ShackleService.h>
+#include <Services/PrisonService.h>
 #include <Services/SpecialAttackService.h>
+#include <Services/BrawlService.h>
+#include <Services/TakedownService.h>
+#include <Services/GoreService.h>
+#include <Services/ExecutionService.h>
 #include <Services/NpcTalkService.h>
 #include <Services/OwnCrimesService.h>
 #include <Services/VoiceService.h>
@@ -75,9 +84,16 @@ World::World()
     ctx().emplace<StringCacheService>(m_dispatcher);
     ctx().emplace<CombatService>(*this, m_transport, m_dispatcher);
     ctx().emplace<CombatMovesService>(*this, m_dispatcher, m_transport);
+    ctx().emplace<GoreService>(*this, m_dispatcher, m_transport);
+    ctx().emplace<ExecutionService>(*this, m_dispatcher, m_transport);
     ctx().emplace<SpecialAttackService>(*this, m_dispatcher, m_transport, ctx().at<ImguiService>());
+    ctx().emplace<BrawlService>(*this, m_dispatcher, m_transport);
+    ctx().emplace<TakedownService>(*this, m_dispatcher, m_transport);
     ctx().emplace<NpcMovesService>(*this, m_dispatcher, m_transport);
     ctx().emplace<RiderService>(*this, m_dispatcher, m_transport);
+    ctx().emplace<RuinService>(*this, m_dispatcher, m_transport, ctx().at<ImguiService>());
+    ctx().emplace<ShackleService>(*this, m_dispatcher, m_transport);
+    ctx().emplace<PrisonService>(*this, m_dispatcher, m_transport);
     ctx().emplace<WeatherService>(*this, m_transport, m_dispatcher);
     ctx().emplace<MapService>(*this, m_dispatcher, m_transport);
     ctx().emplace<SharedWorldService>(*this, m_dispatcher, m_transport);
@@ -91,8 +107,10 @@ World::World()
     ctx().emplace<NpcTalkService>(*this, m_dispatcher, m_transport, ctx().at<ImguiService>());
     ctx().emplace<DragonbornService>(*this, m_dispatcher, m_transport);
     ctx().emplace<HandsService>(*this, m_dispatcher, m_transport);
+    ctx().emplace<GateService>(*this, m_dispatcher, m_transport, ctx().at<ImguiService>());
     ctx().emplace<BattleService>(*this, m_dispatcher, m_transport, ctx().at<ImguiService>());
     ctx().emplace<TerritoryService>(*this, m_dispatcher, m_transport, ctx().at<ImguiService>());
+    ctx().emplace<CompassService>(*this, m_dispatcher, m_transport, ctx().at<ImguiService>());
     ctx().emplace<CityFloorService>(*this, m_dispatcher);
     ctx().emplace<AroundService>(*this, m_dispatcher, m_transport);
     ctx().emplace<VoiceService>(*this, m_dispatcher, m_transport, ctx().at<ImguiService>());

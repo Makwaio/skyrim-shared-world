@@ -44,6 +44,7 @@ struct BattleMuster
     size_t City{};     // it belongs to
     uint32_t Folk{};   // grown-ups who live there
     std::span<const BattleGround::Point> Poles; // for flags, the main one last
+    const char* cpOwner{}; // whose it is on the first day, when that isn't who has its city
 
     // The cities first, in the order of BattleGround::All(), nine villages, the camps, and whatever was built later. New ones only at the end
     [[nodiscard]] static std::span<const BattleMuster> All() noexcept;
@@ -51,6 +52,27 @@ struct BattleMuster
     [[nodiscard]] static const BattleMuster* At(size_t aPlace) noexcept;
     // Where the flags of a city or a village stand, so many of them, the main one last. None for a place that has no spots for them yet
     [[nodiscard]] static std::vector<BattleGround::Point> FlagsAt(size_t aPlace, size_t aCount) noexcept;
-    // In a city a flag stands at one of the goals of its ground: which
+    struct FlagLie // how the ring of a flag lies on the ground: degrees for SetAngle, units above its spot
+    {
+        float TiltX{}, TiltY{}, Lift{};
+    };
+    [[nodiscard]] static FlagLie LieOf(size_t aPlace, size_t aFlag, size_t aCount) noexcept;
+    [[nodiscard]] static std::vector<BattleGround::Point> SpotsOf(size_t aPlace) noexcept; // where the flags stand, the main one last
+    struct Outpost // beside a road that leads there, where a few of those who wait keep watch
+    {
+        size_t Hold{}; // the place
+        BattleGround::Point At;
+        int16_t Turn{}; // degrees, down the road and away from the place
+        uint8_t Count{};
+        BattleGround::Point Men[4]; // two who watch the road, then two at the fire
+    };
+    [[nodiscard]] static std::span<const Outpost> OutpostsOf(size_t aPlace) noexcept;
+    [[nodiscard]] static std::span<const Outpost> Outposts() noexcept; // by place
+    // Where some of them stand guard in the place itself and which way they look, the most important ones first. Not more than kMostGuards
+    static constexpr size_t kMostGuards = 12;
+    [[nodiscard]] static std::vector<Door> GuardsOf(size_t aPlace) noexcept;
+    // How far around one of them a man counts. Where two of them are close to each other it's half the way, so nobody counts at both
+    [[nodiscard]] static float ReachOf(std::span<const BattleGround::Point> aFlags, size_t aFlag) noexcept;
+    // A flag stands at one of the goals of the ground: which
     [[nodiscard]] static size_t FlagGoal(size_t aCity, size_t aFlag, size_t aCount) noexcept;
 };

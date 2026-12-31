@@ -7,6 +7,7 @@
 #include <Services/SharedWorldService.h>
 #include <Services/TransportService.h>
 
+#include <Services/GateService.h>
 #include <Events/ActivateEvent.h>
 #include <Events/DisconnectedEvent.h>
 #include <Events/LockChangeEvent.h>
@@ -342,7 +343,7 @@ void WorldMarksService::OnDisconnected(const DisconnectedEvent&) noexcept
 
 void WorldMarksService::Report(const TESObjectREFR* apObject, uint8_t aKind, bool aMoved) noexcept
 {
-    if (!apObject || apObject->IsTemporary() || !m_transport.IsOnline())
+    if (!apObject || apObject->IsTemporary() || !m_transport.IsOnline() || GateService::IsGate(apObject->formID))
         return;
     auto& known = m_marks[apObject->formID];
     const bool cNew = known.Kind != aKind || !known.Applied;
@@ -973,6 +974,8 @@ void WorldMarksService::Look(uint32_t aFormId) noexcept
 
 void WorldMarksService::Apply(TESObjectREFR* apObject, uint8_t aKind, bool aAgain, bool aMoved) noexcept
 {
+    if (GateService::IsGate(apObject->formID)) // the server has more to say about those
+        return;
     const auto cType = apObject->baseForm->formType;
     const auto cSetHarvested = [apObject](bool aHarvested)
     {
@@ -1052,6 +1055,8 @@ void WorldMarksService::Apply(TESObjectREFR* apObject, uint8_t aKind, bool aAgai
 // Doors without a loading screen, and plants. Not locks, people lock their shops in the evening. And nothing somebody is just using
 bool WorldMarksService::IsOff(TESObjectREFR* apObject, const Mark& acMark) const noexcept
 {
+    if (GateService::IsGate(apObject->formID))
+        return false;
     if (!apObject->baseForm || !apObject->GetNiNode() || m_look.count(apObject->formID) || m_npcDoors.count(apObject->formID))
         return false;
     const auto cType = apObject->baseForm->formType;

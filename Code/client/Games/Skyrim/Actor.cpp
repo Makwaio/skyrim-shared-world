@@ -25,7 +25,10 @@
 #include <Events/DialogueEvent.h>
 #include <Games/Misc/MenuTopicManager.h>
 #include <Events/HitEvent.h>
+#include <Services/BattleService.h>
+#include <Services/TrainingPartner.h>
 #include <Services/DragonbornService.h>
+#include <Services/ExecutionService.h>
 #include <Services/NpcTalkService.h>
 #include <Services/OwnCrimesService.h>
 #include <Events/RemoveSpellEvent.h>
@@ -1240,7 +1243,7 @@ void Actor::Kill() noexcept
 {
     // Never kill players
     ActorExtension* pExtension = GetExtension();
-    if (pExtension->IsPlayer())
+    if (pExtension->IsPlayer() || TrainingPartner::IsOne(this))
         return;
 
     // Only a player can kill somebody who is protected, and this names nobody. They went down and got up again, dead in one game and
@@ -1405,14 +1408,33 @@ bool TP_MAKE_THISCALL(HookDamageActor, Actor, float aDamage, Actor* apHitter, bo
 {
     if (DragonbornService::IsPeace(apHitter, apThis))
         return false;
+    if (ExecutionService::Refuses(apThis, apHitter)) // who waits for the block
+        return false;
     DragonbornService::OnBlow(apHitter, apThis);
     aDamage = DragonbornService::Weigh(apHitter, apThis, aDamage);
+    if (apHitter)
+        aDamage = BattleService::HoldBack(apHitter->formID, apThis->formID, aDamage, apThis->GetActorValue(ActorValueInfo::kHealth));
     if (apHitter)
         World::Get().GetRunner().Trigger(HitEvent(apHitter->formID, apThis->formID));
 
     float realDamage = GameplayFormulas::CalculateRealDamage(apThis, aDamage, aKillMove);
 
     float currentHealth = apThis->GetActorValue(ActorValueInfo::kHealth);
+    if (realDamage > 0.f && currentHealth > 0.f && currentHealth - realDamage < 1.f && (BattleService::IsUndying(apThis->formID) || TrainingPartner::IsOne(apThis)))
+    {
+        const float cKept = std::max(currentHealth - 1.f, 0.f); // Sovngarde Waits
+        aDamage *= cKept / realDamage;
+        realDamage = cKept;
+        aKillMove = false;
+    }
+    if (realDamage > 0.f && currentHealth > 0.f && currentHealth - realDamage < 1.f && BattleService::OnlyGoesDown(apThis, apHitter))
+    {
+        const float cKept = std::max(currentHealth - 1.f, 0.f);
+        aDamage *= cKept / realDamage;
+        realDamage = cKept;
+        aKillMove = false;
+        BattleService::WentDown(apThis);
+    }
     bool wouldKill = (currentHealth - realDamage) <= 0.f;
 
     const auto* pExHittee = apThis->GetExtension();
@@ -1690,6 +1712,28 @@ uint64_t TP_MAKE_THISCALL(HookProcessResponse, void, DialogueItem* apVoice, Acto
     return TiltedPhoques::ThisCall(RealProcessResponse, apThis, apVoice, apTalkingActor, apTalkedToActor);
 }
 
+// The game asks twice for the line somebody is at: is there one, and which. Two threads speak for a soldier in a fight, and now and then the other
+// one goes on to the next line between the two questions, where there is none: a crash (Riften, 30/12). The first answer holds, so no second question
+static TiltedPhoques::Initializer s_askOnce(
+    []()
+    {
+        // test rax, rax; je; (mov rcx, the talk; call for its line;) then what is done with the answer
+        const auto cAskOnce = [](uint8_t* apCode, uint8_t aLoads, uint8_t aFrom, uint8_t aThen, uint8_t aWith)
+        {
+            if (apCode[-5] != 0x48 || apCode[-4] != 0x85 || apCode[-3] != 0xC0 || apCode[-2] != 0x74 || apCode[0] != 0x48 || apCode[1] != aLoads || apCode[2] != aFrom || apCode[3] != 0xE8 || apCode[8] != 0x48 || apCode[9] != aThen || apCode[10] != aWith)
+            {
+                spdlog::error("Spoken lines: the second question isn't where it should be, left alone");
+                return;
+            }
+            for (size_t i = 0; i < 8; ++i)
+                TiltedPhoques::Put<uint8_t>(apCode + i, 0x90);
+        };
+        const VersionDbPtr<uint8_t> cSays(39643);
+        const VersionDbPtr<uint8_t> cSubtitle(37544);
+        cAskOnce(cSays.Get() + 0xDC, 0x8B, 0x0E, 0x8B, 0x08);
+        cAskOnce(cSubtitle.Get() + 0x79E, 0x8B, 0xCB, 0x8B, 0xC8);
+    });
+
 bool TP_MAKE_THISCALL(HookInitiateMountPackage, Actor, Actor* apMount)
 {
     if (apMount && apThis->GetExtension()->IsLocal())
@@ -1731,6 +1775,8 @@ float TP_MAKE_THISCALL(HookSpeakSoundFunction, Actor, const char* apName, uint32
 {
     spdlog::debug("a3: {:X}, a4: {}, a5: {}, a6: {}, a7: {}, a8: {:X}, a9: {:X}, a10: {}, a11: {:X}, a12: {}, a13: {}, a14: {}", (uint64_t)a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14);
 
+    MenuTopicManager::NoteLine(apThis->formID, apName);
+
     // The player having the conversation may not own this NPC. Ambient
     // speech still comes only from the actor's simulation owner.
     const bool cIsPlayerDialogue = MenuTopicManager::IsPlayerDialogueSpeaker(apThis);
@@ -1764,6 +1810,8 @@ float TP_MAKE_THISCALL(HookSpeakSoundFunction, Actor, const char* apName, uint32
 
 float Actor::SpeakSound(const char* pFile, SoundHandle* apHandle)
 {
+    if (!currentProcess || !pFile) // the game reads from it without looking
+        return 0.f;
     static_assert(sizeof(SoundHandle) == 0xC);
     SoundHandle handle{};
     const float cResult = TiltedPhoques::ThisCall(RealSpeakSoundFunction, this, pFile, reinterpret_cast<uint32_t*>(&handle), 0, 0x32, 0, 0, 0, 0, 0, 0, 0, 1, 1);

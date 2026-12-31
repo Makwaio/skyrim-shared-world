@@ -1,7 +1,11 @@
+#include "ArcheryRange.h"
+#include "WarMix.h"
 #include "Musters.h"
 
 #include <algorithm>
 #include <cmath>
+
+#include <Structs/CityGate.h>
 
 namespace
 {
@@ -25,6 +29,11 @@ void Musters::Disband(size_t aPlace) noexcept
     std::erase_if(m_crowds, [&](const Crowd& acCrowd) { return BattleMuster::All()[acCrowd.Post].Hold == aPlace; });
 }
 
+bool Musters::WalksFor(const War::Army& acArmy) const noexcept
+{
+    return std::any_of(m_crowds.begin(), m_crowds.end(), [&](const Crowd& acCrowd) { return acCrowd.Goal && acCrowd.Side == acArmy.Side && *acCrowd.Goal == acArmy.To && BattleMuster::All()[acCrowd.Post].Hold == acArmy.From && acCrowd.Walk.IsOn(); });
+}
+
 void Musters::Tick(War& aWar, const std::vector<Battle::Spot>& acPlayers) noexcept
 {
     const auto posts = BattleMuster::All();
@@ -32,7 +41,7 @@ void Musters::Tick(War& aWar, const std::vector<Battle::Spot>& acPlayers) noexce
     for (Crowd& crowd : m_crowds)
     {
         const uint32_t cFallen = crowd.Walk.TakeFallen();
-        if (const uint32_t cCommanders = crowd.Walk.TakeFallenCaptains(); cCommanders && !crowd.Goal)
+        if (const std::vector<uint32_t> cCommanders = crowd.Walk.TakeFallenLeads(); !cCommanders.empty() && !crowd.Goal)
             aWar.LoseCommanders(crowd.Post, cCommanders);
         if (cFallen && !crowd.Goal)
             aWar.LoseAt(crowd.Post, cFallen);
@@ -46,12 +55,15 @@ void Musters::Tick(War& aWar, const std::vector<Battle::Spot>& acPlayers) noexce
     // An army leaves the city itself, those in the villages just aren't there any more
     for (const War::SetOff& off : aWar.TakeSetOffs())
     {
-        const BattleRoad* pRoad = BattleRoad::Of(off.From, off.To);
+        const War::Army* pArmy = aWar.Find(off.Army);
+        const std::vector<uint8_t> cVia = pArmy && pArmy->From == off.From && pArmy->To == off.To ? pArmy->Via : std::vector<uint8_t>{};
+        const BattleRoad* pRoad = BattleRoad::Along(off.From, cVia, off.To);
         const auto it = std::find_if(m_crowds.begin(), m_crowds.end(), [&](const Crowd& acCrowd) { return !acCrowd.Goal && posts[acCrowd.Post].Hold == off.From && posts[acCrowd.Post].Is != BattleMuster::Kind::kVillage; });
         if (!pRoad || it == m_crowds.end())
             continue;
-        it->Walk.SetOut(*pRoad);
+        it->Walk.SetOut(*pRoad, pArmy ? pArmy->Walk.GetAlive() : 0u);
         it->Goal = off.To;
+        it->Via = cVia;
     }
     // An army that has turned somewhere else takes those who walked off with it along as a number
     std::erase_if(m_crowds, [&](const Crowd& acCrowd) {
@@ -73,10 +85,14 @@ void Musters::Tick(War& aWar, const std::vector<Battle::Spot>& acPlayers) noexce
             if (it->Side != cSide || it->Alone > kForgets)
                 m_crowds.erase(it); // whoever had a body is swept away when nobody looks
             else
+            {
+                it->Walk.SetGuards(aWar.GuardsIn(i));
                 it->Walk.SetWaiting(cWaiting);
+            }
             continue;
         }
-        const BattleRoad* pRound = cIsSeen && cWaiting ? BattleRoad::Of(BattleRoad::kRounds + i, 0) : nullptr;
+        // Nobody walks up and down while the place is stormed: they have joined in, and the battle brings the others
+        const BattleRoad* pRound = cIsSeen && cWaiting && !aWar.IsStormed(posts[i].Hold) ? BattleRoad::Of(BattleRoad::kRounds + i, 0) : nullptr;
         if (!pRound)
             continue;
         Crowd& crowd = m_crowds.emplace_back();
@@ -91,11 +107,47 @@ void Musters::Tick(War& aWar, const std::vector<Battle::Spot>& acPlayers) noexce
         rules.Better = static_cast<float>(aWar.BetterOf(crowd.Side));
         rules.HasCaptains = true;
         rules.HasLord = false;
-        rules.Mix = aWar.MixAt(crowd.Side, posts[i].Hold);
+        rules.Mix = aWar.StockAt(posts[i].Hold);
         std::vector<Battle::Spot> doors;
         for (const BattleMuster::Door& door : cDoors)
             doors.push_back({static_cast<float>(door.At.X), static_cast<float>(door.At.Y), static_cast<float>(door.At.Z)});
         crowd.Walk.Gather(*pRound, rules, std::move(doors), static_cast<uint32_t>(m_random()));
+        // One at each of the outposts first, then the others out there. The posts of the place itself are for its own guards
+        // or for the group that watches the gates: two right behind each gate, one on either side of the way
+        std::vector<Battle::Spot> stands, inside;
+        for (const float side : {1.f, -1.f})
+        {
+            for (const CityGate& gate : CityGate::Of(posts[i].Hold))
+            {
+                const float cX = static_cast<float>(gate.Inside.X - gate.At.X), cY = static_cast<float>(gate.Inside.Y - gate.At.Y), cLong = std::max(std::hypot(cX, cY), 1.f);
+                inside.push_back({static_cast<float>(gate.Inside.X) - cY / cLong * 130.f * side, static_cast<float>(gate.Inside.Y) + cX / cLong * 130.f * side, static_cast<float>(gate.Inside.Z)});
+            }
+        }
+        for (const BattleMuster::Door& guard : BattleMuster::GuardsOf(posts[i].Hold))
+            inside.push_back({static_cast<float>(guard.At.X), static_cast<float>(guard.At.Y), static_cast<float>(guard.At.Z)});
+        const auto cStand = [&](const BattleGround::Point& acAt) { (CityGate::IsWalledIn(posts[i].Hold, acAt.X, acAt.Y) ? inside : stands).push_back({static_cast<float>(acAt.X), static_cast<float>(acAt.Y), static_cast<float>(acAt.Z)}); };
+        for (size_t man = 0; man < 4; ++man)
+        {
+            for (const BattleMuster::Outpost& post : BattleMuster::OutpostsOf(posts[i].Hold))
+            {
+                if (man < post.Count)
+                    cStand(post.Men[man]);
+            }
+        }
+        crowd.Walk.SetWatch(std::move(stands), std::move(inside));
+        // Two archers practice at the range of the place, as long as it has archers
+        const BattleSide::Mix& cHas = rules.Mix;
+        if (const ArcheryRange* pRange = ArcheryRangeAt(posts[i].Hold); pRange && aWar.HasRange(posts[i].Hold) && (WarMix::IsEmpty(cHas) || cHas[WarMix::kBow] || cHas[WarMix::kHorse]))
+        {
+            const float cTurn = static_cast<float>(pRange->Turn) * 3.14159265f / 180.f;
+            std::vector<Battle::Spot> row;
+            for (const float side : {-70.f, 70.f})
+                row.push_back({static_cast<float>(pRange->At.X) + std::cos(cTurn) * side, static_cast<float>(pRange->At.Y) - std::sin(cTurn) * side, static_cast<float>(pRange->At.Z)});
+            crowd.Walk.SetRange(std::move(row));
+        }
+        // A camp is where soldiers live. Everywhere else they rest in the barracks
+        crowd.Walk.SetIndoors(posts[i].Is != BattleMuster::Kind::kCamp && posts[i].Is != BattleMuster::Kind::kHome);
+        crowd.Walk.SetGuards(aWar.GuardsIn(i));
         crowd.Walk.SetWaiting(cWaiting);
     }
     std::erase_if(m_crowds, [](const Crowd& acCrowd) { return acCrowd.Goal && !acCrowd.Walk.IsOn(); });

@@ -39,6 +39,7 @@ BSPointerHandle<Projectile>* Projectile::Launch(BSPointerHandle<Projectile>* apR
     }
 
     pProjectile->fPower = apLaunchData.fPower;
+    SpecialAttackService::OnFlight(pProjectile, result->handle.iBits);
 
     return result;
 }
@@ -80,22 +81,13 @@ BSPointerHandle<Projectile>* TP_MAKE_THISCALL(HookLaunch, BSPointerHandle<Projec
             spdlog::info("Riders: {:X} aims {:.2f} {:.2f}, the game had {:.2f} {:.2f}", pRider->formID, arData.fZAngle, arData.fXAngle, cHeading, cPitch);
     }
 
-    // The dark bow shoots two arrows, side by side
-    static thread_local bool s_isSecond = false;
+    // The dark bow shoots two arrows. The second one leaves right above the first, as it lay on the string, and goes the same way
+    static thread_local const Projectile* s_pFirst = nullptr;
     TESForm* pDragon = nullptr;
-    Actor* pArcher = !s_isSecond && arData.pFromAmmo && arData.pShooter ? Cast<Actor>(arData.pShooter) : nullptr;
+    Actor* pArcher = !s_pFirst && arData.pFromAmmo && arData.pShooter ? Cast<Actor>(arData.pShooter) : nullptr;
     const bool cIsDouble = pArcher && SpecialAttackService::OnShot(pArcher, arData.pFromWeapon, arData.pFromAmmo, pDragon);
     if (pDragon)
         arData.pProjectileBase = pDragon;
-    const auto cAside = [&arData](float aSide)
-    {
-        constexpr float kApart = 6.f, kSpread = 0.008f;
-        arData.Origin.x += std::cos(arData.fZAngle) * kApart * aSide;
-        arData.Origin.y -= std::sin(arData.fZAngle) * kApart * aSide;
-        arData.fZAngle += kSpread * aSide;
-    };
-    if (cIsDouble)
-        cAside(-1.f);
 
     ProjectileLaunchedEvent Event{};
     Event.Origin = arData.Origin;
@@ -135,17 +127,29 @@ BSPointerHandle<Projectile>* TP_MAKE_THISCALL(HookLaunch, BSPointerHandle<Projec
 
     TP_ASSERT(pProjectile, "No projectile found.");
 
+    // How long a player has drawn is used up by the first arrow, the game gave the second the least there is and it fell to the ground
+    if (s_pFirst)
+    {
+        pProjectile->fPower = s_pFirst->fPower;
+        pProjectile->fDamage = s_pFirst->fDamage;
+        spdlog::info("Special attack: both arrows with strength {:.2f}, damage {:.1f}", pProjectile->fPower, pProjectile->fDamage);
+    }
     Event.Power = pProjectile->fPower;
+    SpecialAttackService::OnFlight(pProjectile, result->handle.iBits);
 
     World::Get().GetRunner().Trigger(Event);
 
     if (cIsDouble)
     {
-        cAside(2.f);
-        s_isSecond = true;
+        constexpr float kApart = 2.4f;
+        const float cFlat = std::sin(arData.fXAngle) * kApart; // up from the arrow's own way, not from the ground
+        arData.Origin.x += std::sin(arData.fZAngle) * cFlat;
+        arData.Origin.y += std::cos(arData.fZAngle) * cFlat;
+        arData.Origin.z += std::cos(arData.fXAngle) * kApart;
+        s_pFirst = pProjectile;
         BSPointerHandle<Projectile> second{};
         HookLaunch(&second, arData);
-        s_isSecond = false;
+        s_pFirst = nullptr;
     }
 
     return result;

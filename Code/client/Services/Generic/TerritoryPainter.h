@@ -72,6 +72,7 @@ struct TerritoryPainter
     [[nodiscard]] static std::shared_ptr<Work> DoWork(std::shared_ptr<Work> apBefore, std::vector<TerritoryField::Spot> aCities, std::vector<TerritoryField::Place> aPlaces, std::vector<uint8_t> aSides) noexcept;
     bool Create(ID3D11Device* apDevice, const Work& acWork) noexcept;
     bool CreateMap(ID3D11Device* apDevice, const TerritoryField& acField) noexcept;
+    bool CreateWater(ID3D11Device* apDevice) noexcept;
     bool CopyPicture(ID3D11DeviceContext* apContext, ID3D11RenderTargetView* apTarget) noexcept;
     void Ask(ID3D11DeviceContext* apContext) noexcept; // the point under the pointer
 
@@ -99,7 +100,8 @@ struct TerritoryPainter
     Com<ID3D11BlendState> m_blend;
     Com<ID3D11DepthStencilState> m_noDepth;
     Com<ID3D11RasterizerState> m_raster;
-    Com<ID3D11ShaderResourceView> m_map;
+    Com<ID3D11ShaderResourceView> m_map, m_water;
+    Com<ID3D11SamplerState> m_smooth;
     Com<ID3D11Texture2D> m_picture;
     Com<ID3D11ShaderResourceView> m_pictureView;
 };

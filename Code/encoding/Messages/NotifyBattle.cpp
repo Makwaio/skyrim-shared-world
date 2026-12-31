@@ -39,7 +39,7 @@ void WriteWorth(TiltedPhoques::Buffer::Writer& aWriter, const TiltedPhoques::Vec
     Serialization::WriteVarInt(aWriter, acAll.size());
     for (const NotifyBattle::Worth& worth : acAll)
     {
-        for (const uint32_t cNumber : {worth.People, worth.Captives, worth.GoldPerDay, worth.SoldiersPerDay, worth.Soldiers, worth.MostSoldiers, worth.Gear, worth.Flags})
+        for (const uint32_t cNumber : {worth.People, worth.Captives, worth.GoldPerDay, worth.SoldiersPerDay, worth.Soldiers, worth.MostSoldiers, worth.Gear, worth.Flags, worth.PeopleMost})
             Serialization::WriteVarInt(aWriter, cNumber);
     }
 }
@@ -51,7 +51,7 @@ void ReadWorth(TiltedPhoques::Buffer::Reader& aReader, TiltedPhoques::Vector<Not
     for (uint64_t i = 0; i < cCount && i < kMost; ++i)
     {
         NotifyBattle::Worth worth;
-        for (uint32_t* pNumber : {&worth.People, &worth.Captives, &worth.GoldPerDay, &worth.SoldiersPerDay, &worth.Soldiers, &worth.MostSoldiers, &worth.Gear, &worth.Flags})
+        for (uint32_t* pNumber : {&worth.People, &worth.Captives, &worth.GoldPerDay, &worth.SoldiersPerDay, &worth.Soldiers, &worth.MostSoldiers, &worth.Gear, &worth.Flags, &worth.PeopleMost})
             *pNumber = ReadNumber(aReader);
         aAll.push_back(worth);
     }
@@ -69,7 +69,7 @@ void NotifyBattle::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const no
         Serialization::WriteVarInt(aWriter, cNumber);
     WriteBytes(aWriter, People);
     Serialization::WriteBool(aWriter, CanChildrenDie);
-    for (const uint8_t cNumber : {From, Hold})
+    for (const uint8_t cNumber : {From, Hold, AttackersMind, DefendersMind})
         Serialization::WriteVarInt(aWriter, cNumber);
     Serialization::WriteVarInt(aWriter, Volunteers.size());
     for (const Volunteer& volunteer : Volunteers)
@@ -86,12 +86,53 @@ void NotifyBattle::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const no
         Serialization::WriteVarInt(aWriter, army.Members.size());
         for (const uint32_t cMember : army.Members)
             Serialization::WriteVarInt(aWriter, cMember);
+        Serialization::WriteBool(aWriter, army.Halts);
+        Serialization::WriteVarInt(aWriter, army.Via.size());
+        for (const uint8_t cPlace : army.Via)
+            Serialization::WriteVarInt(aWriter, cPlace);
+        Serialization::WriteVarInt(aWriter, army.Rows.size());
+        if (army.Rows.empty())
+            continue;
+        for (const uint32_t cNumber : {static_cast<uint32_t>(army.Height), static_cast<uint32_t>(army.Turn)})
+            Serialization::WriteVarInt(aWriter, cNumber);
+        for (const Army::Place& place : army.Rows)
+        {
+            for (const uint32_t cNumber : {place.Id, static_cast<uint32_t>(place.X), static_cast<uint32_t>(place.Y)})
+                Serialization::WriteVarInt(aWriter, cNumber);
+        }
     }
     Serialization::WriteVarInt(aWriter, Captives.size());
     for (const Captive& captive : Captives)
     {
         Serialization::WriteVarInt(aWriter, captive.Id);
         Serialization::WriteBool(aWriter, captive.Kneels);
+    }
+    Serialization::WriteVarInt(aWriter, Conjures.size());
+    for (const Conjured& one : Conjures)
+    {
+        Serialization::WriteVarInt(aWriter, one.Id);
+        Serialization::WriteBool(aWriter, one.Defends);
+        Serialization::WriteVarInt(aWriter, one.Is);
+    }
+    Serialization::WriteVarInt(aWriter, Checks.size());
+    for (const Check& check : Checks)
+    {
+        Serialization::WriteVarInt(aWriter, check.Number);
+        Serialization::WriteVarInt(aWriter, check.Who);
+        Serialization::WriteVarInt(aWriter, check.Side);
+        Serialization::WriteVarInt(aWriter, check.Is);
+    }
+    Serialization::WriteVarInt(aWriter, Hunts.size());
+    for (const Hunted& hunted : Hunts)
+    {
+        Serialization::WriteVarInt(aWriter, hunted.Who);
+        Serialization::WriteVarInt(aWriter, hunted.Side);
+    }
+    Serialization::WriteVarInt(aWriter, Titles.size());
+    for (const Titled& titled : Titles)
+    {
+        Serialization::WriteVarInt(aWriter, titled.Id);
+        Serialization::WriteString(aWriter, titled.Name);
     }
     WriteBytes(aWriter, Owners);
     Serialization::WriteVarInt(aWriter, Contested);
@@ -145,9 +186,10 @@ void NotifyBattle::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const no
     Serialization::WriteVarInt(aWriter, Flags.size());
     for (const Flag& flag : Flags)
     {
-        for (const uint8_t cNumber : {flag.Place, flag.Index, flag.Count, flag.Side, flag.Raises, flag.Up})
+        for (const uint8_t cNumber : {flag.Place, flag.Index, flag.Count, flag.Side, flag.Raises, flag.Up, flag.Takers, flag.Holders})
             Serialization::WriteVarInt(aWriter, cNumber);
     }
+    Serialization::WriteVarInt(aWriter, Away);
     Serialization::WriteVarInt(aWriter, Trails.size());
     for (const Trail& trail : Trails)
     {
@@ -156,10 +198,17 @@ void NotifyBattle::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const no
         WriteBytes(aWriter, trail.Places);
         WriteBytes(aWriter, trail.Ahead);
     }
+    Serialization::WriteVarInt(aWriter, Calls.size());
+    for (const Call& call : Calls)
+    {
+        for (const uint32_t cNumber : {call.Id, static_cast<uint32_t>(call.Is), static_cast<uint32_t>(call.State), static_cast<uint32_t>(call.Side), static_cast<uint32_t>(call.Place), call.Seconds})
+            Serialization::WriteVarInt(aWriter, cNumber);
+        Serialization::WriteString(aWriter, call.By);
+    }
     Serialization::WriteVarInt(aWriter, Poles.size());
     for (const Flag& flag : Poles)
     {
-        for (const uint8_t cNumber : {flag.Place, flag.Index, flag.Count, flag.Side, flag.Raises, flag.Up})
+        for (const uint8_t cNumber : {flag.Place, flag.Index, flag.Count, flag.Side, flag.Raises, flag.Up, flag.Takers, flag.Holders})
             Serialization::WriteVarInt(aWriter, cNumber);
     }
     Serialization::WriteVarInt(aWriter, Sworn);
@@ -168,6 +217,48 @@ void NotifyBattle::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const no
     {
         for (const uint8_t cNumber : {wish.Side, wish.What, wish.Place})
             Serialization::WriteVarInt(aWriter, cNumber);
+    }
+    Serialization::WriteVarInt(aWriter, Leaders.size());
+    for (const Leader& leader : Leaders)
+    {
+        for (const uint32_t cNumber : {static_cast<uint32_t>(leader.Side), static_cast<uint32_t>(leader.Is), static_cast<uint32_t>(leader.X), static_cast<uint32_t>(leader.Y), leader.Minutes})
+            Serialization::WriteVarInt(aWriter, cNumber);
+    }
+    Serialization::WriteVarInt(aWriter, Captains.size());
+    for (const Captain& captain : Captains)
+    {
+        for (const uint32_t cNumber : {static_cast<uint32_t>(captain.Is), static_cast<uint32_t>(captain.To), static_cast<uint32_t>(captain.X), static_cast<uint32_t>(captain.Y), captain.Men})
+            Serialization::WriteVarInt(aWriter, cNumber);
+        Serialization::WriteString(aWriter, captain.Name);
+    }
+    Serialization::WriteVarInt(aWriter, Carriers.size());
+    for (const Carrier& carrier : Carriers)
+    {
+        for (const uint32_t cNumber : {carrier.Id, static_cast<uint32_t>(carrier.What), static_cast<uint32_t>(carrier.Side), static_cast<uint32_t>(carrier.Is), static_cast<uint32_t>(carrier.From), static_cast<uint32_t>(carrier.To), carrier.Seconds, carrier.All})
+            Serialization::WriteVarInt(aWriter, cNumber);
+        Serialization::WriteBool(aWriter, carrier.IsAround);
+        if (carrier.What != Carrier::kBird)
+            continue;
+        for (const int32_t cNumber : {carrier.X, carrier.Y, carrier.Z, carrier.ToX, carrier.ToY, carrier.ToZ})
+            Serialization::WriteVarInt(aWriter, static_cast<uint32_t>(cNumber));
+    }
+    Serialization::WriteVarInt(aWriter, Commands);
+    Serialization::WriteVarInt(aWriter, Casts.size());
+    for (const Casting& cast : Casts)
+    {
+        for (const uint32_t cNumber : {cast.Number, cast.Caster, static_cast<uint32_t>(cast.Side), static_cast<uint32_t>(cast.Flags), static_cast<uint32_t>(cast.X), static_cast<uint32_t>(cast.Y)})
+            Serialization::WriteVarInt(aWriter, cNumber);
+    }
+    Serialization::WriteVarInt(aWriter, Goals.size());
+    for (const Goal& goal : Goals)
+    {
+        Serialization::WriteVarInt(aWriter, goal.Is);
+        Serialization::WriteVarInt(aWriter, goal.Side);
+        Serialization::WriteBool(aWriter, goal.IsLater);
+        for (const uint32_t cNumber : {static_cast<uint32_t>(goal.X), static_cast<uint32_t>(goal.Y), goal.Men})
+            Serialization::WriteVarInt(aWriter, cNumber);
+        Serialization::WriteString(aWriter, goal.Place);
+        Serialization::WriteString(aWriter, goal.By);
     }
 }
 
@@ -184,7 +275,7 @@ void NotifyBattle::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexce
         *pNumber = ReadNumber(aReader);
     ReadBytes(aReader, People);
     CanChildrenDie = Serialization::ReadBool(aReader);
-    for (uint8_t* pNumber : {&From, &Hold})
+    for (uint8_t* pNumber : {&From, &Hold, &AttackersMind, &DefendersMind})
         *pNumber = ReadByte(aReader);
     uint64_t count = ReadCount(aReader);
     Volunteers.clear();
@@ -206,6 +297,23 @@ void NotifyBattle::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexce
         const uint64_t cMembers = ReadCount(aReader);
         for (uint64_t member = 0; member < cMembers && member < kMost; ++member)
             army.Members.push_back(ReadNumber(aReader));
+        army.Halts = Serialization::ReadBool(aReader);
+        const uint64_t cVia = ReadCount(aReader);
+        for (uint64_t place = 0; place < cVia && place < kMost; ++place)
+            army.Via.push_back(ReadByte(aReader));
+        if (const uint64_t cRows = ReadCount(aReader))
+        {
+            army.Height = static_cast<int32_t>(ReadNumber(aReader));
+            army.Turn = static_cast<int32_t>(ReadNumber(aReader));
+            for (uint64_t row = 0; row < cRows && row < kMost; ++row)
+            {
+                Army::Place place;
+                place.Id = ReadNumber(aReader);
+                place.X = static_cast<int32_t>(ReadNumber(aReader));
+                place.Y = static_cast<int32_t>(ReadNumber(aReader));
+                army.Rows.push_back(place);
+            }
+        }
         Armies.push_back(army);
     }
     count = ReadCount(aReader);
@@ -216,6 +324,45 @@ void NotifyBattle::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexce
         captive.Id = ReadNumber(aReader);
         captive.Kneels = Serialization::ReadBool(aReader);
         Captives.push_back(captive);
+    }
+    count = ReadCount(aReader);
+    Conjures.clear();
+    for (uint64_t i = 0; i < count && i < kMost; ++i)
+    {
+        Conjured one;
+        one.Id = ReadNumber(aReader);
+        one.Defends = Serialization::ReadBool(aReader);
+        one.Is = ReadByte(aReader);
+        Conjures.push_back(one);
+    }
+    count = ReadCount(aReader);
+    Checks.clear();
+    for (uint64_t i = 0; i < count && i < kMost; ++i)
+    {
+        Check check;
+        check.Number = ReadNumber(aReader);
+        check.Who = ReadNumber(aReader);
+        check.Side = ReadByte(aReader);
+        check.Is = ReadByte(aReader);
+        Checks.push_back(check);
+    }
+    count = ReadCount(aReader);
+    Hunts.clear();
+    for (uint64_t i = 0; i < count && i < kMost; ++i)
+    {
+        Hunted hunted;
+        hunted.Who = ReadNumber(aReader);
+        hunted.Side = ReadByte(aReader);
+        Hunts.push_back(hunted);
+    }
+    count = ReadCount(aReader);
+    Titles.clear();
+    for (uint64_t i = 0; i < count && i < kMost; ++i)
+    {
+        Titled titled;
+        titled.Id = ReadNumber(aReader);
+        titled.Name = Serialization::ReadString(aReader);
+        Titles.push_back(titled);
     }
     ReadBytes(aReader, Owners);
     Contested = Serialization::ReadVarInt(aReader) & 0xFFFF;
@@ -287,10 +434,11 @@ void NotifyBattle::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexce
     for (uint64_t i = 0; i < count && i < kMost; ++i)
     {
         Flag flag;
-        for (uint8_t* pNumber : {&flag.Place, &flag.Index, &flag.Count, &flag.Side, &flag.Raises, &flag.Up})
+        for (uint8_t* pNumber : {&flag.Place, &flag.Index, &flag.Count, &flag.Side, &flag.Raises, &flag.Up, &flag.Takers, &flag.Holders})
             *pNumber = ReadByte(aReader);
         Flags.push_back(flag);
     }
+    Away = static_cast<uint16_t>(ReadNumber(aReader));
     count = ReadCount(aReader);
     Trails.clear();
     for (uint64_t i = 0; i < count && i < kMost; ++i)
@@ -303,11 +451,23 @@ void NotifyBattle::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexce
         Trails.push_back(std::move(trail));
     }
     count = ReadCount(aReader);
+    Calls.clear();
+    for (uint64_t i = 0; i < count && i < kMost; ++i)
+    {
+        Call call;
+        call.Id = ReadNumber(aReader);
+        for (uint8_t* pNumber : {&call.Is, &call.State, &call.Side, &call.Place})
+            *pNumber = ReadByte(aReader);
+        call.Seconds = ReadNumber(aReader);
+        call.By = Serialization::ReadString(aReader);
+        Calls.push_back(std::move(call));
+    }
+    count = ReadCount(aReader);
     Poles.clear();
     for (uint64_t i = 0; i < count && i < kMost; ++i)
     {
         Flag flag;
-        for (uint8_t* pNumber : {&flag.Place, &flag.Index, &flag.Count, &flag.Side, &flag.Raises, &flag.Up})
+        for (uint8_t* pNumber : {&flag.Place, &flag.Index, &flag.Count, &flag.Side, &flag.Raises, &flag.Up, &flag.Takers, &flag.Holders})
             *pNumber = ReadByte(aReader);
         Poles.push_back(flag);
     }
@@ -320,5 +480,77 @@ void NotifyBattle::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexce
         for (uint8_t* pNumber : {&wish.Side, &wish.What, &wish.Place})
             *pNumber = ReadByte(aReader);
         Wishes.push_back(wish);
+    }
+    count = ReadCount(aReader);
+    Leaders.clear();
+    for (uint64_t i = 0; i < count && i < kMost; ++i)
+    {
+        Leader leader;
+        leader.Side = ReadByte(aReader);
+        leader.Is = ReadByte(aReader);
+        leader.X = static_cast<int32_t>(ReadNumber(aReader));
+        leader.Y = static_cast<int32_t>(ReadNumber(aReader));
+        leader.Minutes = ReadNumber(aReader);
+        Leaders.push_back(leader);
+    }
+    count = ReadCount(aReader);
+    Captains.clear();
+    for (uint64_t i = 0; i < count && i < kMost; ++i)
+    {
+        Captain captain;
+        captain.Is = ReadByte(aReader);
+        captain.To = ReadByte(aReader);
+        captain.X = static_cast<int32_t>(ReadNumber(aReader));
+        captain.Y = static_cast<int32_t>(ReadNumber(aReader));
+        captain.Men = ReadNumber(aReader);
+        captain.Name = Serialization::ReadString(aReader);
+        Captains.push_back(std::move(captain));
+    }
+    count = ReadCount(aReader);
+    Carriers.clear();
+    for (uint64_t i = 0; i < count && i < kMost; ++i)
+    {
+        Carrier carrier;
+        carrier.Id = ReadNumber(aReader);
+        for (uint8_t* pNumber : {&carrier.What, &carrier.Side, &carrier.Is, &carrier.From, &carrier.To})
+            *pNumber = ReadByte(aReader);
+        carrier.Seconds = ReadNumber(aReader);
+        carrier.All = ReadNumber(aReader);
+        carrier.IsAround = Serialization::ReadBool(aReader);
+        if (carrier.What == Carrier::kBird)
+        {
+            for (int32_t* pNumber : {&carrier.X, &carrier.Y, &carrier.Z, &carrier.ToX, &carrier.ToY, &carrier.ToZ})
+                *pNumber = static_cast<int32_t>(ReadNumber(aReader));
+        }
+        Carriers.push_back(carrier);
+    }
+    Commands = ReadByte(aReader);
+    const uint64_t cCasts = ReadCount(aReader);
+    Casts.clear();
+    for (uint64_t i = 0; i < cCasts && i < kMost; ++i)
+    {
+        Casting cast;
+        cast.Number = ReadNumber(aReader);
+        cast.Caster = ReadNumber(aReader);
+        cast.Side = ReadByte(aReader);
+        cast.Flags = ReadByte(aReader);
+        cast.X = static_cast<int32_t>(ReadNumber(aReader));
+        cast.Y = static_cast<int32_t>(ReadNumber(aReader));
+        Casts.push_back(cast);
+    }
+    const uint64_t cGoals = ReadCount(aReader);
+    Goals.clear();
+    for (uint64_t i = 0; i < cGoals && i < kMost; ++i)
+    {
+        Goal goal;
+        goal.Is = ReadByte(aReader);
+        goal.Side = ReadByte(aReader);
+        goal.IsLater = Serialization::ReadBool(aReader);
+        goal.X = static_cast<int32_t>(ReadNumber(aReader));
+        goal.Y = static_cast<int32_t>(ReadNumber(aReader));
+        goal.Men = ReadNumber(aReader);
+        goal.Place = Serialization::ReadString(aReader);
+        goal.By = Serialization::ReadString(aReader);
+        Goals.push_back(std::move(goal));
     }
 }

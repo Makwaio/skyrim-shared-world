@@ -198,7 +198,9 @@ std::string TakeReport() noexcept
         std::ifstream file(cPath, std::ios::binary);
         text.assign(std::istreambuf_iterator<char>(file), {});
     }
-    std::filesystem::remove(cPath, ec);
+    std::filesystem::rename(cPath, cPath.parent_path() / "hang_last.txt", ec); // the last one stays, for whoever looks into it
+    if (ec)
+        std::filesystem::remove(cPath, ec);
     return text;
 }
 

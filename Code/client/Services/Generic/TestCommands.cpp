@@ -6,7 +6,14 @@
 #include <EquipManager.h>
 #include <World.h>
 #include <OverlayApp.hpp>
+#include <Services/MapHands.h>
+#include <Services/RuinService.h>
 #include <Services/BattleService.h>
+#include <Services/HitFeel.h>
+#include <Services/FeetGuard.h>
+#include <Services/GateService.h>
+#include <Services/GoreService.h>
+#include <Services/ExecutionService.h>
 #include <Services/OverlayService.h>
 #include <Services/OwnNature.h>
 #include <Forms/TESFaction.h>
@@ -14,13 +21,17 @@
 #include <Services/WorldDropsService.h>
 #include <Services/TransportService.h>
 #include <Services/NpcTalkService.h>
+#include <Services/ShackleService.h>
 #include <Services/NpcMovesService.h>
 #include <Services/SpecialAttackService.h>
+#include <Services/BrawlService.h>
+#include <Services/TakedownService.h>
 #include <Services/RiderService.h>
 #include <Services/TerritoryService.h>
 #include <Messages/NotifySpawnEnemies.h>
 #include <Structs/BattleGround.h>
 #include <Services/VoiceService.h>
+#include <Services/ModKeys.h>
 #include <Messages/SendChatMessageRequest.h>
 
 #include <Components/TESFullName.h>
@@ -445,6 +456,24 @@ void UpdateTestCommands() noexcept
                 if (pActor)
                     pActor->actorState.flags1 = (pActor->actorState.flags1 & ~ActorState::kLifeState) | (static_cast<uint32_t>(std::strtoul(pEnd, nullptr, 10)) & 0xF) << 21;
             });
+        else if (line == "@feet 0" || line == "@feet 1" || line == "@feet 2" || line == "@feet 3") // whoever glides: 0 leave them, 1 put right, 2 and measure, 3 leave them and measure
+            FeetGuard::Set(line.back() - '0');
+        else if (line == "@lines 1" || line == "@lines 0") // whether those outside stand in rows
+            BattleService::s_linesUp = line == "@lines 1";
+        else if (line == "@gap 0" || line == "@gap 1" || line == "@gap 2" || line == "@gap 9") // tests, see s_gapWay
+            BattleService::s_gapWay = line.back() - '0';
+        else if (line == "@trace 1" || line == "@trace 0")
+            BattleService::s_tracesGap = line.back() == '1';
+        else if (line == "@push 0" || line == "@push 1" || line == "@push 2" || line == "@push 3") /* push61 */ // through a gap, and past those who have enough at them already
+            BattleService::s_pushesOn = line.back() - '0';
+        else if (line == "@hold 1" || line == "@hold 0") // whether those inside stay behind their shut gate
+            BattleService::s_holdsGate = line == "@hold 1";
+        else if (line == "@beside 1" || line == "@beside 0") // in front of a shut gate: do they turn to whoever stands beside them (TurnToBeside)
+            BattleService::s_turnsToBeside = line == "@beside 1";
+        else if (line == "@feet 0" || line == "@feet 1" || line == "@feet 2" || line == "@feet 3") // whoever glides: 0 leave them, 1 put right, 2 and measure, 3 leave them and measure
+            FeetGuard::Set(line.back() - '0');
+        else if (line == "@feel 1" || line == "@feel 0") // @feel 1: every blow and how it was shown, in the log
+            HitFeel::Tell(line == "@feel 1");
         else if (line == "@quests")
             QueueMainLoopTask([]() { WriteQuests(); });
         else if (line.rfind("@av ", 0) == 0) // @av <ref> <number> <number>...: somebody's values, one line for each
@@ -477,6 +506,10 @@ void UpdateTestCommands() noexcept
             s_longest = {};
             s_countedSince = cNow;
         }
+        else if (line == "@ruins") // the houses and walls around that aren't as they were built
+            spdlog::info("Test: ruins\n{}", World::Get().ctx().at<RuinService>().Describe());
+        else if (line.rfind("@wheel ", 0) == 0) // @wheel <open, close, move x y, scroll n, click, go, next, state>: the command wheel
+            World::Get().GetRunner().Queue([what = line.substr(7)]() { World::Get().ctx().at<BattleService>().TestWheel(what); });
         else if (line == "@refs")
             QueueMainLoopTask([]() { WriteRefs(); });
         else if (line.rfind("@take ", 0) == 0 || line.rfind("@put ", 0) == 0) // @take <container> <item> <count>, like the container menu does
@@ -659,6 +692,14 @@ void UpdateTestCommands() noexcept
         }
         else if (line.rfind("@voice ", 0) == 0) // @voice <wav file>: as if it was said into the microphone
             World::Get().GetRunner().Queue([path = line.substr(7)]() { World::Get().ctx().at<VoiceService>().SendFile(path); });
+        else if (line.rfind("@openmic ", 0) == 0) // @openmic on|off, or <wav file> [<wav file of what the PC plays>]: as if it was said near the open microphone
+            World::Get().GetRunner().Queue([words = line.substr(9)]()
+            {
+                if (words == "on" || words == "off")
+                    return ModKeys::SetMicOpen(words == "on");
+                const size_t cAt = words.find(".wav ");
+                World::Get().ctx().at<VoiceService>().OpenFile(words.substr(0, cAt == std::string::npos ? cAt : cAt + 4), cAt == std::string::npos ? std::string() : words.substr(cAt + 5));
+            });
         else if (line.rfind("@key ", 0) == 0) // @key <virtual key, hex>: pressed and let go, in the F2 screen's own input code
             World::Get().GetRunner().Queue([key = static_cast<uint16_t>(std::strtoul(line.c_str() + 5, nullptr, 16))]()
             {
@@ -674,6 +715,15 @@ void UpdateTestCommands() noexcept
                 for (const char c : text)
                     ProcessKeyboard(static_cast<uint8_t>(c), 0, KEYEVENT_CHAR, false, false);
             });
+        else if (line == "@shackle" || line == "@shackle hold" || line == "@shackles") // the U key, a tap or held down; what there is, in the log
+            QueueMainLoopTask([line]() { auto& shackles = World::Get().ctx().at<ShackleService>(); line == "@shackles" ? shackles.TestReport() : shackles.OnKey(line != "@shackle"); });
+        else if (line.rfind("@cartseat ", 0) == 0) // @cartseat <0 to 5> <right> <ahead> <up> <degrees>: where somebody sits on a cart
+        {
+            uint32_t seat = 0;
+            float right = 0.f, ahead = 0.f, up = 0.f, turn = 0.f;
+            if (std::sscanf(line.c_str(), "@cartseat %u %f %f %f %f", &seat, &right, &ahead, &up, &turn) == 5)
+                QueueMainLoopTask([=]() { World::Get().ctx().at<ShackleService>().TestSeat(seat, right, ahead, up, turn); });
+        }
         else if (line.rfind("@dodge ", 0) == 0) // @dodge <-1 left to 1 right> <-1 back to 1 forward>: the sprint key while moving that way
             QueueMainLoopTask([line]()
             {
@@ -684,11 +734,45 @@ void UpdateTestCommands() noexcept
                 POINTER_SKYRIMSE(TSprintKey, s_sprintKey, 42432);
                 s_sprintKey.Get()(nullptr, &press, move);
             });
+        else if (line.rfind("@fist ", 0) == 0) // @fist <punch, punchheld, hook, round, kick, upper, flip, turn, grab, sweep, body, palm, special, a movement's name such as Spin, state>
+            QueueMainLoopTask([what = line.substr(6)]() { World::Get().ctx().at<BrawlService>().Test(what); });
+        else if (line.rfind("@fighter ", 0) == 0) // @fighter <npc>: fights as the thieves do, grabs, throws and finishes
+            QueueMainLoopTask([what = line.substr(9)]() { World::Get().ctx().at<TakedownService>().MakeFighter(static_cast<uint32_t>(std::strtoul(what.c_str(), nullptr, 16))); });
+        else if (line.rfind("@takedown ", 0) == 0) // @takedown <thief> [victim]: form ids, without a victim this player
+            QueueMainLoopTask([what = line.substr(10)]()
+            {
+                char* pRest = nullptr;
+                Actor* pWho = Cast<Actor>(TESForm::GetById(static_cast<uint32_t>(std::strtoul(what.c_str(), &pRest, 16))));
+                const auto cVictim = static_cast<uint32_t>(std::strtoul(pRest, nullptr, 16));
+                Actor* pVictim = cVictim ? Cast<Actor>(TESForm::GetById(cVictim)) : PlayerCharacter::Get();
+                auto& takedowns = World::Get().ctx().at<TakedownService>();
+                const bool cMay = pWho && pVictim && takedowns.CanTakeDown(pWho, pVictim);
+                spdlog::info("Takedown: test, may {}, begins {}", cMay, cMay && takedowns.Start(pWho, pVictim));
+            });
         else if (line == "@special" || line == "@specials" || line == "@specialfill") // the Y key; what there is, in the log; all the energy
             QueueMainLoopTask([line]()
             {
                 auto& special = World::Get().ctx().at<SpecialAttackService>();
                 line == "@special" ? special.OnKey() : line == "@specials" ? special.TestReport() : special.TestFill();
+            });
+        else if (line.rfind("@execute ", 0) == 0) // @execute <who dies> <who has the axe, 0 for a guard>: at the nearest city's block, on a test server
+            QueueMainLoopTask([line]()
+            {
+                unsigned victim = 0, headsman = 0;
+                if (sscanf_s(line.c_str() + 9, "%x %x", &victim, &headsman) >= 1)
+                    World::Get().ctx().at<ExecutionService>().TestStart(victim, headsman);
+            });
+        else if (line == "@executions")
+            QueueMainLoopTask([]() { World::Get().ctx().at<ExecutionService>().TestReport(); });
+        else if (line == "@gore") // what there is, in the log
+            QueueMainLoopTask([]() { World::Get().ctx().at<GoreService>().TestReport(); });
+        else if (line.rfind("@cut ", 0) == 0) // @cut <who> <parts, a bit for each GoreCut::Part, in hex> <force 0 to 1>: comes off here only, 0 parts mends them
+            QueueMainLoopTask([line]()
+            {
+                unsigned who = 0, parts = 0;
+                float force = 0.6f;
+                if (sscanf_s(line.c_str() + 5, "%x %x %f", &who, &parts, &force) >= 2)
+                    World::Get().ctx().at<GoreService>().TestCut(who, static_cast<uint16_t>(parts), force);
             });
         else if (line.rfind("@npcjump ", 0) == 0) // @npcjump <npc>: at whoever they fight, or at this player
             QueueMainLoopTask([id = static_cast<uint32_t>(std::strtoul(line.c_str() + 9, nullptr, 16))]() { World::Get().ctx().at<NpcMovesService>().TestJump(id, false); });
@@ -755,6 +839,8 @@ void UpdateTestCommands() noexcept
                 spdlog::info("Riders: {} of {:X} from field {}, {:.0f} away", count, base, field, cAway(field));
                 World::Get().GetDispatcher().trigger(message);
             });
+        else if (line == "@gates") // the gates and rams around here, in the log
+            QueueMainLoopTask([]() { spdlog::info("Gates: {}", World::Get().ctx().at<GateService>().Report()); });
         else if (line.rfind("@riders", 0) == 0) // @riders: what they do, in the log. @riders <0 to 2>: how they fight, see RiderService::Way
             QueueMainLoopTask([line]()
             {
@@ -795,6 +881,8 @@ void UpdateTestCommands() noexcept
                 });
         else if (line.rfind("@territory ", 0) == 0) // on, off, owners <side of each city>, relations <0 to 2 for every pair>, choose [side], city or side <number> <people> <captives> <gold> <new soldiers> <soldiers> <most> <treasury>, threat <city> <side> <seconds>, calm, probe
             QueueMainLoopTask([line]() { World::Get().ctx().at<TerritoryService>().Test(line); });
+        else if (line == "@leave") // out of the dialogue screen, as with Esc
+            QueueMainLoopTask([]() { UI::Get()->CloseAllMenus(); });
         else if (line.rfind("@pick ", 0) == 0) // @pick <number>: that line of the open dialogue. -1: only what there is, in the log
             QueueMainLoopTask(
                 [index = std::atoi(line.c_str() + 6)]()
@@ -808,11 +896,11 @@ void UpdateTestCommands() noexcept
                     int i = 0;
                     for (auto* pOption : *pManager->pOptions)
                         spdlog::info("Line {}: {}, new {}", i++, pOption && pOption->text ? pOption->text : "", pOption ? reinterpret_cast<const uint8_t*>(pOption)[0x10] : 0);
-                    using TPlay = bool(MenuTopicManager*, int32_t);
-                    POINTER_SKYRIMSE(TPlay, play, 35269);
                     if (index >= 0)
-                        play.Get()(pManager, index);
+                        pManager->Choose(index, true);
                 });
+        else if (line.rfind("@maphands ", 0) == 0) // @maphands show map|table, away, stop <seconds>, say
+            QueueMainLoopTask([line]() { MapHands::Test(line.substr(10)); });
         else if (line.rfind("@menu ", 0) == 0) // @menu <name> [close], for pictures of the map
             QueueMainLoopTask(
                 [line]()

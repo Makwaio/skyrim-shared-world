@@ -59,13 +59,21 @@
 #include <Messages/RequestModPack.h>
 #include <Messages/RequestModEffect.h>
 #include <Messages/RequestDodge.h>
+#include <Messages/RequestGate.h>
+#include <Messages/RequestRuinHit.h>
+#include <Messages/RequestShackle.h>
+#include <Messages/RequestCaptivity.h>
 #include <Messages/RequestSpecial.h>
 #include <Messages/RequestHands.h>
+#include <Messages/RequestCut.h>
+#include <Messages/RequestExecution.h>
 #include <Messages/RequestJoint.h>
 #include <Messages/RequestSoul.h>
 #include <Messages/RequestBattle.h>
 #include <Messages/RequestGamePause.h>
 #include <Messages/RequestAround.h>
+#include <Messages/RequestBrawl.h>
+#include <Messages/RequestTakedown.h>
 #include <Messages/PlayerRespawnRequest.h>
 #include <Messages/DialogueRequest.h>
 #include <Messages/SubtitleRequest.h>
@@ -79,6 +87,8 @@
 #include <Messages/RequestCurrentWeather.h>
 #include <Messages/RequestSetWaypoint.h>
 #include <Messages/RequestRemoveWaypoint.h>
+#include <Messages/RequestSquad.h>
+#include <Messages/RequestSight.h>
 
 using TiltedPhoques::UniquePtr;
 
@@ -93,7 +103,7 @@ struct ClientMessageFactory
             PartyChangeLeaderRequest, PartyKickRequest, RequestActorValueChanges, RequestActorMaxValueChanges, EnterExteriorCellRequest, RequestHealthChangeBroadcast, ActivateRequest, LockChangeRequest, AssignObjectsRequest, RequestDeathStateChange, ShiftGridCellRequest,
             RequestOwnershipTransfer, RequestOwnershipClaim, RequestObjectInventoryChanges, SpellCastRequest, ProjectileLaunchRequest, InterruptCastRequest, AddTargetRequest, ScriptAnimationRequest, DrawWeaponRequest, MountRequest, NewPackageRequest, RequestRespawn, SyncExperienceRequest,
             RequestEquipmentChanges, SendChatMessageRequest, TeleportCommandRequest, PlayerRespawnRequest, DialogueRequest, SubtitleRequest, PlayerDialogueRequest, PlayerLevelRequest, TeleportRequest, RequestPlayerHealthUpdate, RequestWeatherChange, RequestCurrentWeather, RequestSetWaypoint,
-            RequestRemoveWaypoint, RemoveSpellRequest, SetTimeCommandRequest, RequestActionEvents, RequestTimeSkip, RequestWorldChunk, RequestCharacterSave, RequestQuestRewards, RequestMapUpdate, RequestTradeItem, RequestWorldMarks, RequestWorldDrops, RequestQuestState, RequestWorldAreas, RequestModPack, RequestModEffect, RequestDodge, RequestSpecial, RequestHands, RequestNpcTalk, RequestVoice, RequestJoint, RequestSoul, RequestBattle, RequestGamePause, RequestAround>;
+            RequestRemoveWaypoint, RemoveSpellRequest, SetTimeCommandRequest, RequestActionEvents, RequestTimeSkip, RequestWorldChunk, RequestCharacterSave, RequestQuestRewards, RequestMapUpdate, RequestTradeItem, RequestWorldMarks, RequestWorldDrops, RequestQuestState, RequestWorldAreas, RequestModPack, RequestModEffect, RequestDodge, RequestGate, RequestRuinHit, RequestShackle, RequestCaptivity, RequestSpecial, RequestCut, RequestExecution, RequestHands, RequestNpcTalk, RequestVoice, RequestJoint, RequestSoul, RequestBattle, RequestGamePause, RequestAround, RequestBrawl, RequestTakedown, RequestSight, RequestSquad>;
 
         return s_visitor(std::forward<T>(func));
     }

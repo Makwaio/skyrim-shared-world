@@ -36,8 +36,8 @@ struct NpcTalkService
     void Settle(const std::string& acKey, const std::string& acName, bool aIsAway) noexcept;
     // Somebody is at another one's house: away from home, and seen there. Cell or world as plugin|id, both empty while nobody can see
     // them. Again and again with another spot, they walk there. False when they can't go: a player's quest needs them, or they follow one
-    bool Visit(const std::string& acKey, const std::string& acName, const std::string& acCell, const std::string& acWorld, const glm::vec3& acPosition, float aTurn) noexcept;
-    void EndVisit(const std::string& acKey, bool aIsStaying = false) noexcept; // or they go on from where they are, with a player
+    bool Visit(const std::string& acKey, const std::string& acName, const std::string& acCell, const std::string& acWorld, const glm::vec3& acPosition, float aTurn, bool aIsHeld = false) noexcept; // a captive: a quest doesn't keep them, and nobody else moves them
+    void EndVisit(const std::string& acKey, bool aIsStaying = false, bool aIsFreed = false) noexcept; // or they go on from where they are, with a player
     [[nodiscard]] static bool CanVisit() noexcept;
     // "play" and a movement, or "quiet": they stop in the middle of a sentence. aTo: whom they turn to
     void Gesture(entt::entity aNpc, const std::string& acAction, uint32_t aTo) noexcept;
@@ -126,6 +126,7 @@ struct NpcTalkService
         bool HasTold{};
         std::chrono::steady_clock::time_point Leaves{};
         bool IsVisit{};
+        bool IsHeld{};           // a captive, not saved: the war says so again after a start
         bool HasMoved{};         // since the players were told
         std::string Cell, World; // where they can be seen
         glm::vec3 Position{};
@@ -170,6 +171,20 @@ struct NpcTalkService
         std::chrono::steady_clock::time_point Since{};
         bool WasClose{};
     };
+    void UpdateIrons() noexcept;
+    std::map<uint32_t, std::pair<ConnectionId_t, std::chrono::steady_clock::time_point>> m_irons; // IsAskedAgain and nothing said: guards, whom they arrest, since when
+    std::chrono::steady_clock::time_point m_nextIrons{};
+    // Hands bound by a patrol for a weapon that was out. In the end the officer lets them go or takes them along, and whatever happens they are free after a while
+    struct Steel
+    {
+        ConnectionId_t Player{};
+        std::chrono::steady_clock::time_point Since{};
+        uint8_t Side{};
+        bool IsBound{};
+    };
+    std::map<uint32_t, Steel> m_steel; // by whoever speaks with them
+    void UpdateSteel() noexcept;
+    void EndSteel(uint32_t aGuard, bool aIsJail) noexcept;
     void UpdateByes() noexcept;
     std::map<uint32_t, Bye> m_byes;
     std::chrono::steady_clock::time_point m_nextByes{};
