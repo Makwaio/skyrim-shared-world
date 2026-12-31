@@ -1,4 +1,5 @@
-; The installer for players: one file, double click, Install, Play. Made by make.py, which fills the Stage folder.
+; The installer for players: one file, double click, and the game starts. No clicks when Skyrim is found by itself.
+; Made by make.py, which fills the Stage folder.
 ; No scripts and nothing downloaded: antivirus programs block that. Everything that belongs to one Windows user (the save,
 ; the settings, who they are) is done by the desktop icon, play\play.cpp.
 
@@ -69,7 +70,7 @@ SelectDirDesc=We couldn't find Skyrim by ourselves.
 SelectDirLabel3=Pick the folder "Skyrim Special Edition". In Steam: right click Skyrim, Manage, Browse local files. That folder is the one.
 SelectDirBrowseLabel=Then click Install.
 WizardInstalling=Installing
-InstallingLabel=This takes about a minute. You don't have to do anything.
+InstallingLabel=This takes about a minute, then Skyrim Together starts by itself. You don't have to click anything.
 FinishedHeadingLabel=Done!
 FinishedLabelNoIcons=There's a new icon on your desktop: Skyrim Together. From now on that's all you need.%n%nThe first time it asks for a name and a password. Make them up and remember them.
 FinishedLabel=There's a new icon on your desktop: Skyrim Together. From now on that's all you need.%n%nThe first time it asks for a name and a password. Make them up and remember them.
@@ -101,11 +102,6 @@ Source: "{#Stage}\SkyrimTogetherReborn\config\STServer.ini"; DestDir: "{app}\{#M
 [Icons]
 Name: "{code:Desktop}\Skyrim Together"; Filename: "{app}\{#Mod}\{#PlayExe}"; WorkingDir: "{app}\{#Mod}"; Comment: "Play Skyrim together, everybody in one world"; Check: WantsIcon
 Name: "{userprograms}\Skyrim Together"; Filename: "{app}\{#Mod}\{#PlayExe}"; WorkingDir: "{app}\{#Mod}"; Check: WantsIcon
-
-[Run]
-; Through Explorer when this has administrator rights, so that the game doesn't get them
-Filename: "{app}\{#Mod}\{#PlayExe}"; Description: "Play now"; Flags: postinstall nowait skipifsilent; Check: IsComplete and not IsAdmin
-Filename: "{win}\explorer.exe"; Parameters: """{app}\{#Mod}\{#PlayExe}"""; Description: "Play now"; Flags: postinstall nowait skipifsilent; Check: IsComplete and IsAdmin
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\{#Mod}\install\mods-new"
@@ -312,20 +308,21 @@ end;
 
 procedure InitializeWizard;
 begin
-  if Found <> '' then
-    WizardForm.WelcomeLabel2.Caption := 'This puts Skyrim Together into your Skyrim. After that you play in one world with your friends.' + #13#10#13#10 + 'Skyrim is here:' + #13#10 + Found + #13#10#13#10 + 'Click Install.'
-  else
-    WizardForm.WelcomeLabel2.Caption := 'This puts Skyrim Together into your Skyrim. After that you play in one world with your friends.' + #13#10#13#10 + 'We couldn''t find Skyrim by ourselves. You need Skyrim Special Edition from Steam, installed on this PC. The old Skyrim doesn''t work.' + #13#10#13#10 + 'If you have it, click Next and show us where it is.';
+  WizardForm.WelcomeLabel2.Caption := 'This puts Skyrim Together into your Skyrim. After that you play in one world with your friends.' + #13#10#13#10 + 'We couldn''t find Skyrim by ourselves. You need Skyrim Special Edition from Steam, installed on this PC. The old Skyrim doesn''t work.' + #13#10#13#10 + 'If you have it, click Next and show us where it is.';
 end;
 
+// Opening the file is the only click: pages show up only when there is something to say
 function ShouldSkipPage(PageID: Integer): Boolean;
 begin
-  Result := (PageID = wpSelectDir) and (Found <> '');
+  if PageID = wpFinished then
+    Result := Missing = ''
+  else
+    Result := ((PageID = wpWelcome) or (PageID = wpSelectDir)) and (Found <> '');
 end;
 
 procedure CurPageChanged(PageID: Integer);
 begin
-  if ((PageID = wpWelcome) and (Found <> '')) or (PageID = wpSelectDir) then
+  if PageID = wpSelectDir then
     WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall);
   if (PageID = wpFinished) and (Missing <> '') then begin
     WizardForm.FinishedHeadingLabel.Caption := 'Almost...';
@@ -358,14 +355,6 @@ begin
       Exit;
     end;
   end;
-  if ((PageID = wpWelcome) and (Found <> '')) or (PageID = wpSelectDir) then begin
-    while IsPlaying(WizardDirValue) do begin
-      if SuppressibleTaskDialogMsgBox('Skyrim is still open', 'Close Skyrim and Skyrim Together first, then click Try again.', mbError, MB_RETRYCANCEL, ['Try again'], 0, IDCANCEL) <> IDRETRY then begin
-        Result := False;
-        Exit;
-      end;
-    end;
-  end;
 end;
 
 procedure CancelButtonClick(PageID: Integer; var Cancel, Confirm: Boolean);
@@ -373,14 +362,18 @@ begin
   Confirm := PageID = wpInstalling;
 end;
 
-// Without the wizard (/SILENT) the checks above don't run
+// Here and not on a page: when Skyrim is found no page is shown before installing
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
   if not IsSkyrim(WizardDirValue) then
     Result := 'Skyrim isn''t in ' + WizardDirValue
-  else if IsPlaying(WizardDirValue) then
-    Result := 'Skyrim is still open. Close it and open this installer again.';
+  else
+    while IsPlaying(WizardDirValue) do
+      if SuppressibleTaskDialogMsgBox('Skyrim is still open', 'Close Skyrim and Skyrim Together first, then click Try again.', mbError, MB_RETRYCANCEL, ['Try again'], 0, IDCANCEL) <> IDRETRY then begin
+        Result := 'Skyrim is still open. Close it and open this installer again.';
+        Exit;
+      end;
 end;
 
 procedure Look(const Name: String);
@@ -394,8 +387,24 @@ begin
   Result := Missing = '';
 end;
 
+procedure StartPlaying;
+var
+  Play: String;
+  Code: Integer;
+begin
+  Play := ExpandConstant('{app}\') + ModFolder + '\{#PlayExe}';
+  // Through Explorer when this has administrator rights, so that the game doesn't get them
+  if IsAdmin then
+    Exec(ExpandConstant('{win}\explorer.exe'), '"' + Play + '"', '', SW_SHOWNORMAL, ewNoWait, Code)
+  else
+    Exec(Play, '', ExtractFileDir(Play), SW_SHOWNORMAL, ewNoWait, Code);
+end;
+
 procedure CurStepChanged(Step: TSetupStep);
 begin
+  // Straight into the game, unless something is gone (then the last page says so)
+  if (Step = ssDone) and not WizardSilent and IsComplete then
+    StartPlaying;
   if Step <> ssPostInstall then
     Exit;
   WizardForm.StatusLabel.Caption := 'Checking if everything is there...';

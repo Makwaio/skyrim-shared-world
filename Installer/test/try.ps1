@@ -18,22 +18,21 @@ try { Update-MpSignature -ErrorAction Stop; '  signatures updated' } catch { "  
 $mp = Get-ChildItem 'C:\ProgramData\Microsoft\Windows Defender\Platform\*\MpCmdRun.exe', 'C:\Program Files\Windows Defender\MpCmdRun.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
 foreach ($f in "$root\out\SkyrimTogether-Installer.exe", "$root\out\stage\SkyrimTogetherReborn") { $o = & $mp.FullName -Scan -ScanType 3 -File $f -DisableRemediation 2>&1 | Out-String; "  $f"; "  $($o.Trim() -replace "`r?`n", ' | ')"; Check 'Defender finds nothing' ($LASTEXITCODE -eq 0) }
 
-'--- installer, with Skyrim where Steam puts it'
-$usual = "$steam\steamapps\common\Skyrim Special Edition"; New-Item -ItemType Directory -Force "$usual\Data" | Out-Null; Copy-Item tmp\SkyrimSE.exe $usual
-$setup = Start-Process "$root\out\SkyrimTogether-Installer.exe" -PassThru; Check 'finds it' (WaitText 'Skyrim is here:[\s\S]*Steam.steamapps'); Shot '0-usual'; Keys '{ESC}'
-Check 'can be cancelled' ($setup.WaitForExit(8000)); Remove-Item -Recurse -Force $usual
-'--- installer, clicked through'
+'--- opened while Skyrim is open: says so, and goes on after Try again'
+$open = Start-Process "$game\SkyrimSE.exe" -PassThru; Start-Sleep 1
 $setup = Start-Process "$root\out\SkyrimTogether-Installer.exe" -ArgumentList "/LOG=$root\shots\setup.txt" -PassThru
-Check 'finds Skyrim in the second library, name with a dot letter' (WaitText 'Skyrim is here:[\s\S]*Spiele Zo'); Shot '1-installer'
-Keys '{ENTER}'; Start-Sleep 2; Shot '2-installing'
-Check 'gets to the end' (WaitText 'Done!' 90); Shot '3-done'
+Check 'says to close Skyrim' (WaitText 'Skyrim is still open' 40); Shot '1-still-open'
+$open.Kill(); Start-Sleep 2; Keys '{ENTER}'; Start-Sleep 1; Shot '2-installing'
+'--- installed and started without another click'
+Check 'the game starter comes up by itself' (WaitText 'Starting Steam' 120); Shot '3-started'
+Copy-Item -Force tmp\fakegame.exe "$mod\SkyrimTogether.exe"
+Check 'the installer closed by itself' ($setup.WaitForExit(15000))
+Check 'finds Skyrim in the second library, name with a dot letter' (Test-Path "$mod\Play Skyrim Together.exe")
 Check 'files are there' ((Get-ChildItem -Recurse -File "$game\Data").Count -gt 500)
 Check 'icon on the desktop' ((Test-Path "$desk\Skyrim Together.lnk") -or (Test-Path "$common\Skyrim Together.lnk"))
-Copy-Item -Force tmp\fakegame.exe "$mod\SkyrimTogether.exe"
 
-'--- start program, from the last page'
-Keys '{ENTER}'
-Check 'starts Steam' (WaitText 'Starting Steam' 15); Shot '4-steam'
+'--- start program'
+Shot '4-steam'
 Check 'wants Skyrim opened once' (WaitText '(?m)^OK\r?$' 25); Shot '5-once'
 Keys '{ENTER}'; Check 'waits for it' (WaitText 'Waiting for Skyrim' 10); Shot '6-waiting'
 New-Item -ItemType Directory -Force $docs | Out-Null; 'x' | Set-Content "$docs\SkyrimPrefs.ini"
