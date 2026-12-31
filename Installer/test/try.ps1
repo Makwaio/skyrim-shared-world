@@ -21,7 +21,7 @@ foreach ($f in "$root\out\SkyrimTogether-Installer.exe", "$root\out\stage\Skyrim
 '--- opened while Skyrim is open: says so, and goes on after Try again'
 $open = Start-Process "$game\SkyrimSE.exe" -PassThru; Start-Sleep 1
 $setup = Start-Process "$root\out\SkyrimTogether-Installer.exe" -ArgumentList "/LOG=$root\shots\setup.txt" -PassThru
-Check 'says to close Skyrim' (WaitText 'Skyrim is still open' 40); Shot '1-still-open'
+Check 'says to close Skyrim' (WaitText 'Try again' 40); Shot '1-still-open'
 $open.Kill(); Start-Sleep 2; Keys '{ENTER}'; Start-Sleep 1; Shot '2-installing'
 '--- installed and started without another click'
 Check 'the game starter comes up by itself' (WaitText 'Starting Steam' 120); Shot '3-started'

@@ -322,6 +322,9 @@ end;
 
 procedure CurPageChanged(PageID: Integer);
 begin
+  // With every page before it skipped, Inno still shows "Ready to Install": press its button
+  if (PageID = wpReady) and (Found <> '') and not WizardSilent then
+    WizardForm.NextButton.OnClick(WizardForm.NextButton);
   if PageID = wpSelectDir then
     WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall);
   if (PageID = wpFinished) and (Missing <> '') then begin
