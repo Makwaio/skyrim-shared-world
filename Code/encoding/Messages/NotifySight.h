@@ -35,6 +35,10 @@ struct NotifySight final : ServerMessage
             kRam,
             kTrebuchet,
             kPatrol,
+            kCheckpoint, // from here on: the icon of what a commander keeps to, where he was told to. They aren't counted there (01/01/2027)
+            kGuard,
+            kRounds,
+            kAmbush, // and those who are in that cave
         };
         [[nodiscard]] uint8_t Bond() const noexcept { return Is % 5; }
         [[nodiscard]] bool IsPost() const noexcept { return Is >= kPost; }

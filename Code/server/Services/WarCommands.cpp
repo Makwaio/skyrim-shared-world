@@ -18,6 +18,7 @@ constexpr double kNoChoice = 15.;               // seconds
 constexpr uint32_t kFewLeft = 5, kRaidsFrom = 15, kRaidsWith = 60;
 constexpr double kLooks = 3.;                   // seconds between two looks
 constexpr double kSees[] = {5000., 8000., 3000., 0., 0.}; // by Drill::Mood
+constexpr double kFromCave = 3500.; // whoever waits in a cave jumps out at those who come that close on the road
 constexpr double kInContact = 3000., kMovedOn = 700., kByHim = 900.;
 constexpr double kOffRoad = 10000.;
 constexpr double kRaidLooks = 60., kRaidAgain = 3., kTiredOfWaiting = 3.; // seconds, and hours of the game
@@ -75,6 +76,22 @@ const char* War::Drill::FormName() const noexcept
 const char* War::Drill::DoesName() const noexcept
 {
     return s_does[static_cast<size_t>(Now) % std::size(s_does)];
+}
+
+std::string War::Drill::RoundOrder() const noexcept
+{
+    std::string line = "patrol";
+    for (const auto& [x, y] : Round)
+        line += " " + std::to_string(x) + " " + std::to_string(y);
+    return line + (Loops ? " loop" : " back");
+}
+
+void War::NeverHide(const Army& acArmy) noexcept
+{
+    if (acArmy.Works.empty())
+        return;
+    if (const auto it = m_meetings.find(acArmy.Works.front().Meet); it != m_meetings.end() && it->second.Alone)
+        it->second.Cave = Hideout::kNone;
 }
 
 // What was still on its way to them isn't true any more
@@ -185,6 +202,7 @@ bool War::SendToSpot(Army& aArmy, double aX, double aY, bool aIsExact) noexcept
     meeting.Side = aArmy.Side;
     meeting.X = spot->X, meeting.Y = spot->Y, meeting.Z = spot->Z;
     meeting.Alone = true;
+    meeting.Cave = aIsExact || aArmy.Own.Chases ? Hideout::kNone : Hideout::At(aX, aY); // running after somebody they hide nowhere
     const uint32_t cId = meeting.Id;
     m_meetings[cId] = std::move(meeting);
     aArmy.Works.clear();
@@ -244,11 +262,19 @@ bool War::DirectNow(uint8_t aSide, uint32_t aArmy, const std::string& acWhat, co
         army.Own.Since = m_hours;
         if (const auto cSpot = army.Works.empty() ? std::nullopt : SpotOf(army.Works.front()))
             army.Own.X = cSpot->first, army.Own.Y = cSpot->second;
+        if (const Meeting* pMeeting = army.Works.empty() ? nullptr : MeetingAt(army.Works.front()))
+        {
+            if (const Hideout* pCave = Hideout::Get(pMeeting->Cave)) // where they go back to after a chase
+                army.Own.X = pCave->X, army.Own.Y = pCave->Y;
+        }
         Force(army);
         if (!acPlayer.empty())
             m_played.insert(aSide);
         return true;
     };
+    army.Own.Returns = false; // that was the order before this one
+    Run(army, false);
+    army.Own.Quiet = 0.;
     if (acWhat == "garrison")
     {
         if (army.Deal)
@@ -284,6 +310,20 @@ bool War::DirectNow(uint8_t aSide, uint32_t aArmy, const std::string& acWhat, co
         army.Start = to;
         TurnHome(army, std::string("Into the barracks at ") + NameOf(to) + ".");
         return true;
+    }
+    if (army.Is == State::kSiege && !acPlayer.empty() && acWhat != "stop" && !(acWhat == "attack" && acPlaceOf(cWord(0)) == army.To)) // as in Age of Empires: whoever is told to go lets go of them
+    {
+        std::set<uint32_t> before;
+        for (const Army& one : m_armies)
+            before.insert(one.Id);
+        const size_t cPlace = army.To;
+        ForgetRiders(aArmy);
+        LeaveFight(army, "they are sent somewhere else");
+        const auto it = std::find_if(m_armies.begin(), m_armies.end(), [&](const Army& acOne) { return !before.count(acOne.Id) && acOne.Side == aSide && acOne.From == cPlace && acOne.Is == State::kMarch; });
+        if (it == m_armies.end())
+            return cNo("nobody gets out of that fight");
+        it->Was = aArmy; // the same men go by another number from now on
+        return DirectNow(aSide, it->Id, acWhat, acMore, acPlaceOf, acPlayer, aWhyNot);
     }
     if (acWhat == "attack" && acPlaceOf(cWord(0)) < BattleRoad::kPlaces)
     {
@@ -323,20 +363,45 @@ bool War::DirectNow(uint8_t aSide, uint32_t aArmy, const std::string& acWhat, co
     army.Hunts = 0;
     army.Own.With = army.Own.Prey = 0;
     army.Own.Place = army.Own.Tower = 0xFF;
+    army.Own.Round.clear();
+    army.Own.At = 0, army.Own.Loops = false;
     if (acWhat == "move" || acWhat == "amove" || acWhat == "patrol")
     {
         if (acWhat == "patrol" && cHead)
             army.Own.OtherX = cHead->X, army.Own.OtherY = cHead->Y, army.Own.IsBack = false;
         if (!SendToSpot(army, cX, cY))
             return cNo("no road comes by there");
+        // "patrol x y x y .. loop|back": a route of many points, the first of them first
+        if (acWhat == "patrol" && acMore.size() >= 4)
+        {
+            for (size_t i = 0; i + 1 < acMore.size() && acMore[i] != "loop" && acMore[i] != "back" && army.Own.Round.size() < kMostRound; i += 2)
+                army.Own.Round.emplace_back(static_cast<int32_t>(std::lround(std::atof(acMore[i].c_str()))), static_cast<int32_t>(std::lround(std::atof(acMore[i + 1].c_str()))));
+            if (army.Own.Round.size() < 2)
+                army.Own.Round.clear();
+            army.Own.Loops = !army.Own.Round.empty() && acMore.back() == "loop";
+            NeverHide(army);
+        }
         return cDone(acWhat == "move" ? Drill::Does::kGoes : acWhat == "amove" ? Drill::Does::kStrikes : Drill::Does::kRounds);
+    }
+    if (acWhat == "help") // in there while somebody attacks it, outside of it after that, and back on duty when it stays quiet
+    {
+        const size_t cPlace = acPlaceOf(cWord(0));
+        if (!MayAid(aSide, cPlace))
+            return cNo("they help only you, your friends, and against enemies");
+        if (!HelpFrom(army, cPlace))
+            return cNo("no road comes by there");
+        cDone(Drill::Does::kGuards);
+        StartAid(army, cPlace);
+        return true;
     }
     if (acWhat == "stop")
         return SendToSpot(army, 0., 0., true) ? cDone(Drill::Does::kStops) : cNo("they can't stop there");
     if (acWhat == "guard")
     {
         std::optional<std::pair<double, double>> at;
-        if (cWord(0).starts_with('@'))
+        if (!cWord(1).empty()) // "guard <x> <y>": anywhere on the map
+            at = std::pair<double, double>(cX, cY);
+        else if (cWord(0).starts_with('@'))
         {
             const auto cTower = std::strtoul(cWord(0).c_str() + 1, nullptr, 10);
             for (const Outpost& one : m_outposts)
@@ -390,6 +455,7 @@ bool War::DirectNow(uint8_t aSide, uint32_t aArmy, const std::string& acWhat, co
 void War::StopChase(Army& aArmy) noexcept
 {
     aArmy.Own.Chases = 0;
+    aArmy.Own.Springs = false;
     aArmy.Hunts = 0;
     if (aArmy.Is != State::kMarch || !aArmy.Walk.IsOn())
         return;
@@ -402,7 +468,11 @@ void War::StopChase(Army& aArmy) noexcept
         NextWork(aArmy);
     }
     else
+    {
         SendToSpot(aArmy, aArmy.Own.X, aArmy.Own.Y);
+        if (aArmy.Own.Now == Drill::Does::kRounds && aArmy.Own.Round.size() >= 2)
+            NeverHide(aArmy);
+    }
     aArmy.Own.Meet = 0;
 }
 
@@ -418,6 +488,7 @@ void War::WatchCommands(double aSeconds) noexcept
     for (Army& army : m_armies)
     {
         Drill& own = army.Own;
+        own.Out = std::max(own.Out - aSeconds, 0.);
         if (!own.IsForced || own.Free < 0.)
             continue;
         if ((own.Free -= aSeconds) <= 0.)
@@ -458,6 +529,8 @@ void War::WatchCommands(double aSeconds) noexcept
         const auto cHead = army.Is == State::kMarch ? army.Walk.Head() : std::nullopt;
         if (army.Is > State::kSiege)
             continue;
+        const Hideout* pCave = HidesIn(army);
+        const bool cIsAmbush = pCave && Ambushes(army);
         // The enemy closest to them
         Army* pFoe = nullptr;
         Battle::Spot foe{};
@@ -465,10 +538,13 @@ void War::WatchCommands(double aSeconds) noexcept
         for (const One& one : all)
         {
             if (!cHead || one.pArmy == &army || one.pArmy->Is != State::kMarch || one.pArmy->Side == army.Side || army.Passed.count(one.pArmy->Id) ||
-                (one.pArmy->Id != army.Hunts && (GetRelation(army.Side, one.pArmy->Side) != Relation::kEnemy || HasTruce(army.Side, one.pArmy->Side))))
+                (one.pArmy->Id != army.Hunts && (cIsAmbush ? !MayAmbush(army.Side, one.pArmy->Side) : GetRelation(army.Side, one.pArmy->Side) != Relation::kEnemy || HasTruce(army.Side, one.pArmy->Side))))
                 continue;
-            if (const double cIs = Off(one.At.X, one.At.Y, cHead->X, cHead->Y); cIs < away)
-                away = cIs, pFoe = one.pArmy, foe = one.At;
+            double is = Off(one.At.X, one.At.Y, cHead->X, cHead->Y);
+            if (army.Spur == kInCave && ClimbOf(army)) // whoever passes on the road below passes their ambush
+                is = std::min(is, Off(one.At.X, one.At.Y, army.CaveFoot.X, army.CaveFoot.Y));
+            if (is < away)
+                away = is, pFoe = one.pArmy, foe = one.At;
         }
         const bool cIsFight = army.Is != State::kMarch, cWaits = army.IsWorking && army.IsAtMeeting;
         if (own.IsForced && own.Free < 0. && (cIsFight || away < kInContact || cWaits))
@@ -507,8 +583,9 @@ void War::WatchCommands(double aSeconds) noexcept
         const bool cIsTold = own.Now != Drill::Does::kNothing || cWaits;
         // What he sees he goes for: when he was sent to look for them, or once he may think for himself again
         const bool cIsOnLook = own.Now == Drill::Does::kStrikes || own.Now == Drill::Does::kRounds || own.Now == Drill::Does::kGuards;
-        const double cReach = own.Is >= Drill::Mood::kHold ? 0. : std::max(cIsOnLook ? kSees[0] : 0., kSees[static_cast<size_t>(own.Is) % std::size(kSees)]);
-        const bool cMayChoose = (!own.IsForced || cIsOnLook) && (cIsTold || (own.Is == Drill::Mood::kAggressive && !army.Works.empty())) && own.Now != Drill::Does::kHunts && (own.Now != Drill::Does::kFollows || own.Is == Drill::Mood::kAggressive);
+        const double cSeesSo = std::max(cIsOnLook ? kSees[0] : 0., kSees[static_cast<size_t>(own.Is) % std::size(kSees)]);
+        const double cReach = own.Is >= Drill::Mood::kHold || (pCave && !cIsAmbush) ? 0. : cIsAmbush && own.Is != Drill::Mood::kAggressive ? kFromCave : cSeesSo;
+        const bool cMayChoose = cIsAmbush || (!own.IsForced || cIsOnLook) && (cIsTold || own.Springs || (own.Is == Drill::Mood::kAggressive && !army.Works.empty())) && own.Now != Drill::Does::kHunts && (own.Now != Drill::Does::kFollows || own.Is == Drill::Mood::kAggressive);
         const bool cDares = pFoe && (own.Is == Drill::Mood::kAggressive || own.Chases == pFoe->Id || ForceOf(*pFoe) <= 2. * ForceOf(army));
         if (cMayChoose && pFoe && cDares && away < cReach * (own.Chases == pFoe->Id ? 1.5 : 1.) && !pFoe->IsByHand)
         {
@@ -521,11 +598,18 @@ void War::WatchCommands(double aSeconds) noexcept
                     own.X = cSpot->first, own.Y = cSpot->second;
                 if (own.Now == Drill::Does::kNothing && !own.Meet && !cSpot)
                     own.X = cHead->X, own.Y = cHead->Y;
+                if (cIsAmbush) // and back in there after that
+                {
+                    own.X = pCave->X, own.Y = pCave->Y;
+                    own.Springs = true;
+                    own.IsForced = false, own.Free = -1.;
+                    m_tidings.push_back({army.Side, "Orders", "Ambush! " + std::to_string(cMen) + " of your men jump out of " + pCave->cpName + " at " + std::to_string(pFoe->Walk.GetAlive()) + " " + MenOf(pFoe->Side) + "."});
+                }
                 own.Chases = pFoe->Id;
                 army.Hunts = pFoe->Id;
                 if (SendToSpot(army, foe.X, foe.Y))
-                    army.Says = "There they are! After them!";
-                m_news.push_back(std::to_string(cMen) + " " + MenOf(army.Side) + " go for " + std::to_string(pFoe->Walk.GetAlive()) + " " + MenOf(pFoe->Side) + " they have seen");
+                    army.Says = cIsAmbush ? "Now! Out of the cave, at them!" : "There they are! After them!";
+                m_news.push_back(std::to_string(cMen) + " " + MenOf(army.Side) + (cIsAmbush ? std::string(" jump out of ") + pCave->cpName + " at " : " go for ") + std::to_string(pFoe->Walk.GetAlive()) + " " + MenOf(pFoe->Side) + " they have seen");
             }
             else if (!cSpot || (army.IsWorking && Off(cSpot->first, cSpot->second, foe.X, foe.Y) > kMovedOn))
                 SendToSpot(army, foe.X, foe.Y);
@@ -544,7 +628,30 @@ void War::WatchCommands(double aSeconds) noexcept
         switch (own.Now)
         {
         case Drill::Does::kRounds:
-            if (cWaits)
+            if (cWaits && own.Round.size() >= 2)
+            {
+                const auto cPoints = static_cast<uint32_t>(own.Round.size());
+                if (own.Loops) // round and round. IsBack: he has been round once
+                {
+                    own.At = (own.At + 1) % cPoints;
+                    own.IsBack = own.IsBack || !own.At;
+                }
+                else // there and back
+                {
+                    if (own.At >= cPoints - 1)
+                        own.IsBack = true;
+                    else if (!own.At)
+                        own.IsBack = false;
+                    own.At = own.IsBack ? std::min(own.At, cPoints - 1) - 1 : own.At + 1;
+                }
+                own.X = own.Round[own.At].first, own.Y = own.Round[own.At].second;
+                if (SendToSpot(army, own.X, own.Y))
+                {
+                    NeverHide(army);
+                    army.Says = "On we go, and keep your eyes open.";
+                }
+            }
+            else if (cWaits)
             {
                 own.IsBack = !own.IsBack;
                 const double cToX = own.IsBack ? own.OtherX : own.X, cToY = own.IsBack ? own.OtherY : own.Y;
@@ -553,6 +660,8 @@ void War::WatchCommands(double aSeconds) noexcept
             }
             break;
         case Drill::Does::kGuards:
+            if (own.Returns && JoinStorm(army, own.Place))
+                break;
             if (own.Place < BattleRoad::kPlaces && std::any_of(m_armies.begin(), m_armies.end(), [&](const Army& acOther) {
                     return acOther.To == own.Place && acOther.Why == Purpose::kAttack && acOther.Is == State::kSiege && acOther.Side != army.Side && GetRelation(army.Side, acOther.Side) != Relation::kAlly;
                 }))
@@ -567,14 +676,7 @@ void War::WatchCommands(double aSeconds) noexcept
                 const auto cAt = pOther->Walk.Head();
                 if (pOther->Is == State::kSiege && pOther->Why == Purpose::kAttack && GetRelation(army.Side, HolderOf(pOther->To).value_or(army.Side)) == Relation::kEnemy) // into the fight with them
                 {
-                    std::string why;
-                    const size_t cTo = pOther->To;
-                    if (const uint32_t cOrder = MoveTo(army.Id, {static_cast<uint8_t>(cTo)}, "", why, BattlePlan::On::kMarch))
-                    {
-                        HearNow(cOrder);
-                        own.Now = Drill::Does::kNothing;
-                        army.IsUrged = true;
-                    }
+                    GoStorm(army, pOther->To);
                     break;
                 }
                 if (cAt)
@@ -625,7 +727,8 @@ void War::GoIn(Army& aArmy, size_t aPlace) noexcept
     aArmy.Works.clear();
     aArmy.IsWorking = false;
     aArmy.Own.Now = Drill::Does::kNothing;
-    aArmy.Own.Place = 0xFF;
+    aArmy.Own.Place = aArmy.Own.Returns ? static_cast<uint8_t>(aPlace) : 0xFF;
+    aArmy.Own.Quiet = 0.;
     aArmy.Why = Purpose::kHelp;
     aArmy.To = aPlace;
     aArmy.From = from;
@@ -697,7 +800,7 @@ void War::RaidByThemselves() noexcept
         for (Army& army : m_armies)
         {
             const Drill& own = army.Own;
-            if (isDone || army.Side != side || army.Is != State::kMarch || army.Deal || !army.IsWorking || !army.IsAtMeeting || own.Now != Drill::Does::kGoes || own.IsForced || own.Chases || own.Is >= Drill::Mood::kDefensive ||
+            if (isDone || army.Side != side || army.Is != State::kMarch || army.Deal || !army.IsWorking || !army.IsAtMeeting || own.Now != Drill::Does::kGoes || HidesIn(army) || own.IsForced || own.Chases || own.Is >= Drill::Mood::kDefensive ||
                 m_hours - own.Since < kTiredOfWaiting || army.Walk.GetAlive() < kRaidsFrom || !army.Walk.CountCaptains())
                 continue;
             const auto cHead = army.Walk.Head();
@@ -762,8 +865,14 @@ std::string War::WriteCommands() const noexcept
             continue;
         text += "drill " + std::to_string(army.Id);
         for (const long cOne : {static_cast<long>(own.Is), static_cast<long>(own.Now), static_cast<long>(own.Form), static_cast<long>(own.Place), static_cast<long>(own.Tower), static_cast<long>(own.With), std::lround(own.X), std::lround(own.Y),
-                                std::lround(own.OtherX), std::lround(own.OtherY), static_cast<long>(own.IsBack), static_cast<long>(own.IsOwnIdea), std::lround(own.Since)})
+                                std::lround(own.OtherX), std::lround(own.OtherY), static_cast<long>(own.IsBack), static_cast<long>(own.IsOwnIdea), std::lround(own.Since), static_cast<long>(own.Returns), std::lround(own.Quiet)})
             text += " " + std::to_string(cOne);
+        if (own.Now == Drill::Does::kRounds && own.Round.size() >= 2) // a route: "round <loops> <at> x y x y .."
+        {
+            text += " round " + std::to_string(static_cast<int>(own.Loops)) + " " + std::to_string(own.At);
+            for (const auto& [x, y] : own.Round)
+                text += " " + std::to_string(x) + " " + std::to_string(y);
+        }
         text += "\n";
     }
     return text;
@@ -785,6 +894,16 @@ bool War::ReadCommands(const std::vector<std::string>& acWord) noexcept
         own.X = static_cast<double>(cNumber(8)), own.Y = static_cast<double>(cNumber(9)), own.OtherX = static_cast<double>(cNumber(10)), own.OtherY = static_cast<double>(cNumber(11));
         own.IsBack = cNumber(12) != 0, own.IsOwnIdea = cNumber(13) != 0;
         own.Since = static_cast<double>(cNumber(14));
+        if (acWord.size() > 16)
+            own.Returns = cNumber(15) != 0 && own.Place < BattleRoad::kPlaces, own.Quiet = static_cast<double>(cNumber(16));
+        own.Round.clear();
+        if (acWord.size() > 23 && acWord[17] == "round")
+        {
+            for (size_t i = 20; i + 1 < acWord.size() && own.Round.size() < kMostRound; i += 2)
+                own.Round.emplace_back(static_cast<int32_t>(cNumber(i)), static_cast<int32_t>(cNumber(i + 1)));
+            own.Loops = cNumber(18) != 0;
+            own.At = std::min<uint32_t>(static_cast<uint32_t>(std::max(cNumber(19), 0l)), static_cast<uint32_t>(own.Round.size()) - 1);
+        }
         if (own.Now == Drill::Does::kHunts) // numbers of bodies are others after a start
             own.Now = Drill::Does::kGoes;
     }

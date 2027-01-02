@@ -49,6 +49,10 @@ struct ShackleService
     [[nodiscard]] std::string TraitsOf(const Actor* apListener) const noexcept;
     // The L key: a tap, or held down
     void OnKey(bool aIsHeld) noexcept;
+    // The server id of whoever of the game's people had this player on the rope in the last two minutes, 0: nobody
+    [[nodiscard]] static uint32_t LedInBy() noexcept;
+    // Nothing is left on this player: no cuffs, no pose, no rope. After a sentence, also one that was slept off
+    void CutMeLoose() noexcept;
     // For tests: moves a seat, and what is known in the log
     void TestSeat(uint32_t aSeat, float aRight, float aAhead, float aUp, float aTurn) noexcept;
     void TestReport() noexcept;
@@ -66,6 +70,8 @@ private:
         Clock::time_point NextPose{}, LostSince{};
         bool IsSteered{};
         bool IsToTie{};                 // new: the movement of the two is still to be shown
+        bool IsPulled{};                // off their horse, before anything else
+        Clock::time_point PulledAt{};
         Clock::time_point HeldUntil{};  // no bound pose before that, the hands are being tied
         Clock::time_point SheatheBy{};  // waiting for the weapon to leave their hand
         Clock::time_point SayAgain{};   // the pose once more, when they've stopped getting up
@@ -76,6 +82,8 @@ private:
         uint8_t Place{};
         uint32_t FormId{};
         Clock::time_point NextPose{};
+        Clock::time_point HopAt{};   // getting on: since when
+        float FromX{}, FromY{}, FromZ{}, FromTurn{}; // and where from
     };
     struct Cart
     {
@@ -92,9 +100,11 @@ private:
     {
         std::vector<uint32_t> Pieces;
         Clock::time_point NextMove{};
+        bool IsRope{};
     };
     void KeepIrons(Clock::time_point aNow) noexcept;
     void KeepChains(Clock::time_point aNow) noexcept;
+    [[nodiscard]] uint32_t RopeId() const noexcept; // a piece of rope, where the mod has one: else 0 and the chain is drawn
     void LayChain(Chain& aChain, const NiPoint3& acFrom, const NiPoint3& acTo, float aEndHeight, Clock::time_point aNow, float aStartHeight = 0.f) noexcept;
     void KeepPlaces(Clock::time_point aNow) noexcept;
     void KeepLed(Clock::time_point aNow) noexcept;
@@ -136,6 +146,7 @@ private:
     World& m_world;
     TransportService& m_transport;
     std::map<uint32_t, Person> m_people; // by server id
+    std::vector<Person> m_toFree;        // let go while their body wasn't there to be freed
     std::map<uint32_t, Cart> m_carts;    // by their number
     std::map<uint32_t, Seat> m_seats;    // who sits where, by server id
     struct Spot
@@ -163,6 +174,7 @@ private:
     Clock::time_point m_nextIrons{};
     Clock::time_point m_last{}, m_nextStep{}, m_downSince{}, m_nextPeace{};
     bool m_isDown{}, m_wasHeld{}, m_drives{};
+    bool m_isViewTurned{}; // this player was looking out of their own eyes before they sat on a cart
 
     entt::scoped_connection m_updateConnection;
     entt::scoped_connection m_notifyConnection;

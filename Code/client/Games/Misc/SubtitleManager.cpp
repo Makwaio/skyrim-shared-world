@@ -47,6 +47,8 @@ void TP_MAKE_THISCALL(HookShowSubtitle, SubtitleManager, TESObjectREFR* apSpeake
     }
     if (isPlayerDialogue)
         NpcTalkService::OnOwnLine(pActor->formID, false, apSubtitleText);
+    else if (isNpc && pActor->GetExtension()->IsLocal()) // a greeting, a remark, a scene: the game that runs them says it once for everybody
+        NpcTalkService::OnAmbientLine(pActor->formID, apSubtitleText);
     const bool shouldSyncSubtitle = apSubtitleText && isNpc && (pActor->GetExtension()->IsLocal() || isPlayerDialogue);
     if (shouldSyncSubtitle)
     {

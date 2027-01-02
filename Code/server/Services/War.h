@@ -13,6 +13,7 @@
 
 #include <Structs/BattleMuster.h>
 #include <Structs/BattleSide.h>
+#include <Structs/Hideouts.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -177,7 +178,6 @@ struct War
         bool LeadersTravel{true};           // he goes along with an army now and then, and moves to another city of his
         bool OrdersRide{true};              // what is told from where the ruler sits gets to the men by courier, and they go when he's there
         bool Birds{true};                   // a commander in the field sends his leader a bird when he needs more men or wants to fall back
-        double Rises{0.125};                // of the ordinary men who won a battle so many are among the best of their side after it, half as many of the beaten
         bool Councils{true};                // before an attack the men of a leader who plans meet at one place, and their commanders agree who goes in where
         bool WakesUp{true};                 // a neutral side trains fighters after it was attacked
         double RulerAfter{24.};             // hours until the winner has put somebody in the Jarl's place
@@ -323,12 +323,23 @@ struct War
         uint32_t Chases{}, Meet{}; // an army he goes for by himself, and the meeting point he left for it
         double Since{};            // the hour he was told
         bool IsOwnIdea{};          // nobody told him
+        bool Returns{};            // he helps Place while somebody attacks it, and goes back on duty once it's quiet (WarAid.cpp)
+        double Quiet{};            // seconds he has stood outside of it since then
+        bool Runs{};               // twice as fast, until that is over
+        bool Springs{};            // he has jumped out of his cave at them, and goes back in there after that
+        double Out{};              // seconds he still stands in front of it for everybody to see: an enemy is there who isn't an army
         std::vector<std::string> Next; // what he does after that, one after the other. "=12": a place
+        // A patrol along more than two points (01/01/2027): there and back, or round and round. At: the point he walks to
+        std::vector<std::pair<int32_t, int32_t>> Round;
+        uint32_t At{};
+        bool Loops{};
         bool operator==(const Drill&) const = default;
         [[nodiscard]] const char* MoodName() const noexcept;
         [[nodiscard]] const char* FormName() const noexcept;
         [[nodiscard]] const char* DoesName() const noexcept;
+        [[nodiscard]] std::string RoundOrder() const noexcept; // "patrol x y x y .. loop|back", to say it once more
     };
+    static constexpr size_t kMostRound = 24; // points of one patrol
     struct Prey // somebody in the world
     {
         double X{}, Y{};
@@ -338,12 +349,29 @@ struct War
     std::function<std::optional<Prey>(uint32_t)> FindPrey; // by the number of the body
     std::function<void(size_t, double, uint8_t)> Smashes; // place, damage, whose: what those who storm it do to its houses and walls
     // "point <place> <x> <y>": whoever is trained in there from now on goes there. See WarPoints.cpp
-    bool SetPoint(uint8_t aSide, size_t aPlace, double aX, double aY, const std::string& acPlayer, std::string& aWhyNot) noexcept;
+    bool SetPoint(uint8_t aSide, size_t aPlace, double aX, double aY, const std::string& acPlayer, std::string& aWhyNot, size_t aAim = BattleRoad::kPlaces) noexcept;
+    // "point <place> then <x> <y> [place]": one more stop after it, up to ten
+    bool AddToPoint(uint8_t aSide, size_t aPlace, double aX, double aY, std::string& aWhyNot, size_t aAim) noexcept;
+    // Soldiers who were sent to a place help it while somebody attacks it. When that's over they stay outside, and after that many seconds
+    // without anybody they go back on duty somewhere in their land. WarAid.cpp
+    static constexpr double kQuietFor = 300.;
+    static constexpr double kSoon = 600.;
+    [[nodiscard]] bool IsAttacked(size_t aPlace) const noexcept; // somebody storms it, or is there that soon
     void DropPoint(uint8_t aSide, size_t aPlace) noexcept;
     // Paid for on top and not trained yet: taken back, with the gold. How many
     uint32_t CancelTraining(uint8_t aSide, size_t aPlace, uint32_t aCount, std::string& aWhyNot) noexcept;
     // Heard at once, without a courier. False: they can't, and why. "queue" and an order: after those he has
     bool Direct(uint8_t aSide, uint32_t aArmy, const std::string& acWhat, const std::vector<std::string>& acMore, const std::function<size_t(const std::string&)>& acPlaceOf, const std::string& acPlayer, std::string& aWhyNot) noexcept;
+    // The same from the War Table: a courier rides to the commander, who does it the moment he has it (1/1/2027 13:34). WarPoints.cpp
+    bool SendOrder(uint8_t aSide, uint32_t aArmy, const std::string& acWhat, const std::vector<std::string>& acMore, const std::function<size_t(const std::string&)>& acPlaceOf, const std::string& acPlayer, std::string& aWhyNot) noexcept;
+    [[nodiscard]] bool DoOrdersRide() const noexcept { return m_rules.OrdersRide; }
+    [[nodiscard]] double OrderRides(uint32_t aArmy) const noexcept; // seconds until he has it, below 0: none is on the way
+    struct Yell // what the commanders of these men call out to them now. Word: see WarWords.h in the client, More: where to
+    {
+        uint32_t Army{}, Was{}; // Was: before they were ordered out of a fight
+        std::string Word, More;
+    };
+    [[nodiscard]] std::vector<Yell> TakeYells() noexcept { return std::exchange(m_yells, {}); }
     struct WorkSpot // something of theirs that a commander repairs: a place, or the tower at a LookoutPlace
     {
         uint8_t Place{0xFF}, Tower{0xFF};
@@ -353,6 +381,7 @@ struct War
     struct Army
     {
         uint32_t Id{}; // for its whole life
+        uint32_t Was{}; // who they were in the fight for a place they were ordered out of
         uint8_t Side{};
         uint8_t For{};   // who gets the city. Somebody else for those who were hired
         uint32_t Deal{}; // that sent them, 0 for none
@@ -402,6 +431,7 @@ struct War
         double MeetsAt{};
         uint32_t Follows{};           // they run after those men, to be some of them
         bool Lags{};                  // they are ahead of them, and wait
+        double Awaits{};              // seconds they stay for a prison carriage
         bool Musters{};               // while it Waits: the road guards of From are still coming in
         std::vector<WorkSpot> Works;  // what they still repair, the next one first (WarWorks.cpp)
         bool IsWorking{};             // they are there
@@ -413,6 +443,8 @@ struct War
         bool IsDown{};
         const BattleRoad* pFoot{};    // the road they left for it, and how far on it
         double FootWay{};
+        uint8_t Cave{0xFF};           // Spur == kInCave: on the path up to that cave (Structs/Hideouts.h), in it or on the way out
+        BattleRoad::Place CaveFoot{}; // where on their road that path begins
         Drill Own{};
         bool IsByHand{};              // a player storms it with the men he leads. Nobody of them is in the books, nobody of them stays there
     };
@@ -610,6 +642,7 @@ struct War
         bool Mends{};    // the houses and gates of the place at X, Y
         bool Razes{};    // an enemy's outpost at X, Y: they tear it down
         bool IsAuto{};   // nobody picked them, their side has its posts filled by itself (WarAuto.cpp)
+        uint8_t Aids{0xFF}; // once they are on the road they go and help that place (WarAid.cpp)
     };
     struct Squad
     {
@@ -649,6 +682,16 @@ struct War
     static constexpr double kStayWithAuto = 5.; // men at least who don't leave a place
     void SetAuto(uint8_t aSide, bool aIsOn, const std::string& acPlayer) noexcept; // off: they come home
     [[nodiscard]] bool IsAutoOn(uint8_t aSide) const noexcept { return !m_autoOff.count(aSide); }
+    // What their soldiers do without being told, each of it can be switched off (01/01/2027, WarAid.cpp)
+    enum Habit : uint8_t
+    {
+        kDefends = 1, // patrols and guards close by leave their posts for a place where a flag is being taken
+        kReturns = 2, // whoever helped goes back on duty when it has been quiet for a while
+        kJoins = 4,   // new men who gather for a place go into the fight for it
+        kAmbush = 8,  // whoever hides in a cave jumps out at enemies who walk by
+    };
+    [[nodiscard]] bool Does(uint8_t aSide, Habit aHabit) const noexcept { const auto it = m_habitsOff.find(aSide); return it == m_habitsOff.end() || !(it->second & aHabit); }
+    void SetHabit(uint8_t aSide, uint8_t aHabits, bool aIsOn, const std::string& acPlayer) noexcept;
     // "Rescue parties" (31/12/2026): where players lead, thieves set out by themselves for whoever of theirs is held
     void SetRescue(uint8_t aSide, bool aIsOn, const std::string& acPlayer) noexcept;
     [[nodiscard]] bool IsRescueOn(uint8_t aSide) const noexcept { return !m_rescueOff.count(aSide); }
@@ -778,6 +821,9 @@ struct War
         std::vector<uint32_t> Armies;
         bool Alone{}; // only for the one commander who was sent there
         uint8_t Of{0xFF};      // the gather point of that barracks: only who is trained there from then on
+        uint8_t Aim{0xFF};     // the place they gather for, they fight for it (WarAid.cpp)
+        uint8_t Cave{Hideout::kNone}; // they hide in there
+        std::vector<std::string> Then; // what they do after that, as in Drill::Next. Only of a gather point
         WarMix::Men New{};     // of a gather point: trained, and still in there
         double NewAt{};        // the hour the last one of them came
         [[nodiscard]] bool Takes(size_t aPlace) const noexcept { return !Alone && Of == 0xFF && (From.empty() || std::binary_search(From.begin(), From.end(), static_cast<uint8_t>(aPlace))); }
@@ -795,6 +841,30 @@ struct War
     bool EndMeeting(uint8_t aSide, uint32_t aId, std::string& aWhyNot) noexcept;
     [[nodiscard]] std::vector<Meeting> MeetingsOf(uint8_t aSide) const noexcept;
     [[nodiscard]] const Meeting* PointOf(uint8_t aSide, size_t aPlace) const noexcept;
+    [[nodiscard]] bool MayAid(uint8_t aSide, size_t aPlace) const noexcept;
+    [[nodiscard]] const Hideout* HidesIn(const Army& acArmy) const noexcept; // the cave they wait in, none while they walk there
+    static constexpr uint32_t kInCave = 0x100;                               // Army::Spur: on a cave's path, not one up to a lookout place
+    // Close to where such a path leaves the road: whoever walks by there walks by their ambush
+    [[nodiscard]] static bool IsByCaveFoot(const Army& acArmy, double aX, double aY, double aReach) noexcept;
+    [[nodiscard]] const Hideout* CaveOf(const Army& acArmy) const noexcept;  // the same, also while they stand in front of it
+    [[nodiscard]] bool Ambushes(const Army& acArmy) const noexcept;          // in there, and allowed to jump out
+    [[nodiscard]] bool MayAmbush(uint8_t aSide, uint8_t aWhom) const noexcept; // an enemy, and no peace is sworn. As in a fight on the road
+    void Spring(Army& aArmy) noexcept;                                       // out of it for a while, at somebody who is no army
+    // What a commander keeps to, for the map: where it is, and of a patrol where its other end is
+    struct Stand
+    {
+        enum class Kind : uint8_t { kCheckpoint, kGuard, kPatrol, kAmbush };
+        Kind Is{};
+        double X{}, Y{}, OtherX{}, OtherY{};
+        bool IsThere{};
+    };
+    [[nodiscard]] static const char* NameOfStand(Stand::Kind aKind) noexcept;
+    [[nodiscard]] std::optional<Stand> StandOf(const Army& acArmy) const noexcept;
+    // An icon put on the map with nobody picked: so many ready men of the closest of these barracks go there with a commander and do that
+    bool LeadSquad(uint32_t aSquad, const Stand& acStand, const std::string& acRound = {}) noexcept; // men without a commander: one of them takes the lead, and they do that. acRound: a route
+    uint32_t PlaceStand(uint8_t aSide, const Stand& acStand, uint32_t aMen, const std::vector<uint8_t>& acFrom, const std::string& acPlayer, std::string& aWhyNot) noexcept;
+    [[nodiscard]] std::vector<std::pair<double, double>> ThenSpots(const Meeting& acPoint) const noexcept;
+    [[nodiscard]] const Meeting* MeetingAt(const WorkSpot& acSpot) const noexcept;
     [[nodiscard]] std::vector<std::pair<double, double>> NextSpots(const Army& acArmy) const noexcept; // of what he does later
     // On a road close to there, and outside of every town
     [[nodiscard]] static std::optional<BattleRoad::Place> MeetingSpot(double aX, double aY) noexcept;
@@ -1239,7 +1309,31 @@ struct War
         uint32_t Count{}; // captives it should take
         std::string For;  // the player who asked. Empty: a commander of their own
         uint32_t Army{};
+        size_t City{BattleRoad::kPlaces}; // the city it was made in and drives from
+        uint32_t Trip{};                  // one that is on the road already, 0: none
+        size_t To{BattleRoad::kPlaces};   // the city whose jail house it's sent to, kPlaces: to X and Y
     };
+    // A prison carriage is made in a city and drives from there to where it's wanted (1/1/2027). WarCarriage.cpp
+    struct Wagons
+    {
+        uint8_t Side{};
+        uint32_t Ready{};
+        double Seconds{};
+        bool IsMaking{};
+        std::vector<CarriageCall> Waiting; // sent as soon as one is done
+    };
+    bool MakeCarriage(size_t aCity, const std::string& acPlayer, std::string& aWhyNot) noexcept;
+    // The closest of the side's cities sends one, and makes one first when it has none
+    bool OrderCarriage(CarriageCall aCall, const std::string& acPlayer, std::string& aWhyNot) noexcept;
+    [[nodiscard]] const std::map<size_t, Wagons>& GetWagons() const noexcept { return m_wagons; }
+    // "you can select it, choose it to go to the jail house of each city": one that waits in aFrom, or with aTrip one on the road
+    bool SendCarriageTo(uint8_t aSide, size_t aFrom, uint32_t aTrip, size_t aTo, std::string& aWhyNot) noexcept;
+    // A carriage that drove somewhere stays there, ready to be sent again
+    void CarriageHome(uint8_t aSide, size_t aCity) noexcept;
+    // One that was sent and couldn't set out: it stays in its city, nobody waits for it, and everybody hears
+    void CarriageStays(const CarriageCall& acCall) noexcept;
+    // Their commander waits where he is until it's there
+    void AwaitCarriage(uint32_t aArmy, double aSeconds) noexcept;
     [[nodiscard]] std::vector<CarriageCall> TakeCarriageCalls() noexcept { return std::exchange(m_carriageCalls, {}); }
     struct Rider // somebody on the way with what was told
     {
@@ -1426,6 +1520,7 @@ struct War
         uint8_t Side{};
         size_t From{}, To{};
         uint32_t Army{}; // he's after men who are out, on the road to where they go. 0: to the place
+        double Way{};    // so far on that road he is already
     };
     [[nodiscard]] std::vector<Dispatch> TakeDispatches() noexcept { return std::exchange(m_dispatches, {}); }
     // He's there, and the commander does it now. Or he's dead, and nobody ever hears of it
@@ -1537,9 +1632,26 @@ struct War
     struct Next
     {
         double seconds{-1.}; // below 0: nobody is in the making
+        double done{};       // how far along the next one is, 0 to 1
+        bool broke{};        // the chest can't pay for him
         uint8_t kind{};      // BattleSide::Kind, the most common one of the mix
     };
     [[nodiscard]] Next NextOf(uint8_t aSide, uint8_t aPlace) const noexcept;
+    // 1/1/2027: a side that a player runs trains by itself only while it is in a raid, and then only what was put on repeat
+    // at a barracks, or anything at all without end when its "endless" button is on. What is paid for by hand always comes out
+    [[nodiscard]] bool IsRaiding(uint8_t aSide) const noexcept;
+    [[nodiscard]] bool IsEndless(uint8_t aSide) const noexcept { return m_endless.count(aSide) != 0; }
+    void SetEndless(uint8_t aSide, bool aIsOn, const std::string& acPlayer) noexcept;
+    [[nodiscard]] bool TrainsByItself(uint8_t aSide, size_t aPlace) const noexcept;
+    struct Coming
+    {
+        uint32_t Men{};   // paid for and not out yet
+        uint8_t Kind{};   // of WarMix
+        double Seconds{}; // until the next of them
+        double Done{};    // how far along he is, 0 to 1
+    };
+    [[nodiscard]] Coming ComingAt(uint8_t aSide, uint8_t aPlace) const noexcept;
+    [[nodiscard]] uint32_t MadeAt(size_t aPlace) const noexcept; // see Post::Made
     // How much more or less than the usual lot such a mix costs
     [[nodiscard]] double PriceFactor(uint8_t aSide, const BattleSide::Mix& acMix) const noexcept;
     // Who fights at a place or on one side of a field, by whose they are and what they are
@@ -2055,6 +2167,9 @@ struct War
     [[nodiscard]] bool MayStorm(Army& aArmy) noexcept;
     // A player alone or with the men he leads begins the fight for a place of an enemy. False, and why it can't be
     bool StormByHand(uint8_t aSide, size_t aPlace, uint32_t aMen, const std::string& acPlayer, std::string& aWhyNot) noexcept;
+    // Men without a commander who are told to take an enemy's town: an army that sets out from where they stand
+    // aIsHelp: they go to help it instead, see WarAid.cpp
+    bool StormWithSquad(uint32_t aSquad, size_t aPlace, const std::string& acPlayer, std::string& aWhyNot, bool aIsHelp = false) noexcept;
     // Nobody of them is there any more
     void LeaveByHand(size_t aPlace) noexcept;
     // Only players storm it, with nobody of an army
@@ -2223,6 +2338,10 @@ struct War
     void HideHunter(uint32_t aId) noexcept;
     void HunterKilled(uint32_t aId) noexcept;
     void HoldShadow(uint32_t aId, bool aIsThief, bool aIsHeld) noexcept;
+    // A body that runs ahead of where the map has him: the map goes with him, so that he never has to wait for it
+    void FollowShadow(uint32_t aId, bool aIsThief, float aX, float aY) noexcept;
+    // Units a second: spies, scouts and thieves run (2/1/2027), couriers are faster still
+    static constexpr double kRunsAt = 340.;
     // Where on the road between two places somebody is, or a bit before that
     [[nodiscard]] std::optional<BattleRoad::Place> ShadowAt(size_t aStart, size_t aPlace, double aWay, double aBefore) const noexcept;
     struct Traveller // somebody on the roads, by the number of his patrol
@@ -2428,6 +2547,12 @@ struct War
         uint32_t Army{};
     };
     [[nodiscard]] std::vector<Sighting> LeadersSeen(uint8_t aSide) const noexcept;
+    // The city where a side keeps the leaders it takes: the one somebody chose, while it's theirs, else their seat (1/1/2027)
+    [[nodiscard]] size_t HomeCityOf(uint8_t aSide) const noexcept;
+    bool SetHomeCity(uint8_t aSide, size_t aPlace, const std::string& acPlayer, std::string& aWhyNot) noexcept;
+    bool MoveHeld(uint8_t aLeaderOf, size_t aPlace) noexcept; // a leader who is held is kept there from now on
+    // A leader whose city a player's side has taken, on the way home with the few who are left: whose side drove them out
+    [[nodiscard]] std::optional<uint8_t> FleeingFrom(uint8_t aSide) const noexcept;
     // ---- Leaders are tied up, not killed (WarLeaders.cpp)
     [[nodiscard]] bool ArrestsHeads(uint8_t aBy, size_t aPlace) const noexcept; // their men take him when they get him. kPlaces: anywhere
     [[nodiscard]] bool SeeksHead(uint8_t aBy, size_t aPlace) const noexcept;    // and look for him: they were told to, or know that he's there
@@ -2443,6 +2568,8 @@ struct War
     [[nodiscard]] std::optional<size_t> WhereToSeek(uint8_t aBy, const std::string& acWhom, std::string& aWhyNot) const noexcept;
     void StopBell(size_t aPlace) noexcept;
     [[nodiscard]] bool IsRung(size_t aPlace) const noexcept;
+    // The bell is in force and the villagers stay in (the town hall, or the house furthest from the gates)
+    [[nodiscard]] bool IsCalledIn(size_t aPlace) const noexcept;
     // Everybody who still stands there, with walls or without
     [[nodiscard]] uint32_t CountDefenders(size_t aPlace) const noexcept;
     [[nodiscard]] std::pair<uint32_t, uint32_t> CountLeft(size_t aCity, double aLasts) const noexcept;
@@ -2493,6 +2620,8 @@ struct War
         BattleSide::Mix MoreAre{}; // and what they are
         uint8_t MoreFor{};     // whose they are
         double MoreDue{};
+        uint32_t Made{}; // how many have come out of it since the server started, the screen plays a sound as one does
+        double Pace{};   // seconds of making in one second of play, as it went last
     };
     struct Built // a barracks that wasn't there from the start
     {
@@ -2543,10 +2672,8 @@ struct War
     void AddTo(size_t aPlace, uint8_t aSide, const BattleSide::Mix& acMix, double aMen) noexcept;
     // Whoever goes home is who he was
     Army* Dress(Army* apArmy, const BattleSide::Mix& acMix) noexcept;
-    // Some of so many who lived through a battle rise, twice as many when it was won. aWhere: for the news, any other number for none
-    BattleSide::Mix Rise(uint8_t aSide, const BattleSide::Mix& acMix, double aMen, bool aHasWon, size_t aWhere) noexcept;
     // Those at home who held it. The best of them take the place of commanders who fell
-    void RiseAt(size_t aPlace) noexcept;
+    void FillCommand(size_t aPlace) noexcept;
     // Where that side can send an army from, and how far that is
     [[nodiscard]] std::vector<std::pair<size_t, double>> HomesOf(uint8_t aSide, size_t aGoal) const noexcept;
     [[nodiscard]] size_t Pick(const std::vector<std::pair<size_t, double>>& acChoices) noexcept;
@@ -2724,6 +2851,7 @@ struct War
         bool Storms{};  // or that they have waited for the others long enough
         bool IsWorks{}; // or what they repair, and with nothing in it that they stop
         std::vector<WorkSpot> Works{};
+        std::vector<std::vector<std::string>> Orders{}; // or a click on the War Table, and what was clicked after it with Shift. See SendOrder
     };
     std::map<uint32_t, Change> m_changes; // by order
     std::vector<Missive> m_reports;
@@ -2774,6 +2902,8 @@ struct War
     std::map<std::string, double> m_freedAt;  // whom they let go already, and until which hour that isn't said again
     std::map<std::string, double> m_freeTries; // a held player, and the hour his leader thinks about him next
     std::vector<CarriageCall> m_carriageCalls;
+    std::map<size_t, Wagons> m_wagons; // by city
+    void RunCarriages(double aSeconds) noexcept;
     std::map<std::string, std::pair<double, bool>> m_birds; // of players who command: seconds until they have one again, and whether theirs died
     void Birds(double aSeconds) noexcept;
     uint32_t Fly(Missive aReport, double& aBirdIn) noexcept;
@@ -2782,6 +2912,12 @@ struct War
     [[nodiscard]] Missive Sight(const Army& acArmy) const noexcept;
     uint32_t RideAfter(uint32_t aArmy, Change aChange, const std::string& acPlayer, std::string& aWhyNot) noexcept;
     void Tell(uint32_t aOrder, const Change& acChange, bool aIsThere) noexcept;
+    void TellOrders(uint32_t aOrder, const Change& acChange, bool aIsThere) noexcept;
+    [[nodiscard]] const Army* NowOf(uint32_t aArmy) const noexcept; // those who got out of a fight for a place have another number
+    void RideTo(uint32_t aOrder, const Army& acArmy) noexcept; // a courier with it, from the barracks closest to them
+    [[nodiscard]] bool CanObey(const Army& acArmy, const std::vector<std::string>& acOrder, std::string& aWhyNot) const noexcept;
+    void YellOrder(const Army& acArmy, const std::vector<std::string>& acOrder) noexcept;
+    std::vector<Yell> m_yells;
     // One army leaves a fight that goes on
     void LeaveFight(Army& aArmy, const std::string& acWhy) noexcept;
     void FallBack(size_t aPlace) noexcept;
@@ -2790,6 +2926,11 @@ struct War
     [[nodiscard]] bool IsSent(const Army& acArmy) const noexcept; // by a player, and one of their own commanders leads them
     std::map<uint32_t, uint32_t> m_hungry; // armies whose commander wants so many men more, until the leader has heard of it
     void FeedHungry() noexcept;
+    // 2/1: "The infinite symbol works at spawning units the commander requests. Which also works on its on while you're not
+    // using the war table". With it on, those waiting for more men are sent them, and barracks make what is still lacking
+    void Supply() noexcept;
+    std::map<uint8_t, uint32_t> m_owed;     // men a side still has to make for its waiting commanders
+    std::map<uint32_t, double> m_supplied;  // army, and the second until which nobody new is sent after it
     enum class Passing : uint8_t
     {
         kTake,
@@ -2842,6 +2983,7 @@ struct War
         uint32_t Back{};
     };
     std::map<uint32_t, SquadOut> m_squads;
+    bool TurnsBack(const SquadOut& acSquad, Route& aRoute, const std::string& acPlayer) const noexcept;
     struct SquadAgain // from before the last start of the server, or told on the road to do something else
     {
         uint8_t Side{}, Home{};
@@ -2851,6 +2993,12 @@ struct War
         double Until{}; // the hour. 0: right now or never
     };
     std::vector<SquadAgain> m_again;
+    struct LeftPost // a group of a player's that has gone to help: it's sent there again after that
+    {
+        size_t For{BattleRoad::kPlaces};
+        SquadAgain Again;
+    };
+    std::vector<LeftPost> m_leftPosts;
     uint32_t m_lastSquad{};
     std::vector<Outpost> m_outposts;
     uint32_t m_lastOutpost{};
@@ -2874,14 +3022,13 @@ struct War
     std::map<uint32_t, Meeting> m_meetings;
     uint32_t m_lastMeeting{};
     double m_nextMeeting{};
-    [[nodiscard]] const Meeting* MeetingAt(const WorkSpot& acSpot) const noexcept;
     [[nodiscard]] bool IsCalledTo(uint8_t aSide, size_t aPlace) const noexcept;
     void WatchMeetings(double aSeconds) noexcept;
     void WatchCommands(double aSeconds) noexcept;
     void RaidByThemselves() noexcept;
     [[nodiscard]] std::vector<uint8_t> RaidRoute(uint8_t aSide, size_t aFrom, double aMen) noexcept;
     bool DirectNow(uint8_t aSide, uint32_t aArmy, const std::string& acWhat, const std::vector<std::string>& acMore, const std::function<size_t(const std::string&)>& acPlaceOf, const std::string& acPlayer, std::string& aWhyNot) noexcept;
-    [[nodiscard]] static bool IsThrough(const Army& acArmy) noexcept;
+    [[nodiscard]] bool IsThrough(const Army& acArmy) const noexcept;
     void TakeNext(uint32_t aArmy) noexcept;
     void GoOnAfter(Army& aArmy, size_t aPlace) noexcept;
     [[nodiscard]] std::string WriteNext() const noexcept;
@@ -2896,10 +3043,28 @@ struct War
     void LeaveField(Army& aArmy) noexcept;
     [[nodiscard]] bool MayOrder(uint32_t aArmy, uint8_t aSide, std::string& aWhyNot) noexcept;
     bool SendToSpot(Army& aArmy, double aX, double aY, bool aIsExact = false) noexcept;
+    void EnterCave(Army& aArmy, uint8_t aCave) noexcept; // they walk up to it from the road
+    void LeaveCave(Army& aArmy) noexcept;                // and out of it again, back down
     [[nodiscard]] uint32_t SpurTo(const WorkSpot& acSpot) const noexcept; // the lookout place (and one more) one walks up to for that. 0: none
     static void Force(Army& aArmy) noexcept;
+    void NeverHide(const Army& acArmy) noexcept; // a point of a patrol route near a cave is no order to hide in it
     void StopChase(Army& aArmy) noexcept;
     void GoIn(Army& aArmy, size_t aPlace) noexcept;
+    void WatchAid(double aSeconds) noexcept;
+    void CallPosts(size_t aPlace) noexcept; // somebody raises his flag there
+    bool HelpFrom(Army& aArmy, size_t aPlace) noexcept;
+    static void Run(Army& aArmy, bool aIsOn) noexcept;
+    static void StartAid(Army& aArmy, size_t aPlace) noexcept;
+    bool StayOutside(Army& aArmy) noexcept;
+    // Where the road into a place reaches its borders, for somebody who comes from there
+    [[nodiscard]] static std::optional<BattleRoad::Place> BorderOf(size_t aPlace, const BattleRoad& acRoad) noexcept;
+    [[nodiscard]] static std::optional<BattleRoad::Place> BorderFor(const Army& acArmy, size_t aPlace) noexcept;
+    void BackToDuty(Army& aArmy) noexcept;
+    [[nodiscard]] size_t DutyFor(uint8_t aSide, double aX, double aY, uint32_t aMen) const noexcept;
+    bool JoinStorm(Army& aArmy, size_t aPlace) noexcept;
+    bool GoStorm(Army& aArmy, size_t aPlace) noexcept;
+    [[nodiscard]] std::vector<std::pair<double, double>> SpotsOf(const std::vector<std::string>& acLines) const noexcept; // of orders for later
+    [[nodiscard]] bool IsWantedAway(size_t aPlace) const noexcept; // whoever is trained there goes to a place that is attacked
     [[nodiscard]] static bool IsKeen(const Army& acArmy) noexcept;
     [[nodiscard]] std::string WriteCommands() const noexcept;
     bool ReadCommands(const std::vector<std::string>& acWord) noexcept;
@@ -2920,6 +3085,7 @@ struct War
         std::map<std::tuple<int, int, int>, double> Sent; // when somebody may be sent to that post again
     };
     std::map<uint8_t, Auto> m_autos;
+    std::map<uint8_t, uint8_t> m_habitsOff; // bits of Habit, by side
     std::set<uint8_t> m_autoOff; // sides whose player wants to send everybody himself
     std::set<uint8_t> m_rescueOff; // sides that switched their rescue parties off
     std::map<std::pair<uint8_t, size_t>, double> m_rescueAsked; // hour until which nobody new sets out for that place
@@ -2968,6 +3134,7 @@ struct War
         uint32_t Room{};
     };
     std::map<uint32_t, std::string> m_toPlayer; // group, and to whose platoon it walks
+    std::set<uint32_t> m_takenOver;             // groups whose men are in an army now, their walkers are still to go
     std::map<std::string, Chief> m_chiefs;      // where the players are, told every time (BattlePlatoon.inl)
     std::vector<Joined> m_joined;
     void WatchRaids() noexcept;
@@ -3055,6 +3222,7 @@ struct War
     std::map<size_t, uint8_t> m_paused, m_held; // place, and whose word it was
     mutable std::map<uint8_t, Saving> m_saves;
     std::map<size_t, AutoQueue> m_queues; // by place
+    std::set<uint8_t> m_endless;          // sides that train without end while they are in a raid
     std::set<uint8_t> m_spyByHand;
     std::map<uint8_t, uint8_t> m_spyAvoids;
     std::map<uint8_t, double> m_nextSpy; // the hour a leader pays for another one
@@ -3095,6 +3263,7 @@ struct War
         uint8_t Side{};
         double Until{}; // hours
         bool Holds{};   // it was the bell that keeps them in
+        bool FolkOut{}; // the War Table sent the villagers back to work since it rang
     };
     std::map<size_t, Bell> m_bells;
     struct House
@@ -3115,6 +3284,7 @@ struct War
     struct Lead
     {
         std::optional<size_t> Chosen; // the place he moved to
+        uint8_t FledFrom{};           // 1 + the side that drove them out, while they're on the way home
         Seat::State Is{};
         size_t Start{}, To{};         // of his way
         double Way{};
@@ -3161,6 +3331,10 @@ struct War
     [[nodiscard]] double ThiefSeenChance(const Thief& acThief, bool aIsGuest) const noexcept;
     bool LeaderEnded(const std::string& acKey, bool aIsDead) noexcept;
     bool HeadFalls(uint8_t aSide, uint8_t aWinner, size_t aPlace) noexcept;
+    // Their city is a player's now: they shout, and leave for home with up to kFleeMost of those who are left. False: nowhere to go
+    bool LeaderFlees(uint8_t aSide, uint8_t aBy, size_t aCity, uint32_t aLeft) noexcept;
+    std::optional<uint32_t> m_flightMen;      // set while a city falls in a battle: so many of its defenders are left
+    std::map<uint8_t, size_t> m_prisonHomes;  // what SetHomeCity chose
     [[nodiscard]] double HeadDraws(uint8_t aSide, size_t aGoal) const noexcept;
     [[nodiscard]] std::string WriteHeads(const std::function<std::string(size_t)>& acWordOf) const noexcept;
     std::map<std::string, std::pair<uint8_t, double>> m_ordered;                      // login: for whom, and when last

@@ -22,6 +22,8 @@ struct RequestShackle final : ClientMessage
         kDrag,   // take up the chain of TargetId's line. With one in the hand: tie it to TargetId (a horse), or with 0 off right here
         kLength, // let the chain in the hand out or take it in: How is the length in tens
         kDown,   // a leader, or the player: a soldier's blow would have killed them, and left them their last health
+        kSubdue, // the same for whoever attacked a player: CartId is the soldier who struck
+        kYield,  // a leader is down to their last strength and gives up
         kMax,
     };
     enum Fact : uint8_t // what only the player's game can see

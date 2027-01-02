@@ -185,7 +185,7 @@ March::Rules Patrols::RulesOf(const Patrol& acPatrol) const noexcept
     if (!WarMix::IsEmpty(acPatrol.Mix))
         rules.Mix = acPatrol.Mix;
     if (acPatrol.IsScout)
-        rules.Pace *= m_rules.Scout;
+        rules.Pace = std::max(rules.Pace * m_rules.Scout, War::kRunsAt); // a spy runs
     if (acPatrol.IsRaid || acPatrol.Order)
         rules.PerGroup = 12;
     if (!acPatrol.Captives.empty())
@@ -348,9 +348,26 @@ void Patrols::Meet(War& aWar) noexcept
         }
         for (const War::Army& army : aWar.GetArmies())
         {
-            if (!one->Walk.IsOn() || army.Is != War::State::kMarch || army.Waits > 0. || !army.Walk.IsOn() || army.Walk.AreHiding() || aWar.GetRelation(one->Side, army.Side) == War::Relation::kAlly || one->Side == army.Side)
+            if (!one->Walk.IsOn() || army.Is != War::State::kMarch || army.Waits > 0. || !army.Walk.IsOn() || aWar.GetRelation(one->Side, army.Side) == War::Relation::kAlly || one->Side == army.Side)
                 continue;
             const Battle::Spot cSpot{cHere.X, cHere.Y, cHere.Z};
+            if (army.Walk.AreHiding()) // nobody knows of them, until they jump out of their cave at somebody who walks by
+            {
+                if (one->Army == army.Id || IsCourier(*one) || !aWar.Ambushes(army) || !aWar.MayAmbush(army.Side, one->Side) || (!army.Walk.IsNear(cSpot, kNearSpots) && !War::IsByCaveFoot(army, cSpot.X, cSpot.Y, kNearSpots)) ||
+                    one->CountGuards() > 2 * army.Walk.GetAlive() || cEscapes(*one, std::to_string(army.Id)))
+                    continue;
+                if (one->Walk.CountBodies()) // somebody sees them: they fight it out there
+                {
+                    if (War::Army* pArmy = aWar.Find(army.Id))
+                        aWar.Spring(*pArmy);
+                    continue;
+                }
+                CaughtBy(one->Message, army.Side);
+                m_news.push_back(std::string("a patrol of ") + BattleSide::All()[one->Side].cpName + " ran into an ambush at " + aWar.CaveOf(army)->cpName + " and was killed");
+                one->Walk.Stop();
+                Rob(aWar, *one, army.Side);
+                continue;
+            }
             if (!army.Walk.IsNear(cSpot, kSpots))
                 continue;
             // They know where that road leads
@@ -581,7 +598,7 @@ void Patrols::Ride(War& aWar, const War::Dispatch& acDispatch) noexcept
     patrol.To = acDispatch.To;
     patrol.Brings = acDispatch.Order;
     patrol.Seeks = acDispatch.Army;
-    patrol.Walk.Start(*pRoad, RulesOf(acDispatch.Side, true, true), 1, 0., static_cast<uint32_t>(m_random()));
+    patrol.Walk.Start(*pRoad, RulesOf(acDispatch.Side, true, true), 1, acDispatch.Way, static_cast<uint32_t>(m_random()));
     m_news.push_back(std::string("a courier of ") + BattleSide::All()[acDispatch.Side].cpName + " rides from " + War::NameOf(acDispatch.From) + (acDispatch.Army ? " after their men on the road to " : " to ") + War::NameOf(acDispatch.To) + " with orders");
 }
 

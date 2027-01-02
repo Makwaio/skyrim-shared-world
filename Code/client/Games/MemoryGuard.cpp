@@ -98,6 +98,47 @@ Finding s_findings[kFindings]{};
 size_t s_findingCount = 0;
 size_t s_findingsTold = 0;
 
+// Old places of lists that grew, see WatchLists
+constexpr size_t kLists = 256;
+constexpr size_t kLargestList = 32 * 1024;
+constexpr size_t kTargetSize = 0xA8; // in a combat group
+std::atomic<void*> s_lists[kLists]{};
+std::atomic<uint32_t> s_nextList{0};
+std::atomic<const void*> s_pListMoved{nullptr}; // where the game goes on after it gave the old place back
+std::atomic<bool> s_areListsResting{false};
+std::atomic<bool> s_isListWaiting{false};
+std::atomic<uint32_t> s_listsMoved{0};
+std::atomic<uint32_t> s_listsWaited{0};
+std::atomic<uint32_t> s_listsRested{0};
+size_t s_targetSizes[6]{}; // what blocks for 8, 16, 32 and so on come to
+
+void FreeList(void* apData, const size_t aSize) noexcept
+{
+    if (aSize <= kLargestList && s_areListsResting.load(std::memory_order_relaxed))
+    {
+        s_listsRested.fetch_add(1, std::memory_order_relaxed);
+        if (void* pOldest = s_lists[s_nextList.fetch_add(1, std::memory_order_relaxed) % kLists].exchange(apData, std::memory_order_acq_rel))
+            mi_free(pOldest);
+    }
+    else
+        mi_free(apData);
+
+    if (std::find(std::begin(s_targetSizes), std::end(s_targetSizes), aSize) == std::end(s_targetSizes))
+        return;
+    s_listsMoved.fetch_add(1, std::memory_order_relaxed);
+    if (!s_isListWaiting.load(std::memory_order_relaxed))
+        return;
+    LARGE_INTEGER frequency{}, start{}, now{};
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&start);
+    do
+    {
+        YieldProcessor();
+        QueryPerformanceCounter(&now);
+    } while (now.QuadPart - start.QuadPart < frequency.QuadPart / 10000);
+    s_listsWaited.fetch_add(1, std::memory_order_relaxed);
+}
+
 std::atomic<void*>& SeenAt(const void* apData) noexcept
 {
     const auto cValue = reinterpret_cast<uintptr_t>(apData) >> 4;
@@ -406,7 +447,10 @@ bool Free(void* apData, const void* apCaller) noexcept
     const bool cIsActor = IsGoneActor(apData, cSize);
     if (cSize > kLargest && !cIsActor)
     {
-        mi_free(apData);
+        if (apCaller && apCaller == s_pListMoved.load(std::memory_order_acquire))
+            FreeList(apData, cSize);
+        else
+            mi_free(apData);
         return true;
     }
 
@@ -455,6 +499,35 @@ void NoteUse(void* apData, const char* apWhat) noexcept
     TakeStack(finding.Stack);
     Keep(apData); // whoever it is may come back with it
     Note(finding);
+}
+
+bool WatchLists(const bool aIsResting, const bool aIsWaiting) noexcept
+{
+    static const bool s_canWatch = []
+    {
+        if (!s_isOn)
+            return false;
+        // The game's BSTArrayHeapAllocator, where a list moves: it calls its free, and the next thing is mov [rbx], rbp, the new place
+        constexpr uint8_t kNext[] = {0x48, 0x89, 0x2B};
+        VersionDbPtr<uint8_t> move(68169);
+        if (!move.Get())
+            return false;
+        const uint8_t* pNext = move.Get() + 0x152;
+        if (pNext[-5] != 0xE8 || std::memcmp(pNext, kNext, sizeof(kNext)) != 0)
+            return false;
+        for (size_t i = 0; i < std::size(s_targetSizes); ++i)
+            s_targetSizes[i] = mi_good_size(kTargetSize * (size_t{8} << i));
+        s_pListMoved.store(pNext, std::memory_order_release);
+        return true;
+    }();
+    s_areListsResting = aIsResting;
+    s_isListWaiting = aIsWaiting;
+    return s_canWatch;
+}
+
+ListCounts CountLists() noexcept
+{
+    return {s_listsMoved, s_listsWaited, s_listsRested};
 }
 
 void Close() noexcept

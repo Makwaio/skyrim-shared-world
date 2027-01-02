@@ -138,11 +138,82 @@ bool IsMenuInTheWay() noexcept
 }
 } // namespace
 
+namespace
+{
+bool IsYes(const char* acpName, const Actor* apActor) noexcept // one of the game's own questions about somebody
+{
+    const void* pFunction = World::Get().ctx().at<PapyrusService>().Get("Actor", acpName);
+    if (!pFunction || !apActor)
+        return false;
+    const PapyrusFunction<bool, Actor> cFunction(pFunction);
+    return cFunction(apActor);
+}
+} // namespace
+
+bool BattleService::IsASoldier(uint32_t aFormId) const noexcept
+{
+    const auto it = m_roles.find(aFormId);
+    return m_party.count(aFormId) || (it != m_roles.end() && (it->second.Is == Role::kRaider || it->second.Is == Role::kDefender));
+}
+
+uint8_t BattleService::FightDuty(uint32_t aFormId) const noexcept
+{
+    const auto it = m_roles.find(aFormId);
+    // A player's own men do what that player ordered
+    if (!m_isOn || m_party.count(aFormId) || it == m_roles.end() || (it->second.Is != Role::kRaider && it->second.Is != Role::kDefender))
+        return 0;
+    return m_calm.count(aFormId) || m_crouching.count(aFormId) || m_inRows.count(aFormId) ? 1 : 2;
+}
+
+bool BattleService::MayBeHeld(uint32_t aFormId) const noexcept
+{
+    if (m_party.count(aFormId) || m_climbers.count(aFormId) || m_workers.count(aFormId) || FightDuty(aFormId) == 1)
+        return false;
+    const auto it = m_fighters.find(aFormId);
+    // Nor whoever has a place in the rows inside a locked gate: they go there and wait
+    return it == m_fighters.end() || (!it->second.pGap && !it->second.Pushes && !(it->second.IsInside && it->second.LineSpot >= 0));
+}
+
+bool BattleService::HoldsGround(uint32_t aFormId) const noexcept
+{
+    const auto it = m_roles.find(aFormId);
+    return m_isOn && it != m_roles.end() && (it->second.Is == Role::kDefender) != m_battle.AreWeAttacking;
+}
+
+bool BattleService::IsManOf(uint32_t aFormId, const Actor* apPlayer) const noexcept
+{
+    const auto it = m_party.find(aFormId);
+    return apPlayer && it != m_party.end() && it->second == SaidName(apPlayer);
+}
+
 BattleService::Platoon* BattleService::MyPlatoon() noexcept
 {
     const auto it = PlayerCharacter::Get() ? m_platoons.find(SaidName(PlayerCharacter::Get())) : m_platoons.end();
     return it == m_platoons.end() ? nullptr : &it->second;
 }
+
+namespace
+{
+// An order in a sentence, for whoever got it
+std::string OrderSaid(const std::string& acWho, const SquadStep& acStep) noexcept
+{
+    const std::string cAt = acStep.Name.empty() ? std::string("the spot they showed you") : std::string(acStep.Name.c_str());
+    std::string what;
+    switch (acStep.What)
+    {
+    case SquadStep::kFollow: what = "follow them"; break;
+    case SquadStep::kHold: what = "hold where you stand"; break;
+    case SquadStep::kDefend: what = "defend " + cAt; break;
+    case SquadStep::kAttack: what = "attack"; break;
+    case SquadStep::kTake: what = "take " + cAt + " and keep it"; break;
+    case SquadStep::kPatrol: what = "patrol " + cAt; break;
+    case SquadStep::kFallBack: what = "fall back to them"; break;
+    case SquadStep::kLineUp: what = "form ranks"; break;
+    default: what = "do what they showed you"; break;
+    }
+    return fmt::format("Your commander {} told you to {}.", acWho, what);
+}
+} // namespace
 
 // The server says everything there is each time
 void BattleService::OnSquad(const NotifySquad& acMessage) noexcept
@@ -157,6 +228,12 @@ void BattleService::OnSquad(const NotifySquad& acMessage) noexcept
     }
     Platoon& platoon = m_platoons[cWho];
     platoon.Leader = acMessage.Leader;
+    std::set<uint32_t> jobbed; // who had a job until now
+    for (const Man& man : platoon.Men)
+    {
+        if (man.Group)
+            jobbed.insert(man.Id);
+    }
     std::vector<Man> men;
     std::set<uint32_t> numbers;
     for (const Man& man : platoon.Men)
@@ -195,8 +272,28 @@ void BattleService::OnSquad(const NotifySquad& acMessage) noexcept
         else
             job.Serial = group.Serial, job.Since = cNow;
         job.Steps.assign(group.Steps.begin(), group.Steps.end());
+        // Told something new: they remember being told (NpcThere.inl)
+        if (cBefore == platoon.Jobs.end() || cBefore->second.Serial != group.Serial)
+        {
+            std::vector<Actor*> told;
+            for (const Man& man : platoon.Men)
+            {
+                if (man.Group == group.Id)
+                    told.push_back(BodyOf(man.Id));
+            }
+            m_world.ctx().at<NpcTalkService>().NotedFor(told, OrderSaid(cWho, job.Steps.front()));
+        }
         jobs.emplace(group.Id, std::move(job));
     }
+    // and whoever is called back from a job to their commander
+    std::vector<Actor*> back;
+    for (const Man& man : platoon.Men)
+    {
+        if (!man.Group && jobbed.count(man.Id))
+            back.push_back(BodyOf(man.Id));
+    }
+    if (!back.empty())
+        m_world.ctx().at<NpcTalkService>().NotedFor(back, fmt::format("You are back with your commander {} and follow them.", cWho));
     platoon.Jobs = std::move(jobs);
 }
 
@@ -411,6 +508,11 @@ void BattleService::UpdateParty(Clock::time_point aNow) noexcept
     std::erase_if(m_watchMarks, [&](const auto& acMark) {
         const auto cFighter = m_fighters.find(acMark.first);
         const bool cInLine = m_isOn && cFighter != m_fighters.end() && (cFighter->second.LineSpot >= 0 || cFighter->second.pGap); /* push61 */ // behind the gate (HoldGate)
+        // Stuck on the way and walking round it (WalkRoad): the mark is what leads them, and it was taken away again at once (failed test of 1/1)
+        if (cFighter != m_fighters.end() && aNow < cFighter->second.AroundUntil && own.count(acMark.first) && !led.count(acMark.first))
+            return false;
+        if (own.count(acMark.first) && !led.count(acMark.first) && (m_retreating.count(acMark.first) || m_garrisoned.count(acMark.first)))
+            return false; // the bell: the way in, and their place in the rows
         if (own.count(acMark.first) && (m_workers.count(acMark.first) || m_climbers.count(acMark.first)))
             return false; // on his way to an outpost or a broken gate
         if (!m_isOn && cFighter != m_fighters.end() && own.count(acMark.first) && !led.count(acMark.first) && m_inRows.count(acMark.first))
@@ -549,6 +651,8 @@ void BattleService::UpdatePlatoon(const std::string& acWho, Platoon& aPlatoon, b
                 pMarching->Stand = pActor->position;
                 pMarching->SentAt = {};
                 pMarching->NextFoe = {};
+                pMarching->Back.clear();
+                pMarching->Blocked = pMarching->Still = 0;
                 if (step.What != SquadStep::kAttack && step.What != SquadStep::kHold)
                     pActor->StopCombat(); // first they go there
             }
@@ -561,6 +665,11 @@ void BattleService::UpdatePlatoon(const std::string& acWho, Platoon& aPlatoon, b
                 continue;
             if (ServesOutpost(pActor, pMan->Id, aNow)) // keeps watch up there, builds or repairs
                 continue;
+            if (NpcTalkService::IsSteered(pActor->formID)) // doing what their player asked them for in talk: the march waits
+            {
+                pMarching->SentAt = {};
+                continue;
+            }
 
             // Weapons away, or out again
             const bool cIsCalm = pMan->IsCalm || step.What == SquadStep::kFallBack;
@@ -597,27 +706,102 @@ void BattleService::UpdatePlatoon(const std::string& acWho, Platoon& aPlatoon, b
                 if (cHunts)
                     Engage(pActor, *pMarching, foes, against, cAround, cReach.Hunts, aNow);
             }
-            // Stuck on something: a couple of metres towards where he's going (31/12)
+            // Stuck on something: he walks to the nearest road and comes back from there. Nobody is set down anywhere (1/1/2027: "your
+            // party cannot have soldiers who teleport to you"). Blocked again, he tries the walkable surface of the whole land, then a step
+            // to one side and round it
             static std::map<uint32_t, std::pair<NiPoint3, Clock::time_point>> s_stood;
+            static std::map<uint32_t, Clock::time_point> s_seen;
             auto& stood = s_stood[pActor->formID];
-            const float cToGo = Flat(pActor->position, to);
-            if (cToGo < 700.f || pActor->IsInCombat() || Flat(stood.first, pActor->position) > 60.f)
-                stood = {pActor->position, aNow};
+            const NiPoint3 cHere = pActor->position;
+            if (auto& seen = s_seen[pActor->formID]; aNow - std::exchange(seen, aNow) > 2s)
+                stood = {cHere, aNow}; // they waited: that's not being stuck
+            const float cToGo = Flat(cHere, to);
+            if (cToGo < 500.f || pActor->IsInCombat())
+                pMarching->Back.clear(), pMarching->Blocked = pMarching->Still = 0;
+            if ((cToGo < 700.f && pMarching->Back.empty()) || pActor->IsInCombat() || Flat(stood.first, cHere) > 60.f)
+                stood = {cHere, aNow};
             else if (aNow - stood.second > 8s)
             {
                 stood.second = aNow;
-                NiPoint3 next = pActor->position;
-                next.x += (to.x - next.x) / cToGo * 200.f;
-                next.y += (to.y - next.y) / cToGo * 200.f;
-                next.z += 60.f;
-                if (TESObjectCELL* pCell = CellAt(pActor->GetWorldSpace(), next))
+                pMarching->Back.clear();
+                // Not one step since the last try: it isn't the way, something holds him (a test of 1/1: six men, each try the same spot).
+                // A walk the talk left on him is taken off, then his march is given anew, and then he is put back on the walkable ground
+                // right where he stands. That moves him a few steps at most, never towards anybody
+                pMarching->Still = Flat(pMarching->TriedAt, cHere) < 60.f ? pMarching->Still + 1 : 0;
+                pMarching->TriedAt = cHere;
+                Call<Actor>("Actor", "ClearKeepOffsetFromActor", pActor);
+                const bool cIsRiding = IsYes("IsOnMount", pActor), cIsLoaded = pActor->GetNiNode() != nullptr;
+                if (pMarching->Still == 1)
                 {
-                    pActor->MoveTo(pCell, next);
+                    if (const auto* pMarchers = Find<TESFaction>(kMarchers))
+                    {
+                        pActor->SetFactionRank(pMarchers, -1);
+                        Call<Actor>("Actor", "EvaluatePackage", pActor);
+                    }
+                }
+                else if (pMarching->Still >= 2 && cIsLoaded && !cIsRiding)
                     Call<TESObjectREFR>("ObjectReference", "MoveToNearestNavmeshLocation", pActor);
-                    spdlog::info("Squad: {:X} was stuck {:.0f} from his place, moved on", pActor->formID, cToGo);
+                if (pMarching->Still)
+                    spdlog::info("Squad: {:X} has not moved in {} tries: loaded {}, riding {}, in a fight {}, down {}, weapon out {}", pActor->formID, pMarching->Still, cIsLoaded, cIsRiding, pActor->IsInCombat(),
+                                 pActor->actorState.IsKnockedDown() || pActor->actorState.IsBleedingOut(), pActor->actorState.IsWeaponDrawn());
+                const uint32_t cTry = pMarching->Blocked++ % 4;
+                std::vector<BattleRoad::Place> way;
+                if (const TESWorldSpace* pWorld = pActor->GetWorldSpace(); pWorld && pWorld->formID == 0x3C && cTry < 2)
+                {
+                    const BattleRoad::Place cFrom{cHere.x, cHere.y, cHere.z}, cEnd{to.x, to.y, to.z};
+                    if (cTry == 0)
+                        way = BattleRoad::Way(cFrom, cEnd);
+                    if (way.size() < 3)
+                        way = LongWay(cFrom, cEnd);
+                }
+                for (size_t n = 1; way.size() > 2 && n < way.size(); ++n)
+                    pMarching->Back.emplace_back(glm::vec3(way[n].X, way[n].Y, way[n].Z));
+                if (pMarching->Back.empty()) // no road to go by: round it, to one side and then the other
+                {
+                    const float cX = (to.x - cHere.x) / std::max(cToGo, 1.f), cY = (to.y - cHere.y) / std::max(cToGo, 1.f), cSide = cTry % 2 ? -1.f : 1.f;
+                    NiPoint3 aside = cHere;
+                    aside.x += cSide * cY * 350.f - cX * 100.f;
+                    aside.y += -cSide * cX * 350.f - cY * 100.f;
+                    pMarching->Back.push_back(aside);
+                    pMarching->Back.push_back(to);
+                }
+                pMarching->BackAt = 0;
+                pMarching->BackSince = aNow;
+                pMarching->SentAt = {};
+                // Somebody this game hasn't loaded can't walk: nobody sees him, he gets on by as far as a slow walk in that time
+                if (!cIsLoaded)
+                {
+                    const NiPoint3 cNext = pMarching->Back.front();
+                    const float cFar = Flat(cHere, cNext), cStep = std::min(cFar, 600.f);
+                    NiPoint3 on = cHere;
+                    if (cFar > 1.f)
+                        on.x += (cNext.x - cHere.x) / cFar * cStep, on.y += (cNext.y - cHere.y) / cFar * cStep;
+                    on.z = cHere.z + (cFar > 1.f ? (cNext.z - cHere.z) * cStep / cFar : 0.f) + 60.f;
+                    if (TESObjectCELL* pCell = CellAt(pActor->GetWorldSpace(), on))
+                        pActor->MoveTo(pCell, on);
+                }
+                spdlog::info("Squad: {:X} is stuck {:.0f} from his place, walks {} points{}", pActor->formID, cToGo, pMarching->Back.size(), way.size() > 2 ? " by the road" : " round it");
+            }
+            NiPoint3 aim = to;
+            if (!pMarching->Back.empty())
+            {
+                while (pMarching->BackAt < pMarching->Back.size() && Flat(cHere, pMarching->Back[pMarching->BackAt]) < 300.f)
+                    ++pMarching->BackAt;
+                // Over once walked, when where he belongs is somewhere else by now, or after a good while
+                if (pMarching->BackAt >= pMarching->Back.size() || Flat(pMarching->Back.back(), to) > 6000.f || aNow - pMarching->BackSince > 5min)
+                    pMarching->Back.clear();
+                else
+                {
+                    aim = pMarching->BackAt + 1 == pMarching->Back.size() ? to : pMarching->Back[pMarching->BackAt];
+                    if (const float cFar = Flat(cHere, aim); cFar > 4000.f) // only what's loaded around them can be walked to
+                    {
+                        aim.x = cHere.x + (aim.x - cHere.x) * 4000.f / cFar;
+                        aim.y = cHere.y + (aim.y - cHere.y) * 4000.f / cFar;
+                        aim.z = cHere.z + (aim.z - cHere.z) * 4000.f / cFar;
+                    }
                 }
             }
-            MarchTo(pActor, *pMarching, to, cReach.Leash, cCount > 12, aNow);
+            MarchTo(pActor, *pMarching, aim, cReach.Leash, cCount > 12, aNow);
         }
         if (there && pJob && pJob->ThereAt == Clock::time_point{})
             pJob->ThereAt = aNow;

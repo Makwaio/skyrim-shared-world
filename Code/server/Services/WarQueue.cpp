@@ -101,11 +101,21 @@ std::string War::WriteQueues(const std::function<std::string(size_t)>& acWord) c
             text += (i ? "," : "") + std::to_string(queue.Men[i]);
         text += "\n";
     }
+    for (const uint8_t cSide : m_endless)
+        text += std::string("endless ") + BattleSide::All()[cSide].cpKey + "\n";
     return text;
 }
 
 bool War::ReadQueues(const std::vector<std::string>& acWord, const std::function<size_t(const std::string&)>& acPlace) noexcept
 {
+    if (acWord.size() >= 2 && acWord[0] == "endless")
+    {
+        const auto cAll = BattleSide::All();
+        const auto found = std::find_if(cAll.begin(), cAll.end(), [&](const auto& acOne) { return acWord[1] == acOne.cpKey; });
+        if (found != cAll.end())
+            m_endless.insert(static_cast<uint8_t>(found - cAll.begin()));
+        return true;
+    }
     if (acWord.size() < 4 || acWord[0] != "autoq")
         return false;
     const size_t cPlace = acPlace(acWord[1]);

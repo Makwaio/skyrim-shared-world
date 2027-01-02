@@ -73,7 +73,7 @@ template <class TWar, class TFree, class TSend> void HearFromWar(TWar& aWar, con
     if constexpr (requires { aWar.TakeCarriageCalls(); })
     {
         for (const auto& call : aWar.TakeCarriageCalls())
-            acSend(call.Side, static_cast<float>(call.X), static_cast<float>(call.Y));
+            acSend(call);
     }
 }
 } // namespace
@@ -161,7 +161,7 @@ bool PrisonService::LockUp(entt::entity aPlayer, uint8_t aSide, size_t aPlace, b
             city = i;
         }
     }
-    if (aIsJail && aPlace < CaptiveGround::All().size())
+    if (aIsJail && CaptiveGround::Has(aPlace))
         city = aPlace;
     else if (const size_t cSeat = war.SeatOf(aSide); war.SoughtAs(LoginOf(*pPlayer)) && cSeat < CaptiveGround::All().size())
         city = cSeat;
@@ -182,7 +182,7 @@ bool PrisonService::LockUp(entt::entity aPlayer, uint8_t aSide, size_t aPlace, b
     m_world.ctx().at<ShackleService>().Untie(aPlayer);
     m_died.erase(cLogin);
     m_nextTell = m_nextSave = {};
-    SayAll(fmt::format("{} was taken prisoner by {} and is held in {}. Break in and free them, or type !ransom {} to pay {} gold.", pPlayer->GetUsername().c_str(), sides[aSide].cpName, IsCovenants(aSide) ? "the Dragonborn's jail" : cIsMine ? Prison::MineOf(city).cpName : CaptiveGround::All()[city].cpJail, pPlayer->GetUsername().c_str(), uRansom.value_as<uint32_t>()));
+    SayAll(fmt::format("{} was taken prisoner by {} and is held in {}. Break in and free them, or type !ransom {} to pay {} gold.", pPlayer->GetUsername().c_str(), sides[aSide].cpName, IsCovenants(aSide) ? "the Dragonborn's jail" : cIsMine ? Prison::MineOf(city).cpName : CaptiveGround::Of(city)->cpJail, pPlayer->GetUsername().c_str(), uRansom.value_as<uint32_t>()));
     spdlog::info("Prison: {} is held by side {} in {}, mine {}", cLogin, aSide, War::NameOf(city), cIsMine);
     return true;
 }
@@ -609,9 +609,15 @@ void PrisonService::Send(Player& aPlayer, const Prison::Held& acHeld) const noex
     }
     else
     {
-        const auto& bed = CaptiveGround::All()[acHeld.City].Beds.front();
-        notify.Cell = IdOf(kSkyrim, bed.CellId);
+        const CaptiveGround& jail = *CaptiveGround::Of(acHeld.City);
+        const auto& bed = jail.Beds.front();
+        notify.Cell = IdOf(jail.Plugin(), bed.CellId);
         notify.At = glm::vec3(static_cast<float>(bed.At.X), static_cast<float>(bed.At.Y), static_cast<float>(bed.At.Z) + 10.f);
+        if (jail.cpMod) // a hall of a new city: the hold's law would carry them off to its own jail
+        {
+            notify.IsHall = true;
+            notify.Law = GameId{};
+        }
     }
     const Chains::Patch& patch = Chains::PatchOf(acHeld.City);
     notify.IsChained = notify.IsMine && !acHeld.IsUnchained;
@@ -640,7 +646,7 @@ void PrisonService::Send(Player& aPlayer, const Prison::Held& acHeld) const noex
     }
     if (IsCovenants(acHeld.Holder)) // no crime faction: their game only puts them into the room
     {
-        notify.IsMine = notify.IsChained = false;
+        notify.IsMine = notify.IsChained = notify.IsHall = false;
         notify.Law = GameId{};
         notify.World = GameId{};
         notify.Cell = IdOf(kHisHome, kHisJail);
@@ -879,9 +885,10 @@ void PrisonService::Watch(double aSeconds) noexcept
             {
                 NotifyTeleport back{};
                 const auto& mine = Prison::MineOf(held.City);
-                const auto& bed = CaptiveGround::All()[held.City].Beds.front();
+                const CaptiveGround& jail = *CaptiveGround::Of(held.City);
+                const auto& bed = jail.Beds.front();
                 const bool cIsMine = held.Is == Prison::Kind::kMine && !cIsGang;
-                back.CellId = cIsMine ? cCell : IdOf(kSkyrim, bed.CellId);
+                back.CellId = cIsMine ? cCell : IdOf(jail.Plugin(), bed.CellId);
                 back.Position = cIsMine ? glm::vec3(static_cast<float>(mine.X), static_cast<float>(mine.Y), static_cast<float>(mine.Z) + 10.f) : glm::vec3(static_cast<float>(bed.At.X), static_cast<float>(bed.At.Y), static_cast<float>(bed.At.Z) + 10.f);
                 if (IsCovenants(held.Holder))
                     back.CellId = IdOf(kHisHome, kHisJail), back.Position = kHisBed;
@@ -925,6 +932,19 @@ void PrisonService::Watch(double aSeconds) noexcept
             continue;
         static constexpr const char* s_endings[] = {"has served their time", "has brought them enough ore", "was bought free", "got away", "was let go"};
         SayAll(fmt::format("{} {} and is free.", held.Login, s_endings[static_cast<size_t>(held.Why)]));
+        // Slept off or waited out: nothing of the arrest is left on them, no rope and no march
+        if (Player* pOne = PlayerOf(held.Login); pOne && pOne->GetCharacter())
+            m_world.ctx().at<ShackleService>().Loose(*pOne->GetCharacter());
+        // A hall of a new city has no jail of the game's own to put them out of its door: the server does
+        const CaptiveGround* pJail = CaptiveGround::Of(held.City);
+        if (Player* pFree = !IsCovenants(held.Holder) && held.Is == Prison::Kind::kJail && static_cast<int>(held.Why) != 3 && pJail && pJail->cpMod ? PlayerOf(held.Login) : nullptr;
+            pFree && !pFree->GetCellComponent().WorldSpaceId)
+        {
+            NotifyTeleport outside{};
+            outside.WorldSpaceId = IdOf(kSkyrim, 0x3C);
+            outside.Position = ShackleService::DoorOf(held.City, {}) + glm::vec3(0.f, 0.f, 20.f);
+            pFree->Send(outside);
+        }
         if (Player* pFree = IsCovenants(held.Holder) && static_cast<int>(held.Why) != 3 ? PlayerOf(held.Login) : nullptr) // 3: they broke out by themselves
         {
             NotifyTeleport outside{};
@@ -942,13 +962,13 @@ void PrisonService::TellWar() noexcept
     // A coup at the War Table: whoever lost the seat is taken by their own side, also when they aren't in the game just now
     for (const War::LockUpCall& call : war.TakeLockUps())
     {
-        if (call.Place >= CaptiveGround::All().size() || !m_prison.Take(call.Account, Prison::Kind::kJail, call.Side, call.Side, call.Place))
+        if (!CaptiveGround::Has(call.Place) || !m_prison.Take(call.Account, Prison::Kind::kJail, call.Side, call.Side, call.Place))
             continue;
         if (Player* pPlayer = PlayerOf(call.Account))
         {
             if (const auto cBody = pPlayer->GetCharacter())
                 m_world.ctx().at<ShackleService>().Untie(*cBody);
-            Say(*pPlayer, "Your own men arrest you. You're locked up in " + std::string(CaptiveGround::All()[call.Place].cpJail) + ".");
+            Say(*pPlayer, "Your own men arrest you. You're locked up in " + std::string(CaptiveGround::Of(call.Place)->cpJail) + ".");
         }
         m_died.erase(call.Account);
         m_nextTell = m_nextSave = {};
@@ -970,10 +990,18 @@ void PrisonService::TellWar() noexcept
     }
     war.SetBound(std::move(bound));
     HearFromWar(war, [&](const std::string& acAccount, bool aIsRansomed) { m_prison.End(Lower(acAccount), aIsRansomed ? Prison::Ending::kRansomed : Prison::Ending::kEscaped); },
-        [&](uint8_t aSide, float aX, float aY)
+        [&](const auto& acCall)
         {
-            if (!m_world.ctx().at<ShackleService>().SendCart(aSide, aX, aY))
-                spdlog::warn("Prison: no cart of side {} can get to {:.0f} {:.0f}", aSide, aX, aY);
+            auto& shackles = m_world.ctx().at<ShackleService>();
+            const float cX = static_cast<float>(acCall.X), cY = static_cast<float>(acCall.Y);
+            const bool cIsSent = acCall.Trip ? shackles.Redirect(acCall.Trip, acCall.Side, acCall.To)
+                                 : acCall.To < BattleRoad::kPlaces ? shackles.SendCarriageTo(acCall.Side, acCall.City, acCall.To).has_value()
+                                                                   : shackles.SendCarriage(acCall.Side, acCall.City, cX, cY).has_value();
+            if (!cIsSent)
+            {
+                spdlog::warn("Prison: no cart of side {} can get to {:.0f} {:.0f} or city {}, from city {}, trip {}", acCall.Side, cX, cY, acCall.To, acCall.City, acCall.Trip);
+                war.CarriageStays(acCall); // it was taken from its city, and would be gone for nothing
+            }
         });
 }
 

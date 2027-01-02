@@ -29,6 +29,7 @@ constexpr double kRushFor = 8.;       // so long after somebody comes near those
 constexpr uint32_t kRushAtOnce = 8;   // and so many in one step
 constexpr double kFromTheDoor = 3.;   // seconds between two who come out although they're not new: nobody can appear where they wait
 constexpr double kHorse = 220.;       // from one rider to the next. They keep to the road, it's the only even ground up there
+constexpr double kAtMouth = 600.;     // so close to the end of a path to a cave they step inside
 
 float Flat(const Battle::Spot& acA, const Battle::Spot& acB) noexcept
 {
@@ -66,6 +67,7 @@ void March::Start(const BattleRoad& acRoad, const Rules& acRules, uint32_t aSold
     m_next = 0.;
     m_groups.clear();
     m_areLeaving = false;
+    OffThePath();
     // They gather at the start one behind the other, the last ones leave when the first are well on their way
     for (double way = aWay; aSoldiers; way -= RoomOf(m_groups.size() - 1))
     {
@@ -281,6 +283,112 @@ std::vector<March::Lead> March::Unseen() const noexcept
     return all;
 }
 
+void March::OffThePath() noexcept
+{
+    m_goesIn = m_comesOut = false;
+    m_lookout = 0;
+    m_short = static_cast<size_t>(-1);
+    for (Group& group : m_groups)
+        group.IsIn = false;
+}
+
+void March::Enter(const BattleRoad& acPath) noexcept
+{
+    Turn(acPath);
+    m_goesIn = true;
+    for (Group& group : m_groups)
+        group.Rests = 0.;
+}
+
+void March::Emerge(const BattleRoad& acPath) noexcept
+{
+    const size_t cShort = m_lookout ? LookoutGroup() : static_cast<size_t>(-1);
+    Turn(acPath);
+    m_comesOut = true;
+    m_short = cShort;
+    for (Group& group : m_groups)
+        group.Rests = 0.;
+}
+
+bool March::IsIn() const noexcept
+{
+    return m_goesIn && std::all_of(m_groups.begin(), m_groups.end(), [](const Group& acGroup) { return !acGroup.Alive || acGroup.IsIn; });
+}
+
+// The first one with a commander, else the first one
+size_t March::LookoutGroup() const noexcept
+{
+    size_t first = m_groups.size();
+    for (size_t i = 0; i < m_groups.size(); ++i)
+    {
+        if (!m_groups[i].Alive)
+            continue;
+        if (m_groups[i].HasCaptain)
+            return i;
+        first = std::min(first, i);
+    }
+    return first;
+}
+
+// At the mouth they step inside, one group after the other. One of them stays out
+void March::WalkIn(double aNow, const View& acView, Step& aStep) noexcept
+{
+    const double cMouth = m_pRoad->GetLength() - kAtMouth;
+    const size_t cTheirs = LookoutGroup();
+    if (std::none_of(acView.Bodies.begin(), acView.Bodies.end(), [&](const Body& acBody) { return acBody.Id == m_lookout && !acBody.IsDead && !acBody.IsAway; }))
+        m_lookout = 0;
+    for (size_t i = 0; i < m_groups.size(); ++i)
+    {
+        Group& group = m_groups[i];
+        if (!group.Alive || (!group.IsIn && group.Way < cMouth))
+            continue;
+        if (!std::exchange(group.IsIn, true))
+            group.Until = 0.;
+        if (i == cTheirs && !m_lookout)
+        {
+            for (const Body& body : acView.Bodies)
+            {
+                if (body.Group == i && !body.IsDead && !body.IsAway && (!m_lookout || BattleSide::IsCaptain(body.Kind)))
+                {
+                    m_lookout = body.Id;
+                    if (BattleSide::IsCaptain(body.Kind))
+                        break;
+                }
+            }
+        }
+        uint32_t left = 0;
+        for (const Body& body : acView.Bodies)
+        {
+            if (body.Group != i || body.IsDead || body.IsAway)
+                continue;
+            if (body.Id == m_lookout)
+                ++left;
+            else
+                aStep.Gone.push_back(body.Id);
+        }
+        group.Bodies = left;
+        group.MovedAt = aNow;
+    }
+}
+
+// Whoever comes there finds their commander by the mouth
+void March::KeepLookout(double aNow, const View& acView, Step& aStep) noexcept
+{
+    const size_t cTheirs = LookoutGroup();
+    if (m_lookout || cTheirs >= m_groups.size() || aNow < m_next)
+        return;
+    Group& group = m_groups[cTheirs];
+    if (!group.IsIn || group.Bodies || group.Until > aNow || group.Rests > aNow)
+        return;
+    const Battle::Spot cAt = SpotOf(group);
+    const Seen cSeen = Look(cAt, acView);
+    if (cSeen.Hosts.empty() || cSeen.Nearest > kNobodyLooks || cSeen.Nearest <= OutOfSight(cTheirs))
+        return;
+    group.Until = aNow + kArrives;
+    m_next = aNow + m_rules.Pause;
+    aStep.Orders.push_back({cSeen.Hosts.front()->Id, static_cast<uint32_t>(cTheirs), cAt, {KindOf(cTheirs, 0)}});
+}
+
 void March::Turn(const BattleRoad& acRoad, double aUpTo) noexcept
 {
     for (Group& group : m_groups)
@@ -293,6 +401,7 @@ void March::Turn(const BattleRoad& acRoad, double aUpTo) noexcept
         group.Until = 0.;
     }
     m_pRoad = &acRoad;
+    OffThePath();
 }
 
 void March::Keep(uint32_t aCount) noexcept
@@ -337,6 +446,7 @@ void March::SetOut(const BattleRoad& acRoad, uint32_t aMore) noexcept
     }
     m_pRoad = &acRoad;
     m_areLeaving = true;
+    OffThePath();
 }
 
 // Two at a time and at every door, for whoever stands close enough to see it. The army has all of them as a number
@@ -689,7 +799,13 @@ March::Step March::Tick(double aNow, const View& acView) noexcept
     const double cTime = std::clamp(aNow - std::exchange(m_last, aNow), 0., 3.);
     Count(aNow, acView);
     TakeDoubles(acView, step);
-    if (m_areHiding)
+    if (m_goesIn)
+    {
+        WalkIn(aNow, acView, step);
+        KeepLookout(aNow, acView, step);
+    }
+    // Still on their way in or out of a cave they walk, whatever hides them otherwise
+    if (m_areHiding && !m_comesOut && (!m_goesIn || IsIn()))
     {
         for (size_t i = 0; i < m_groups.size(); ++i)
         {
@@ -903,7 +1019,7 @@ void March::Walk(double aNow, double aTime, const View& acView, Step& aStep) noe
     for (size_t i = 0; i < m_groups.size(); ++i)
     {
         Group& group = m_groups[i];
-        if (!group.Alive)
+        if (!group.Alive || group.IsIn)
             continue;
         if (group.Bodies && group.IsAsleep)
         {
@@ -929,7 +1045,7 @@ void March::Walk(double aNow, double aTime, const View& acView, Step& aStep) noe
         }
         else if (group.Bodies)
         {
-            if (group.Way > group.MovedTo + kAStep || group.Way >= cEnd - m_rules.Doorstep)
+            if (group.Way > group.MovedTo + kAStep || group.Way >= cEnd - (m_goesIn || m_comesOut ? 0. : m_rules.Doorstep))
             {
                 group.MovedTo = group.Way;
                 group.MovedAt = aNow;
@@ -963,6 +1079,13 @@ void March::Walk(double aNow, double aTime, const View& acView, Step& aStep) noe
             const Seen cSeen = Look({cPlace.X, cPlace.Y, cPlace.Z}, acView);
             const Seen cHere = Look(SpotOf(group), acView);
             const float cOutOfSight = OutOfSight(i);
+            if (m_comesOut && group.Way < kAtMouth && !cHere.Hosts.empty())
+            {
+                group.MovedAt = aNow; // they get their bodies at the mouth, in front of whoever is there
+                pAhead = &group;
+                room = RoomOf(i);
+                continue;
+            }
             const bool cCanWait = !cHere.Hosts.empty() && cHere.Nearest > cOutOfSight; // and get their bodies there
             if (cSeen.Hosts.empty() || cSeen.Nearest > kWaitsAt || (cSeen.Nearest > cOutOfSight && !cCanWait))
                 group.Way = way;
@@ -1061,7 +1184,7 @@ void March::GiveBodies(double aNow, const View& acView, Step& aStep) noexcept
     for (size_t i = 0; i < m_groups.size(); ++i)
     {
         const Group& group = m_groups[i];
-        if (!group.Alive || group.Bodies || group.Until > aNow || group.Rests > aNow || (group.Way < group.AskFrom && aNow < group.AskAt))
+        if (!group.Alive || group.IsIn || (group.Bodies && i != m_short) || group.Until > aNow || group.Rests > aNow || (group.Way < group.AskFrom && aNow < group.AskAt))
             continue;
         if (isRush)
             m_groups[i].Door.reset();
@@ -1069,7 +1192,7 @@ void March::GiveBodies(double aNow, const View& acView, Step& aStep) noexcept
         Seen seen = Look(at, acView);
         if (group.Door && seen.Hosts.empty()) // nobody is close to the house, he has come out long ago
             m_groups[i].Door.reset();
-        else if (!seen.Hosts.empty() && (group.Door || isRush || seen.Nearest > OutOfSight(i)))
+        else if (!seen.Hosts.empty() && (group.Door || isRush || seen.Nearest > OutOfSight(i) || (m_comesOut && group.Way < kAtMouth)))
             candidates.push_back({i, at, std::move(seen)});
     }
     // Somebody stands in the middle of where they wait: the others come out of the houses, one now and then
@@ -1090,6 +1213,8 @@ void March::GiveBodies(double aNow, const View& acView, Step& aStep) noexcept
     for (const Candidate& candidate : candidates)
     {
         const uint32_t cCount = m_groups[candidate.Group].Alive;
+        // Their commander may be out of the cave already: the others come to him
+        const uint32_t cFirst = candidate.Group == m_short ? std::min(m_groups[candidate.Group].Bodies, cCount) : 0u;
         const uint32_t cHorses = IsRiding(candidate.Group) ? cCount : 0;
         // Every game that would show them needs the room
         const Player* pFull = nullptr;
@@ -1141,14 +1266,17 @@ void March::GiveBodies(double aNow, const View& acView, Step& aStep) noexcept
                     }
                 }
                 spots.resize(cCount, candidate.At);
-                for (uint32_t i = 0; i < cCount; ++i)
+                for (uint32_t i = cFirst; i < cCount; ++i)
                     aStep.Orders.push_back({pHost->Id, static_cast<uint32_t>(candidate.Group), spots[i], {KindOf(candidate.Group, i)}, true});
+                m_short = candidate.Group == m_short ? static_cast<size_t>(-1) : m_short;
                 return;
             }
             Order order{pHost->Id, static_cast<uint32_t>(candidate.Group), candidate.At, {}};
-            for (uint32_t i = 0; i < cCount; ++i)
+            for (uint32_t i = cFirst; i < cCount; ++i)
                 order.Soldiers.push_back(KindOf(candidate.Group, i));
-            aStep.Orders.push_back(std::move(order));
+            m_short = candidate.Group == m_short ? static_cast<size_t>(-1) : m_short;
+            if (!order.Soldiers.empty())
+                aStep.Orders.push_back(std::move(order));
             if (isRush && ++given < kRushAtOnce)
                 continue;
             return;

@@ -211,6 +211,10 @@ constexpr CityGate kGates[] = {
     {27, 1, "Shor's Stone south", "TogetherWallsShorsStone.esp", 0x1057, {162750, -64287, 7808}, {162779, -64049, 7766}, {162718, -64545, 7822}, false, {}, 0x1000},
     {28, 0, "Stonehills west", "TogetherVillageWalls.esp", 0xE1035, {-9105, 64448, -11600}, {-8964, 64630, -11579}, {-9265, 64243, -11593}, false, {}, 0xE1000},
     {28, 1, "Stonehills north-west", "TogetherVillageWalls.esp", 0xE1036, {-7798, 66425, -11640}, {-7883, 66211, -11628}, {-7701, 66666, -11632}, false, {}, 0xE1000},
+    {29, 0, "Dragonborn's Town south", "TogetherTownGates.esp", 0x800, {14684, 3920, -4298}, {14684, 4170, -4398}, {14684, 3670, -4426}, false, {}},
+    {29, 1, "Dragonborn's Town west", "TogetherTownGates.esp", 0x801, {7956, 10536, -4882}, {8206, 10536, -4999}, {7706, 10536, -4982}, false, {}},
+    {29, 2, "Dragonborn's Town east", "TogetherTownGates.esp", 0x802, {21412, 10536, -4332}, {21162, 10536, -4376}, {21662, 10536, -4442}, false, {}},
+    {29, 3, "Dragonborn's Town north", "TogetherTownGates.esp", 0x803, {14684, 17764, -4788}, {14684, 17514, -5009}, {14684, 18014, -4846}, false, {}},
     {57, 0, "Amol south-east", "TogetherWallsAmol.esp", 0x102B, {130202, 74882, -8541}, {129977, 74934, -8475}, {130455, 74824, -8617}, false, kAmolWay, 0x1000},
     {57, 1, "Amol south", "TogetherWallsAmol.esp", 0x102C, {127417, 73637, -7461}, {127352, 73858, -7395}, {127490, 73387, -7395}, false, kRam_57_1, 0x1000},
     {58, 0, "Blackmoor north-east", "TogetherWallsBlackmoor.esp", 0x1054, {-22045, 4185, -7122}, {-22245, 4053, -7143}, {-21828, 4328, -7079}, false, kBlackmoorWay, 0x1000},
@@ -782,6 +786,9 @@ constexpr Corner kRing67[] = {
     {-64080, 17281}, {-66120, 17881}, {-72000, 17161}, {-72000, 16801}, {-72720, 15601}, {-72960, 12961}, {-72960, 8521}, {-72600, 7921},
     {-72600, 6601}, {-72000, 5761}, {-64440, 5761}, {-63720, 5281}, {-59400, 5281}, {-58920, 4801}, {-58800, 2281}, {-57720, 2521}, {-55800, 2521},
 };
+constexpr Corner kRing29[] = { // the Dragonborn's town
+    {7956, 3920}, {21412, 3920}, {21412, 17764}, {7956, 17764},
+};
 constexpr Ring kRings[] = {
     {0, kRing0},
     {1, kRing1},
@@ -801,6 +808,7 @@ constexpr Ring kRings[] = {
     {26, kRing26},
     {27, kRing27},
     {28, kRing28},
+    {29, kRing29},
     {65, kRing65},
     {66, kRing66},
     {68, kRing68},

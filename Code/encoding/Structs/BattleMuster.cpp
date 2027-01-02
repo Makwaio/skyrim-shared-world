@@ -218,9 +218,10 @@ constexpr BattleGround::Point kValtheimRound[] = {
     {76578, -2112, -4886}, {76018, -1611, -4851}, {75545, -1427, -4933}, {74873, -1417, -4980}, {74878, -2111, -4662}, {74908, -2723, -4563}, {75579, -2937, -4553},
     {76319, -2625, -4754},
 };
+// town71: the town stands here now, its walls from y 3920. Where they gather is along its streets south of the square, not in front of the gate
 constexpr BattleGround::Point kTheFarmOnTheOpenGrassRound[] = {
-    {14684, 2920, -4407}, {15016, 2782, -4396}, {15154, 2450, -4425}, {15016, 2118, -4436}, {14684, 1980, -4447}, {14352, 2118, -4438}, {14214, 2450, -4412},
-    {14352, 2782, -4435},
+    {14656, 9280, -4484}, {14656, 10560, -4452}, {13760, 10560, -4560}, {12864, 10560, -4780}, {12736, 9024, -4506}, {12736, 7680, -4431}, {13824, 7424, -4498},
+    {14656, 7296, -4536},
 };
 constexpr BattleMuster::Door kTheFarmOnTheOpenGrassDoors[] = {{{14440, 6584, -4619}, 90}};
 constexpr BattleGround::Point kTheFarmOnTheOpenGrassPoles[] = {
@@ -1241,7 +1242,7 @@ constexpr BattleMuster kPosts[] = { // name, what it is, where they march from, 
     {"vigilhall", BattleMuster::Kind::kCamp, BattleRoad::kVigilHall, kVigilHallDoors, {19366, 67822, -8824}, {}, kVigilHallRound},
     {"town", BattleMuster::Kind::kBuilt, BattleRoad::kTown, {}, {25400, 10400, -4684}, kTownWay, kTownRound},
     {"valtheim", BattleMuster::Kind::kCamp, BattleRoad::kValtheim, {}, {75570, -2063, -4811}, {}, kValtheimRound},
-    {"thefarmontheopengrass", BattleMuster::Kind::kVillage, BattleRoad::kVillages + 9, kTheFarmOnTheOpenGrassDoors, {14684, 2450, -4435}, {}, kTheFarmOnTheOpenGrassRound, "the Farm on the Open Grass", 0, 30, kTheFarmOnTheOpenGrassPoles},
+    {"thefarmontheopengrass", BattleMuster::Kind::kVillage, BattleRoad::kVillages + 9, kTheFarmOnTheOpenGrassDoors, {14656, 9280, -4484}, {}, kTheFarmOnTheOpenGrassRound, "the Farm on the Open Grass", 0, 30, kTheFarmOnTheOpenGrassPoles},
     {"angasmill", BattleMuster::Kind::kVillage, BattleRoad::kVillages + 10, kAngasMillDoors, {110501, 32558, -11659}, {}, kAngasMillRound, "Anga's Mill", 7, 4, kAngasMillPoles},
     {"battlebornfarm", BattleMuster::Kind::kVillage, BattleRoad::kVillages + 11, kBattleBornFarmDoors, {34638, -4416, -4342}, {}, kBattleBornFarmRound, "Battle-Born Farm", 0, 1, kBattleBornFarmPoles},
     {"brandymugfarm", BattleMuster::Kind::kVillage, BattleRoad::kVillages + 12, kBrandyMugFarmDoors, {137910, 25762, -12815}, {}, kBrandyMugFarmRound, "Brandy-Mug Farm", 1, 1, kBrandyMugFarmPoles},
@@ -1364,8 +1365,10 @@ constexpr BattleMuster::Outpost kOutposts[] = {
     {27, {163310, -64900, 7855}, 183, 4, {{163185, -64999, 7841}, {163454, -65018, 7856}, {163163, -64832, 7839}, {163477, -64864, 7863}}},
     {28, {-11161, 62475, -11545}, 219, 4, {{-11134, 62318, -11568}, {-11347, 62484, -11472}, {-11007, 62427, -11519}, {-11261, 62614, -11479}}},
     {28, {-8442, 66499, -11605}, 38, 4, {{-8471, 66656, -11594}, {-8256, 66492, -11620}, {-8597, 66545, -11595}, {-8341, 66361, -11619}}},
-    {29, {12425, 450, -4616}, 180, 4, {{12545, 346, -4597}, {12275, 340, -4608}, {12575, 511, -4584}, {12260, 495, -4600}}},
-    {29, {9770, 3575, -5034}, 310, 4, {{9612, 3552, -5060}, {9783, 3761, -4992}, {9718, 3422, -5065}, {9911, 3672, -4994}}},
+    {29, {14684, 2920, -4407}, 180, 2, {{14914, 2920, -4381}, {14454, 2920, -4437}}},
+    {29, {6956, 10536, -5031}, 270, 2, {{6956, 10306, -5043}, {6956, 10766, -5023}}},
+    {29, {22412, 10536, -4420}, 90, 2, {{22412, 10766, -4441}, {22412, 10306, -4406}}},
+    {29, {14684, 18764, -4663}, 0, 2, {{14454, 18764, -4645}, {14914, 18764, -4640}}},
     {30, {110812, 31559, -11848}, 179, 4, {{110694, 31452, -11857}, {110964, 31452, -11905}, {110661, 31616, -11805}, {110976, 31607, -11858}}},
     {30, {113912, 33853, -12094}, 126, 4, {{113926, 33694, -12127}, {114089, 33910, -12117}, {113775, 33767, -12078}, {113973, 34013, -12079}}},
     {31, {34900, -8683, -4443}, 158, 4, {{34828, -8825, -4442}, {35080, -8729, -4459}, {34738, -8684, -4428}, {35036, -8579, -4444}}},

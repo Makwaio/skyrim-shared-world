@@ -7,7 +7,10 @@
 #include <Services/ImguiService.h>
 #include <Services/ModEffectService.h>
 #include <Services/NavPath.h>
+#include <Services/RoadWalk.h>
+#include <Services/WalkRules.h>
 #include <Services/NpcTalkService.h>
+#include <Services/NpcWatchService.h>
 #include <Services/BrawlService.h>
 #include <Services/GateService.h>
 #include <Services/OverlayService.h>
@@ -22,6 +25,7 @@
 #include <Services/WorldDropsService.h>
 #include <Services/WorldMarksService.h>
 
+#include <AI/AIProcess.h>
 #include <Events/DisconnectedEvent.h>
 #include <Events/HitEvent.h>
 #include <Events/InventoryChangeEvent.h>
@@ -63,6 +67,8 @@
 #include <Games/References.h>
 #include <Games/TES.h>
 #include <Forms/TESWeather.h>
+#include <filesystem>
+#include <fstream>
 #include <Sky/Sky.h>
 #include <NetImmerse/NiNode.h>
 #include <PlayerCharacter.h>
@@ -71,6 +77,8 @@
 #include <Systems/OwnershipSystem.h>
 #include <Structs/RestingPlaces.h>
 #include <Structs/VoiceCodec.h>
+#include <Structs/WarRanks.h>
+#include <Structs/MeleeTurns.h>
 
 #include <imgui.h>
 #include <map>
@@ -305,12 +313,24 @@ template <class... TArgs> void NativeVoid(const char* acpName, Actor* apActor, T
     }
 }
 
+// Whose word the next order to walk is, see WalkRules.h. Set for as long as one part of the mod speaks
+uint8_t s_rank = WalkRules::kPlain;
+WalkRules::Bosses s_bosses;
+struct Speaks
+{
+    explicit Speaks(uint8_t aRank) noexcept : Before(std::exchange(s_rank, aRank)) {}
+    ~Speaks() { s_rank = Before; }
+    uint8_t Before;
+};
+
 // Walks there with the game's own path finding, whatever the actor's day plans say. The script that would wait for the
 // arrival doesn't exist, its number is never used
 bool WalkTo(Actor* apActor, TESObjectREFR* apTarget, float aSpeed) noexcept
 {
     constexpr uint32_t cNobodyWaits = 0xFFFFFF00;
     using TPathToReference = bool(__fastcall*)(void*, uint32_t, Actor*, TESObjectREFR*, float);
+    if (!s_bosses.Hears(apActor->formID, s_rank, std::chrono::steady_clock::now()))
+        return false;
     const void* pFunction = FindNative({"Actor"}, "PathToReference");
     return pFunction && reinterpret_cast<TPathToReference>(pFunction)(GameVM::Get()->virtualMachine, cNobodyWaits, apActor, apTarget, aSpeed);
 }
@@ -350,6 +370,8 @@ std::vector<NavPath::Mesh> MeshesAround() noexcept
 // Someone who is steered, and the corners they still have to pass
 struct Walk
 {
+    NavPath::Point StuckAt{};
+    int Stucks{};
     using Time = std::chrono::steady_clock::time_point;
     std::vector<NavPath::Point> Corners;
     size_t At{};
@@ -357,6 +379,8 @@ struct Walk
     Time Called{}, Found{}, Moved{};
     bool HasMoved{};
     std::vector<std::pair<NavPath::BadSpot, Time>> Bad;
+    RoadWalk Road; // a long way: the stretch of road they're on
+    WalkRules::Progress Onward;
 };
 
 // A closed door on the way. People who are steered walk against it.
@@ -442,18 +466,53 @@ bool NextCorner(Actor* apActor, const NavPath::Point& acTo, NavPath::Point& aOut
         walk.Moved = cNow;
     }
     std::erase_if(walk.Bad, [&](const auto& acSpot) { return cNow > acSpot.second; });
-    const bool cIsStuck = cNow - walk.Moved > 2500ms && walk.At < walk.Corners.size() && NavPath::Flat(cHere, acTo) > 150.f;
+    // Three ways to be stuck: standing with a way ahead, standing with no way found at all, and moving without getting closer.
+    // A long way over the roads winds, so the last one is only for what's near
+    const float cToGo = NavPath::Flat(cHere, acTo);
+    const bool cHasCorner = walk.At < walk.Corners.size();
+    const bool cWinds = walk.Onward.IsGettingNowhere(acTo.X, acTo.Y, cToGo, cNow, cIsNew || UI::Get()->IsGamePaused() || cToGo > RoadWalk::kNear);
+    const bool cIsStuck = cToGo > 150.f && ((cNow - walk.Moved > 2500ms && cHasCorner) || (cNow - walk.Moved > 5s && walk.Corners.empty()) || cWinds);
     if (cIsStuck)
     {
-        const NavPath::Point& cCorner = walk.Corners[walk.At];
+        const NavPath::Point cCorner = cHasCorner ? walk.Corners[walk.At] : acTo;
         OpenDoor(apActor, cCorner);
         const float cPart = std::min(1.f, 40.f / std::max(NavPath::Flat(cHere, cCorner), 1.f));
         if (!walk.HasMoved) // still at their desk or counter: it's not the way (Malur Seloth, 27/12)
             StandUp(apActor);
-        else if (walk.Bad.size() < 6)
+        else if (cHasCorner && walk.Bad.size() < 6)
             walk.Bad.push_back({{{cHere.X + (cCorner.X - cHere.X) * cPart, cHere.Y + (cCorner.Y - cHere.Y) * cPart, cHere.Z}}, cNow + 25s});
         walk.Moved = cNow;
         spdlog::info("{:X} doesn't get on at {:.0f} {:.0f}, looks for another way", apActor->formID, cHere.X, cHere.Y);
+        // Three times at one spot: no other way helps. Where nobody sees it they're set down at the next corner
+        if (NavPath::Flat(walk.StuckAt, cHere) > 150.f)
+        {
+            walk.StuckAt = cHere;
+            walk.Stucks = 0;
+        }
+        PlayerCharacter* pMe = PlayerCharacter::Get();
+        if (++walk.Stucks >= 3 && pMe && apActor->parentCell && !apActor->IsInCombat() && !World::Get().ctx().at<BattleService>().IsASoldier(apActor->formID) && NavPath::Flat({pMe->position.x, pMe->position.y, 0.f}, cHere) > 800.f &&
+            !Native<bool>("HasLOS", true, static_cast<Actor*>(pMe), static_cast<TESObjectREFR*>(apActor)))
+        {
+            NavPath::Point cOn = cCorner;
+            // No way was found: a short step towards where they should be, onto the walkable surface
+            if (!cHasCorner)
+            {
+                const float cStep = std::min(1.f, 300.f / std::max(cToGo, 1.f));
+                const NavPath::Point cAhead{cHere.X + (acTo.X - cHere.X) * cStep, cHere.Y + (acTo.Y - cHere.Y) * cStep, cHere.Z + (acTo.Z - cHere.Z) * cStep};
+                if (!NavPath::Finder(MeshesAround()).Nearest(cAhead, cOn))
+                    return false;
+            }
+            NiPoint3 to = apActor->position;
+            to.x = cOn.X;
+            to.y = cOn.Y;
+            to.z = cOn.Z;
+            apActor->MoveTo(apActor->parentCell, to);
+            spdlog::info("{:X} is set down past what held them, at {:.0f} {:.0f}", apActor->formID, cOn.X, cOn.Y);
+            walk.Stucks = 0;
+            walk.Found = {};
+            walk.Bad.clear();
+            return false;
+        }
     }
     if (cIsNew || cIsStuck || cNow - walk.Found > 1s || NavPath::Flat(walk.To, acTo) > 60.f)
     {
@@ -461,16 +520,22 @@ bool NextCorner(Actor* apActor, const NavPath::Point& acTo, NavPath::Point& aOut
         std::vector<NavPath::BadSpot> bad;
         for (const auto& spot : walk.Bad)
             bad.push_back(spot.first);
+        // A long way goes by the roads, one stretch of them at a time. Only on Skyrim's own map, other worlds have other numbers
+        NavPath::Point aim = acTo;
+        const TESWorldSpace* pWorld = apActor->parentCell ? apActor->parentCell->worldspace : nullptr;
+        const bool cByRoad = pWorld && pWorld->formID == 0x3C && !apActor->IsInCombat() && walk.Road.Aim(cHere, acTo, aim);
         // Places further than what's loaded: as far in that direction as possible
-        const float cFar = NavPath::Flat(cHere, acTo);
-        NavPath::Point to = acTo, on;
+        const float cFar = NavPath::Flat(cHere, aim);
+        NavPath::Point to = aim, on;
         for (float part = 1.f; !cFinder.Nearest(to, on) && part * cFar > 1000.f;)
         {
             part -= std::max(500.f / cFar, 0.05f);
-            to = {cHere.X + (acTo.X - cHere.X) * part, cHere.Y + (acTo.Y - cHere.Y) * part, cHere.Z + (acTo.Z - cHere.Z) * part};
+            to = {cHere.X + (aim.X - cHere.X) * part, cHere.Y + (aim.Y - cHere.Y) * part, cHere.Z + (aim.Z - cHere.Z) * part};
         }
         const bool cHadWay = !walk.Corners.empty();
         walk.Corners = cFinder.Find(cHere, to, bad);
+        if (cByRoad && cIsNew)
+            spdlog::info("{:X} takes the road: {} points, now towards {:.0f} {:.0f}", apActor->formID, walk.Road.Way.size(), aim.X, aim.Y);
         walk.At = 0;
         walk.To = acTo;
         walk.Found = cNow;
@@ -515,14 +580,17 @@ struct Steered
     uint32_t TargetId{};
     float X{}, Y{}, Z{}, AngleX{}, AngleY{}, AngleZ{}, CatchUp{}, Radius{};
     std::chrono::steady_clock::time_point Told{};
+    uint8_t Rank{};
 };
 std::unordered_map<uint32_t, Steered> s_steered;
+std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> s_tied; // whom the game still keeps next to somebody: it holds that until it is told to stop
 
 void LetGo(Actor* apActor) noexcept
 {
     if (!apActor)
         return;
     s_steered.erase(apActor->formID);
+    s_tied.erase(apActor->formID);
     NativeVoid("ClearKeepOffsetFromActor", apActor);
 }
 
@@ -538,19 +606,65 @@ void GetsUp(Actor* apActor) noexcept
 // Next to somebody, as the game's companions do it. Whoever sits, leans or lies has to get up first, and what they're told
 // before they stand is lost, so this is for calling again and again until they're there.
 bool s_isTheRope = false; // the walk comes from ShackleService
+bool s_isRepeating = false; // SteerAgain says the last order once more
+uint32_t s_inTalkMenu = 0; // whom this player has in the game's own dialogue menu
+
+// Sent to two far apart places by turns: two parts of the mod are steering the same person
+void NoteTwoBosses(uint32_t aFormId, const NavPath::Point& acTo) noexcept
+{
+    struct Seen
+    {
+        NavPath::Point To{}, Before{};
+        std::chrono::steady_clock::time_point Told{}, Since{}, Logged{};
+        int Returns{};
+    };
+    static std::unordered_map<uint32_t, Seen> s_seen;
+    const auto cNow = std::chrono::steady_clock::now();
+    if (s_seen.size() > 256)
+        std::erase_if(s_seen, [&](const auto& acEntry) { return cNow - acEntry.second.Told > 60s; });
+    Seen& seen = s_seen[aFormId];
+    if (cNow - seen.Since > 5s)
+    {
+        seen.Since = cNow;
+        seen.Returns = 0;
+    }
+    if (cNow - seen.Told < 600ms && NavPath::Flat(seen.To, acTo) > 500.f)
+    {
+        // Back at the place from before the last one: one who only moved on doesn't count
+        if (NavPath::Flat(seen.Before, acTo) < 200.f && ++seen.Returns >= 3 && cNow - seen.Logged > 60s)
+        {
+            seen.Logged = cNow;
+            spdlog::warn("{:X} has two bosses: sent to {:.0f} {:.0f} and {:.0f} {:.0f} by turns", aFormId, seen.To.X, seen.To.Y, acTo.X, acTo.Y);
+        }
+        seen.Before = seen.To;
+    }
+    seen.To = acTo;
+    seen.Told = cNow;
+}
 
 void KeepNextTo(Actor* apActor, Actor* apTarget, float aX, float aY, float aZ, float aAngleX, float aAngleY, float aAngleZ, float aCatchUp, float aRadius) noexcept
 {
     if (!s_isTheRope && ShackleService::IsBound(apActor->formID))
         return;
+    if (!s_isTheRope && apActor->formID == s_inTalkMenu)
+    {
+        LetGo(apActor);
+        return;
+    }
+    // One boss at a time: whoever ranks lower than the one who's walking them right now isn't heard
+    const uint8_t cRank = s_isTheRope ? uint8_t{WalkRules::kRope} : s_rank;
+    const auto cWhen = std::chrono::steady_clock::now();
+    if (s_isRepeating ? !s_bosses.StillHears(apActor->formID, cRank, cWhen) : !s_bosses.Hears(apActor->formID, cRank, cWhen))
+        return;
     auto& steered = s_steered[apActor->formID];
     const float cTurnX = std::sin(apTarget->rotation.z), cTurnY = std::cos(apTarget->rotation.z);
     // As a place in the world, the other one may turn around meanwhile
-    steered = {apTarget->formID, apTarget->position.x + aX * cTurnY + aY * cTurnX, apTarget->position.y - aX * cTurnX + aY * cTurnY, apTarget->position.z + aZ, aAngleX, aAngleY, aAngleZ, aCatchUp, aRadius, std::chrono::steady_clock::now()};
+    steered = {apTarget->formID, apTarget->position.x + aX * cTurnY + aY * cTurnX, apTarget->position.y - aX * cTurnX + aY * cTurnY, apTarget->position.z + aZ, aAngleX, aAngleY, aAngleZ, aCatchUp, aRadius, cWhen, cRank};
     const bool cSits = Native<int32_t>("GetSitState", 0, apActor) == 3, cSleeps = Native<int32_t>("GetSleepState", 0, apActor) == 3;
     // The game steers them in a straight line, also against a counter. So it only gets the next corner.
     const float cSin = std::sin(apTarget->rotation.z), cCos = std::cos(apTarget->rotation.z);
     const NavPath::Point cTo{apTarget->position.x + aX * cCos + aY * cSin, apTarget->position.y - aX * cSin + aY * cCos, apTarget->position.z + aZ};
+    NoteTwoBosses(apActor->formID, cTo);
     if (NavPath::Point corner; !cSits && !cSleeps && NavPath::Flat({apActor->position.x, apActor->position.y, 0.f}, cTo) > 60.f && NextCorner(apActor, cTo, corner))
     {
         const float cX = corner.X - apTarget->position.x, cY = corner.Y - apTarget->position.y;
@@ -562,6 +676,7 @@ void KeepNextTo(Actor* apActor, Actor* apTarget, float aX, float aY, float aZ, f
         aRadius = s_cornerRadius;
     }
     NativeVoid<Actor*, float, float, float, float, float, float, float, float>("KeepOffsetFromActor", apActor, apTarget, aX, aY, aZ, aAngleX, aAngleY, aAngleZ, aCatchUp, aRadius);
+    s_tied[apActor->formID] = cWhen;
     if (!cSits && !cSleeps)
         return;
     static std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> s_next;
@@ -590,6 +705,33 @@ void SteerAgain() noexcept
         return;
     s_next = cNow + 50ms;
     std::erase_if(s_steered, [&](const auto& acEntry) { return cNow - acEntry.second.Told > 400ms; });
+    // Nobody tells them any more: a fight, the other player's game or their march takes over, and what was said here must not hold them.
+    // Somebody who was told once to stay by another keeps to that
+    for (auto it = s_tied.begin(); it != s_tied.end();)
+    {
+        const auto [cId, cTold] = *it;
+        if (s_steered.count(cId) || cNow - cTold < 3s) // some are only told every second or so
+        {
+            ++it;
+            continue;
+        }
+        Actor* pActor = Cast<Actor>(TESForm::GetById(cId));
+        if (!pActor)
+        {
+            it = s_tied.erase(it);
+            continue;
+        }
+        const bool cIsRemote = pActor->GetExtension() && pActor->GetExtension()->IsRemote();
+        if (!cIsRemote && !pActor->IsInCombat() && !World::Get().ctx().at<BattleService>().IsASoldier(cId))
+        {
+            ++it;
+            continue;
+        }
+        NativeVoid("ClearKeepOffsetFromActor", pActor);
+        if (!cIsRemote && !pActor->IsInCombat())
+            NativeVoid("EvaluatePackage", pActor);
+        it = s_tied.erase(it);
+    }
     const auto cSteered = s_steered;
     for (const auto& [formId, how] : cSteered)
     {
@@ -598,7 +740,10 @@ void SteerAgain() noexcept
         if (!pActor || !pTarget || !pActor->GetNiNode() || !pTarget->GetNiNode() || pActor->IsDead() || cNow - how.Told < 40ms || (pActor->GetExtension() && pActor->GetExtension()->IsRemote()))
             continue;
         const float cX = how.X - pTarget->position.x, cY = how.Y - pTarget->position.y, cSin = std::sin(pTarget->rotation.z), cCos = std::cos(pTarget->rotation.z);
+        const Speaks cWhoSays(how.Rank);
+        s_isRepeating = true;
         KeepNextTo(pActor, pTarget, cX * cCos - cY * cSin, cX * cSin + cY * cCos, how.Z - pTarget->position.z, how.AngleX, how.AngleY, how.AngleZ, how.CatchUp, how.Radius);
+        s_isRepeating = false;
         s_steered[formId].Told = how.Told; // only a new order keeps them going
     }
 }
@@ -675,6 +820,80 @@ bool IsCalled(const std::string& acName, const std::string& acText) noexcept
     // "Proventus, do you want to buy this captive?" isn't meant for the captive soldier
     const auto cText = cWords(cName.front() == "captive" ? acText.substr(0, acText.find_first_of(",.!?")) : acText);
     return std::any_of(cName.begin(), cName.end(), [&](const std::string& acWord) { return acWord.size() > 2 && acWord != "the" && std::find(cText.begin(), cText.end(), acWord) != cText.end(); });
+}
+
+// "Yo Frederick" finds the one who has that name over his head, whatever the game calls him (1/1/2027 18:00). 2: by the whole name,
+// 1: by the first. The words of a rank aren't anybody's name
+int CalledByName(Actor* apActor, const std::string& acText) noexcept
+{
+    const std::string cCalled = CalledOf(apActor);
+    if (cCalled == NameOf(apActor->baseForm))
+        return 0;
+    // Only the letters, small: "J'zargo" is also "jzargo", and "Digs-In-Silt" what somebody writes as "digs in silt"
+    const auto cWords = [](const std::string& acFrom, bool aKeepsTogether)
+    {
+        std::vector<std::string> words(1);
+        for (const char c : acFrom)
+        {
+            if (std::isalpha(static_cast<unsigned char>(c)) || static_cast<unsigned char>(c) > 127)
+                words.back() += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            else if (!words.back().empty() && (!aKeepsTogether || c == ' '))
+                words.emplace_back();
+        }
+        if (words.back().empty())
+            words.pop_back();
+        return words;
+    };
+    static const std::set<std::string> s_ranks = [&]
+    {
+        std::set<std::string> all{"commander", "captain", "general", "legate", "jarl", "sir", "lady", "lord"};
+        for (const auto& cSide : WarRanks::kNames)
+        {
+            for (const char* cpRank : cSide)
+            {
+                for (const std::string& word : cWords(cpRank, true))
+                    all.insert(word);
+            }
+        }
+        return all;
+    }();
+    // One letter off in a long name: the microphone writes "Fredrick"
+    const auto cIsLike = [](const std::string& acSaid, const std::string& acName)
+    {
+        if (acSaid == acName)
+            return true;
+        if (acName.size() < 6 || acSaid.size() + 1 < acName.size() || acName.size() + 1 < acSaid.size())
+            return false;
+        size_t head = 0, tail = 0;
+        while (head < acSaid.size() && head < acName.size() && acSaid[head] == acName[head])
+            ++head;
+        while (tail < acSaid.size() - head && tail < acName.size() - head && acSaid[acSaid.size() - 1 - tail] == acName[acName.size() - 1 - tail])
+            ++tail;
+        return head + tail + 1 >= std::max(acSaid.size(), acName.size());
+    };
+    std::vector<std::string> name = cWords(cCalled.substr(0, cCalled.find(", ")), true);
+    while (!name.empty() && s_ranks.count(name.front()))
+        name.erase(name.begin());
+    if (name.empty() || name.front().size() < 3)
+        return 0;
+    std::string whole;
+    for (const std::string& part : name)
+        whole += part;
+    const auto cSaid = cWords(acText, false);
+    int found = 0;
+    for (size_t i = 0; i < cSaid.size(); ++i)
+    {
+        std::string joined;
+        for (size_t j = i; j < cSaid.size() && j < i + 6; ++j)
+        {
+            joined += cSaid[j];
+            if (name.size() > 1 && cIsLike(joined, whole))
+                return 2;
+            if (cIsLike(joined, name.front()))
+                found = 1;
+        }
+    }
+    return found;
 }
 
 // "Hey Lydia, come here", not "I haven't seen Lydia today"
@@ -1716,6 +1935,7 @@ NpcTalkService::NpcTalkService(World& aWorld, entt::dispatcher& aDispatcher, Tra
     : m_world(aWorld)
     , m_transport(aTransport)
 {
+    WorldWays::SetFolder(TiltedPhoques::GetPath()); // navways.bin, for walks across the land
     m_drawConnection = aImgui.OnDraw.connect<&NpcTalkService::OnDraw>(this);
     m_updateConnection = aDispatcher.sink<UpdateEvent>().connect<&NpcTalkService::OnUpdate>(this);
     m_disconnectedConnection = aDispatcher.sink<DisconnectedEvent>().connect<&NpcTalkService::OnDisconnected>(this);
@@ -1758,7 +1978,8 @@ Actor* NpcTalkService::FindListener(const std::string& acText) noexcept
             float angle = std::atan2(apActor->position.x - pPlayer->position.x, apActor->position.y - pPlayer->position.y) - pPlayer->rotation.z;
             angle = std::abs(std::remainder(angle, 6.2831853f));
             const bool cIsFar = cDistance > kReach;
-            const bool cIsCalled = IsCalled(NameOf(apActor->baseForm), cIsFar ? FirstWords(acText) : acText);
+            const int cByName = CalledByName(apActor, cIsFar ? FirstWords(acText) : acText);
+            const bool cIsCalled = cByName || IsCalled(NameOf(apActor->baseForm), cIsFar ? FirstWords(acText) : acText);
             // Right in the middle of the view: less than a meter beside where the player looks, and nothing in between
             NiPoint3 chest = apActor->position, onScreen{};
             chest.z += IsAsleep(apActor) ? 40.f : 80.f; // in bed
@@ -1767,7 +1988,7 @@ Actor* NpcTalkService::FindListener(const std::string& acText) noexcept
             if (cIsFar && !cAttacks && !cIsCalled && !cIsAimed) // too far to be the one who happens to stand there
                 return;
             const bool cIsFirst = cIsAimed || (cDistance < kFaceToFace && angle < kInFront);
-            const float cScore = cDistance * (1.f + 2.f * angle) - (cIsCalled ? 10000.f : 0.f) - (cAttacks ? 2000.f : 0.f) - (cIsFirst ? 3000.f : 0.f);
+            const float cScore = cDistance * (1.f + 2.f * angle) - (cIsCalled ? 10000.f : 0.f) - cByName * 10000.f - (cAttacks ? 2000.f : 0.f) - (cIsFirst ? 3000.f : 0.f);
             if ((angle < kInFront || cIsCalled || cAttacks) && (!pBest || cScore < best))
             {
                 pBest = apActor;
@@ -1811,11 +2032,17 @@ void NpcTalkService::WalkBehind(Actor* apActor, Actor* apTarget, float aRight, f
     s_isTheRope = false;
 }
 
-void NpcTalkService::SendWalking(Actor* apActor, Actor* apNear, float aX, float aY, float aZ) noexcept
+bool NpcTalkService::IsSteered(uint32_t aFormId) noexcept
+{
+    return s_steered.count(aFormId) != 0;
+}
+
+void NpcTalkService::SendWalking(Actor* apActor, Actor* apNear, float aX, float aY, float aZ, bool aRuns) noexcept
 {
     const float cX = aX - apNear->position.x, cY = aY - apNear->position.y, cSin = std::sin(apNear->rotation.z), cCos = std::cos(apNear->rotation.z);
     s_isTheRope = true;
-    KeepNextTo(apActor, apNear, cX * cCos - cY * cSin, cX * cSin + cY * cCos, aZ - apNear->position.z, 0.f, 0.f, 0.f, kOwnSpeed, 40.f);
+    // Further off than this they run to get there: for a runner that is nearly always
+    KeepNextTo(apActor, apNear, cX * cCos - cY * cSin, cX * cSin + cY * cCos, aZ - apNear->position.z, 0.f, 0.f, 0.f, aRuns ? 48.f : kOwnSpeed, 40.f);
     s_isTheRope = false;
 }
 
@@ -2028,6 +2255,7 @@ bool NpcTalkService::Say(const std::string& acText, uint32_t aTo) noexcept
         pListener = FindListener(acText);
     if (!pListener || !Tell(pListener, acText, false))
         return false;
+    Noted(pPlayer, acText, pListener, false);
     m_lastListener = pListener->formID;
     m_lastTalk = Clock::now();
     return true;
@@ -2052,6 +2280,9 @@ std::string NpcTalkService::NamesAround() const noexcept
             const std::string cName = NameOf(apActor->baseForm);
             if (names.size() < 200 && !cName.empty() && Distance(apActor, pPlayer) < std::max(kNearby, TalkDistance()) && names.find(cName) == std::string::npos)
                 names += (names.empty() ? "" : ", ") + cName;
+            // and the names over their heads, so that the ear spells them right
+            if (const std::string cCalled = CalledOf(apActor); names.size() < 200 && cCalled != cName && Distance(apActor, pPlayer) < std::max(kNearby, TalkDistance()))
+                names += (names.empty() ? "" : ", ") + cCalled.substr(0, cCalled.find(", "));
         });
     return names;
 }
@@ -2134,12 +2365,81 @@ const char* StateOf(Actor* apActor) noexcept
 }
 } // namespace
 
+std::string NpcTalkService::NowOf(Actor* apActor) const noexcept
+{
+    const uint32_t cId = apActor->formID;
+    std::vector<std::string> does;
+    // A name of their own over their head (a soldier, a commander): the game's talk only knows them as "Imperial Soldier"
+    if (const std::string cCalled = CalledOf(apActor); cCalled != NameOf(apActor->baseForm))
+    {
+        const auto cAt = cCalled.find(", ");
+        does.push_back("your own name is " + cCalled.substr(0, cAt) + (cAt == std::string::npos ? std::string() : " and your rank is " + cCalled.substr(cAt + 2)));
+    }
+    auto& battle = World::Get().ctx().at<BattleService>();
+    if (battle.IsSoldier(apActor))
+    {
+        const std::string cOf = battle.WhoseSoldier(apActor);
+        does.push_back("you're a soldier under arms" + (cOf.empty() ? std::string() : " for " + cOf) + " and under your commander's orders");
+        if (const std::string cNature = battle.NatureOf(apActor); !cNature.empty())
+            does.push_back("as a person: " + cNature);
+    }
+    else if (HasFolkOrder(cId))
+        does.push_back("you're carrying out an order of your own side's leader");
+    if (SharedCharacter::GetFollower(0) == cId)
+        does.push_back("you're travelling with the player you're talking to");
+    if (const auto it = m_leading.find(cId); it != m_leading.end())
+        does.push_back(it->second.PlaceId ? "you're walking ahead to show the way to a place nearby" : "you're leading the way on a long walk to another part of Skyrim");
+    if (const auto it = m_plans.find(cId); it != m_plans.end() && it->second.At < it->second.Steps.size())
+    {
+        const std::string cStep = it->second.Steps[it->second.At].substr(0, it->second.Steps[it->second.At].find(':'));
+        does.push_back(cStep == "go" || cStep == "to" ? "you're on your way somewhere because you said you would" :
+                       cStep == "wait" || cStep == "guard" ? "you're standing and waiting because you said you would" : "you're in the middle of an errand you said you'd do");
+    }
+    if (const auto it = m_working.find(cId); it != m_working.end())
+        does.push_back(it->second.IsSeat ? "you sat down because you were asked to" : it->second.IsMourner ? "you've gone to somebody who was just killed" : it->second.IsBearer ? "you're seeing to a body that lies in town" : it->second.IsSocial ? "you're looking in on a friend" : "you're at your work");
+    if (m_sheltering.count(cId))
+        does.push_back("you're getting out of the weather");
+    if (apActor->actorValueOwner.GetValue(ActorValueInfo::kWaitingForPlayer) > 0.f)
+        does.push_back("you're waiting where you were told to wait");
+    if (const char* cpState = StateOf(apActor))
+    {
+        const std::string cState = cpState;
+        if (cState == "sits")
+            does.push_back("you're sitting");
+        else if (cState == "works")
+            does.push_back("you're busy with your hands");
+        else if (cState == "asleep")
+            does.push_back("you were asleep a moment ago");
+        else if (cState == "drawn")
+            does.push_back("your weapon is out");
+        else if (cState == "sneaks")
+            does.push_back("you're sneaking");
+        else if (cState == "runs")
+            does.push_back("you're running");
+    }
+    std::string out;
+    for (const std::string& cOne : does)
+        out += (out.empty() ? "" : "; ") + cOne;
+    std::replace(out.begin(), out.end(), ',', ' ');
+    return out;
+}
+
 bool NpcTalkService::Tell(Actor* pListener, const std::string& acText, bool aIsEvent, bool aIsFirst, Actor* apOther) noexcept
 {
+    // Only for their memory, nobody answers it: also in the middle of a battle
+    const bool cIsNote = aIsEvent && (acText.rfind("said:", 0) == 0 || acText.rfind("watched:", 0) == 0 || acText.rfind("refused:", 0) == 0);
     // Soldiers in a battle broke off in the middle of a fight to say something (13:36, 28/12)
-    if ((BattleService::IsFighting(pListener->formID) && acText.rfind("colors:", 0) != 0 && (aIsEvent || apOther || !AsksToYield(acText))) || (apOther && BattleService::IsFighting(apOther->formID)))
+    if ((BattleService::IsFighting(pListener->formID) && !cIsNote && acText.rfind("colors:", 0) != 0 && (aIsEvent || apOther || !AsksToYield(acText))) || (apOther && BattleService::IsFighting(apOther->formID)))
         return false;
     PlayerCharacter* pPlayer = PlayerCharacter::Get();
+
+    // What was just picked in the game's own menu goes first, so that they know it when they answer. "listen:" is a player starting to speak
+    if (!aIsEvent || acText == "listen:")
+    {
+        HeardUpdate(true);
+        if (!apOther)
+            TellThere(pListener); // and what they saw and heard around them
+    }
 
     const auto view = m_world.view<FormIdComponent>(entt::exclude<ObjectComponent>);
     const auto cIdOf = [&](const Actor* apActor)
@@ -2181,7 +2481,7 @@ bool NpcTalkService::Tell(Actor* pListener, const std::string& acText, bool aIsE
     std::string traits = TraitsOf(pListener);
     if (const Lit cLit = s_parts & NotifyNpcsAway::kJoints ? JointOf(pPlayer) : Lit{}; cLit.IsWorn)
         traits = fmt::format("lit:{},", KindInMouth(cLit.FormId)->cpName) + traits;
-    if (const auto it = m_hurt.find(pListener->formID); it != m_hurt.end() && acText != "named:" && acText.rfind("did:", 0) != 0 && acText.rfind("heard:", 0) != 0 && acText.rfind("tired:", 0) != 0 && acText != "listen:") // those aren't talks
+    if (const auto it = m_hurt.find(pListener->formID); it != m_hurt.end() && !cIsNote && acText != "named:" && acText.rfind("did:", 0) != 0 && acText.rfind("heard:", 0) != 0 && acText.rfind("tired:", 0) != 0 && acText.rfind("there:", 0) != 0 && acText != "listen:") // those aren't talks
     {
         traits = fmt::format("hurt:{},", std::min(it->second, 9)) + traits;
         m_hurt.erase(it);
@@ -2256,6 +2556,13 @@ bool NpcTalkService::Tell(Actor* pListener, const std::string& acText, bool aIsE
             traits = "waits," + traits;
     }
     traits = ServesTraits(pListener) + m_world.ctx().at<ShackleService>().TraitsOf(pListener) + DebtTraits(pListener) + FistTraits(pListener) + traits;
+    if (const std::string cDoes = IsKid(pListener) ? std::string() : NowOf(pListener); !cDoes.empty())
+        traits = fmt::format("now:{},", cDoes) + traits; // in front: the server cuts what's too long at the end
+    if (s_moreParts & NotifyNpcsAway::kWatcher && !aIsEvent && !apOther && !IsKid(pListener))
+    {
+        if (const std::string cDoing = DoingOf(pListener); !cDoing.empty())
+            traits = fmt::format("doing:{},", cDoing) + traits;
+    }
     if (!apOther)
         traits = ItemTraits(pListener, acText, aIsEvent) + traits;
     request.Traits = traits.c_str();
@@ -2315,6 +2622,22 @@ void NpcTalkService::OnNpcTalk(const NotifyNpcTalk& acMessage) noexcept
     Actor* pActor = Utils::GetByServerId<Actor>(acMessage.ServerId);
     if (pActor && !acMessage.Action.empty() && m_shows.Start(pActor, acMessage.Action.c_str()))
         return;
+
+    // A commander of the enemy to a player he knows, in a fight (server: BattleRivals.inl): "rival <kind> <his rank and name>"
+    if (acMessage.Action.rfind("rival ", 0) == 0)
+    {
+        const std::string cAction(acMessage.Action.c_str());
+        const auto cSpace = cAction.find(' ', 6);
+        bool isSaid = false;
+        if (pActor && GetNpc(pActor->formID)) // one who has fallen only has it written under his name
+        {
+            CutOff(pActor);
+            isSaid = CallOut(pActor, acMessage.Text.c_str(), "");
+        }
+        if (cSpace != std::string::npos && Utils::GetByServerId<Actor>(acMessage.PlayerServerId) == PlayerCharacter::Get())
+            m_world.ctx().at<BattleService>().ShowRival(cAction.substr(cSpace + 1), isSaid ? std::string() : std::string(acMessage.Text.c_str()));
+        return;
+    }
 
     if (!pActor || !GetNpc(pActor->formID))
     {
@@ -2412,6 +2735,7 @@ void NpcTalkService::OnNpcTalk(const NotifyNpcTalk& acMessage) noexcept
         if (speaker.Lines.empty() && !speaker.IsShowing)
             speaker.Until = Clock::now();
         Line line{acMessage.Text.c_str(), {}};
+        line.WasFighting = pActor->IsInCombat();
         if (const auto it = m_voices.find(acMessage.ServerId); it != m_voices.end())
         {
             line.Voice = std::move(it->second);
@@ -2441,6 +2765,7 @@ void NpcTalkService::OnNpcVoice(const NotifyNpcVoice& acMessage) noexcept
 // A player talks to somebody in bed. The game they belong to gets them up, the others see it.
 void NpcTalkService::WakeUp(Actor* apActor, Actor* apPlayer) noexcept
 {
+    const Speaks cWhoSays(WalkRules::kTalked);
     if (const auto it = m_awake.find(apActor->formID); it != m_awake.end()) // still up from before
     {
         it->second = Clock::now() + kStaysUp;
@@ -2607,7 +2932,12 @@ void NpcTalkService::UpdateMenuTalks() noexcept
     const auto* pMenu = MenuTopicManager::Get();
     const auto* pTalks = pMenu && pMenu->menuOpen && pMenu->speaker ? Cast<Actor>(TESObjectREFR::GetByHandle(pMenu->speaker.handle.iBits)) : nullptr;
     if (const uint32_t cSpeaker = pTalks ? pTalks->formID : 0; cSpeaker != std::exchange(m_menuSpeaker, cSpeaker) && cSpeaker)
+    {
         m_menuTalks[cSpeaker] = PlayerCharacter::Get()->formID;
+        if (Actor* pWho = Cast<Actor>(TESForm::GetById(cSpeaker)); pWho && pWho->GetExtension() && !pWho->GetExtension()->IsRemote())
+            LetGo(pWho); // they stop for it, whatever walked them
+    }
+    s_inTalkMenu = m_menuSpeaker;
     const auto cTalks = std::move(m_menuTalks);
     m_menuTalks.clear();
     for (const auto& [formId, playerId] : cTalks)
@@ -2629,6 +2959,7 @@ void NpcTalkService::UpdateMenuTalks() noexcept
 
 void NpcTalkService::UpdateAwake() noexcept
 {
+    const Speaks cWhoSays(WalkRules::kTalked);
     const auto cNow = Clock::now();
     for (auto it = m_awake.begin(); it != m_awake.end();)
     {
@@ -2835,6 +3166,12 @@ void NpcTalkService::UpdateMouths() noexcept
     }
 }
 
+// "body sit", "order wait", "plan": as the helper knows it in "did:" and "refused:"
+static std::string DidWord(const std::string& acAction) noexcept
+{
+    return acAction.substr(0, acAction.find_first_of(" |:", acAction.rfind("body ", 0) == 0 || acAction.rfind("order ", 0) == 0 ? 6 : 0));
+}
+
 // Every game shows it, the one the NPC belongs to moves it, and only the player it's about pays for it
 void NpcTalkService::Act(Actor* apActor, uint32_t aPlayerServerId, const std::string& acAction) noexcept
 {
@@ -2904,7 +3241,7 @@ void NpcTalkService::Act(Actor* apActor, uint32_t aPlayerServerId, const std::st
     }
     static constexpr const char* s_moves[] = {"follow", "stay", "come", "lead ", "body ", "order ", "plan ", "fists", "pickup ", "fetch "};
     if (cIsMe && std::any_of(std::begin(s_moves), std::end(s_moves), [&](const char* acpWhat) { return acAction.rfind(acpWhat, 0) == 0; }))
-        m_did[apActor->formID] = {acAction.substr(0, acAction.find_first_of(" |:", acAction.rfind("body ", 0) == 0 || acAction.rfind("order ", 0) == 0 ? 6 : 0)), apActor->position.x, apActor->position.y, Clock::now(), 0};
+        m_did[apActor->formID] = {DidWord(acAction), apActor->position.x, apActor->position.y, Clock::now(), 0};
     if (acAction.rfind("tired ", 0) == 0)
     {
         if (!cIsMe || SharedCharacter::GetFollower(0) != apActor->formID)
@@ -3001,6 +3338,8 @@ void NpcTalkService::Act(Actor* apActor, uint32_t aPlayerServerId, const std::st
             BodyEnd(apActor->formID); // told to stand or wait before that, or it holds them for two more minutes
         if (cFollows && m_parting.FormId == apActor->formID)
             m_parting = {}; // they come along after all
+        if (cFollows && cNow != 0 && cNow != apActor->formID)
+            return Refused(apActor, pPlayer, acAction, "somebody else is travelling with them already");
         if (cFollows ? cNow != 0 : cNow != apActor->formID)
             return;
         if (cFollows)
@@ -3015,6 +3354,12 @@ void NpcTalkService::Act(Actor* apActor, uint32_t aPlayerServerId, const std::st
             m_outing.FromX = apActor->position.x;
             m_outing.FromY = apActor->position.y;
         }
+    }
+    else if (float x = 0.f, y = 0.f, z = 0.f; std::sscanf(acAction.c_str(), "lead @%f,%f,%f", &x, &y, &z) == 3)
+    {
+        NiPoint3 to = apActor->position;
+        to.x = x, to.y = y, to.z = z;
+        LeadTo(apActor, pPlayer, 0, to);
     }
     else if (uint32_t place = 0; std::sscanf(acAction.c_str(), "lead %x", &place) == 1)
         Lead(apActor, pPlayer, place);
@@ -3744,23 +4089,44 @@ void NpcTalkService::UpdateFollower() noexcept
     }
 }
 
+void NpcTalkService::EndsWaiting(Actor* apActor) noexcept
+{
+    if (apActor->GetExtension() && !apActor->GetExtension()->IsRemote() && apActor->actorValueOwner.GetValue(ActorValueInfo::kWaitingForPlayer) > 0.f)
+        apActor->actorValueOwner.SetBaseValue(ActorValueInfo::kWaitingForPlayer, 0.f);
+}
+
 void NpcTalkService::Lead(Actor* apActor, Actor* apPlayer, uint32_t aPlaceId) noexcept
 {
-    auto* pPlace = Cast<TESObjectREFR>(TESForm::GetById(aPlaceId));
-    if (!pPlace || !apPlayer || apActor->IsInCombat())
+    if (const auto* pPlace = Cast<TESObjectREFR>(TESForm::GetById(aPlaceId)))
+        LeadTo(apActor, apPlayer, aPlaceId, pPlace->position);
+}
+
+void NpcTalkService::LeadTo(Actor* apActor, Actor* apPlayer, uint32_t aPlaceId, const NiPoint3& acTo) noexcept
+{
+    if (!apPlayer)
         return;
+    if (apActor->IsInCombat())
+        return Refused(apActor, apPlayer, "lead", "you are in the middle of a fight");
+    // One boss at a time: whoever is under orders leads nobody about, but for the player's own man
+    if (IsUnderOrders(apActor) && !World::Get().ctx().at<BattleService>().IsManOf(apActor->formID, apPlayer))
+        return Refused(apActor, apPlayer, "lead", "you are under orders and may not leave for that");
     const auto cNow = Clock::now();
-    spdlog::info("{:X} leads the way to {:X}, {} away", apActor->formID, aPlaceId, std::hypot(pPlace->position.x - apActor->position.x, pPlace->position.y - apActor->position.y));
+    const float cFar = std::hypot(acTo.x - apActor->position.x, acTo.y - apActor->position.y);
+    spdlog::info("{:X} leads the way to {:X} at {:.0f} {:.0f}, {:.0f} away", apActor->formID, aPlaceId, acTo.x, acTo.y, cFar);
     if (apActor->GetExtension() && !apActor->GetExtension()->IsRemote())
         StandUp(apActor);
+    EndsWaiting(apActor);
     m_plans.erase(apActor->formID);
-    m_leading[apActor->formID] = {apPlayer->formID, aPlaceId, apPlayer == PlayerCharacter::Get(), aPlaceId == m_quietPlace, false, cNow, cNow, apActor->position.x, apActor->position.y};
+    // A far place takes as long as it takes: roads are longer than the straight line, and the player stops on the way
+    m_leading[apActor->formID] = {apPlayer->formID, aPlaceId, apPlayer == PlayerCharacter::Get(), aPlaceId && aPlaceId == m_quietPlace, false, cNow, cNow, apActor->position.x, apActor->position.y,
+                                  false, false, 0, acTo.x, acTo.y, acTo.z, std::chrono::seconds(300 + static_cast<int>(cFar / 60.f))};
 }
 
 // One behind the other they'd push each other over, so everybody has a place of their own. Whoever has the captive in their game
 // steers them; through a door only the player they belong to can take them.
 void NpcTalkService::UpdateTrail() noexcept
 {
+    const Speaks cWhoSays(WalkRules::kCaptive);
     constexpr float kBehind = 130.f, kApart = 90.f, kLost = 3500.f;
     const auto cNow = Clock::now();
     if (m_trailing.empty() || cNow < m_nextTrail)
@@ -3803,7 +4169,7 @@ void NpcTalkService::UpdateTrail() noexcept
             trail.IsSteered = true;
             continue;
         }
-        if (pPlayer != PlayerCharacter::Get() || pActor->IsTemporary())
+        if (pPlayer != PlayerCharacter::Get() || pActor->IsTemporary() || World::Get().ctx().at<BattleService>().IsASoldier(pActor->formID))
             continue;
         if (trail.LostSince == Clock::time_point{})
             trail.LostSince = cNow;
@@ -3822,6 +4188,7 @@ void NpcTalkService::UpdateTrail() noexcept
 
 void NpcTalkService::UpdateLead() noexcept
 {
+    const Speaks cWhoSays(WalkRules::kSaid);
     const auto cNow = Clock::now();
     if (m_leading.empty() || cNow < m_nextLead)
         return;
@@ -3831,10 +4198,12 @@ void NpcTalkService::UpdateLead() noexcept
         auto& lead = it->second;
         Actor* pActor = GetNpc(it->first);
         Actor* pPlayer = Cast<Actor>(TESForm::GetById(lead.PlayerId));
-        auto* pPlace = Cast<TESObjectREFR>(TESForm::GetById(lead.PlaceId));
-        const bool cIsHere = pActor && pActor->GetNiNode() && pPlayer && pPlayer->GetNiNode() && pPlace;
+        auto* pPlace = lead.PlaceId ? Cast<TESObjectREFR>(TESForm::GetById(lead.PlaceId)) : nullptr;
+        const bool cIsHere = pActor && pActor->GetNiNode() && pPlayer && pPlayer->GetNiNode() && (pPlace || !lead.PlaceId);
         const bool cIsMine = cIsHere && !pActor->GetExtension()->IsRemote();
-        const float cLeft = cIsHere ? std::hypot(pPlace->position.x - pActor->position.x, pPlace->position.y - pActor->position.y) : 0.f;
+        if (pPlace)
+            lead.ToX = pPlace->position.x, lead.ToY = pPlace->position.y, lead.ToZ = pPlace->position.z;
+        const float cLeft = cIsHere ? std::hypot(lead.ToX - pActor->position.x, lead.ToY - pActor->position.y) : 0.f;
         const float cBehind = cIsHere ? Distance(pActor, pPlayer) : 0.f;
         const auto stop = [&]()
         {
@@ -3847,7 +4216,7 @@ void NpcTalkService::UpdateLead() noexcept
             lead.IsWalking = lead.HasPath = false;
         };
 
-        if (cIsHere && (!lead.IsWalking || UI::Get()->IsGamePaused() || std::hypot(pActor->position.x - lead.X, pActor->position.y - lead.Y) > 60.f))
+        if (cIsHere && (!lead.IsWalking || UI::Get()->IsGamePaused() || m_menuSpeaker == it->first || std::hypot(pActor->position.x - lead.X, pActor->position.y - lead.Y) > 60.f))
         {
             lead.Moved = cNow;
             lead.X = pActor->position.x;
@@ -3855,20 +4224,21 @@ void NpcTalkService::UpdateLead() noexcept
         }
         const bool cIsThere = cIsHere && cLeft < 260.f;
         const bool cIsStuck = cNow - lead.Moved > 15s;
-        if (cIsThere && cBehind > 450.f && cNow - lead.Since < 300s) // waits for the player
+        const bool cToldToWait = cIsMine && pActor->actorValueOwner.GetValue(ActorValueInfo::kWaitingForPlayer) > 0.f;
+        if (cIsThere && cBehind > 450.f && cNow - lead.Since < lead.Most) // waits for the player
         {
             stop();
             ++it;
             continue;
         }
-        if (!cIsHere || cIsThere || cIsStuck || pActor->IsInCombat() || cNow - lead.Since > 300s)
+        if (!cIsHere || cIsThere || cIsStuck || cToldToWait || pActor->IsInCombat() || cNow - lead.Since > lead.Most)
         {
             const uint32_t cFormId = it->first;
             const Leading cLead = lead;
             stop();
             it = m_leading.erase(it);
             spdlog::info("{:X} is done leading, there {}, stuck {}, {} left", cFormId, cIsThere, cIsStuck, cLeft);
-            if (!cIsHere || !cLead.IsForMe || pActor->IsInCombat() || (!cIsThere && !cIsStuck))
+            if (!cIsHere || !cLead.IsForMe || cToldToWait || pActor->IsInCombat() || (!cIsThere && !cIsStuck))
                 continue;
             if (cLead.IsQuiet && !SharedCharacter::GetFollower(0)) // from here on it's the same as when the player had chosen the place
             {
@@ -3891,7 +4261,7 @@ void NpcTalkService::UpdateLead() noexcept
             else
             {
                 // No step for a while: the other way of walking, a few times in turns
-                if (lead.IsWalking && lead.Tries < 6 && cNow - lead.Moved > 4s)
+                if (pPlace && lead.IsWalking && lead.Tries < 6 && cNow - lead.Moved > 4s)
                 {
                     ++lead.Tries;
                     lead.Moved = cNow;
@@ -3900,8 +4270,8 @@ void NpcTalkService::UpdateLead() noexcept
                     StandUp(pActor);
                     spdlog::info("{:X} doesn't get on, {} left, {}", it->first, cLeft, lead.UsesPath ? "takes the game's own path" : "keeps to the player again");
                 }
-                if (!lead.UsesPath)
-                    WalkTo(pActor, pPlayer, pPlace->position.x, pPlace->position.y, pPlace->position.z);
+                if (!lead.UsesPath || !pPlace)
+                    WalkTo(pActor, pPlayer, lead.ToX, lead.ToY, lead.ToZ);
                 else if (!lead.HasPath)
                     lead.HasPath = WalkTo(pActor, pPlace, 0.5f);
                 lead.IsWalking = true;
@@ -4002,6 +4372,7 @@ void NpcTalkService::EndQuestion() noexcept
 
 void NpcTalkService::UpdateQuestion() noexcept
 {
+    const Speaks cWhoSays(WalkRules::kLaw);
     const auto cNow = Clock::now();
     if (!m_question.FormId || cNow < m_nextQuestion)
         return;
@@ -4311,8 +4682,14 @@ void NpcTalkService::StartPlan(Actor* apActor, Actor* apPlayer, const std::strin
 {
     uint32_t id = 0;
     int at = 0;
-    if (!apPlayer || apActor->IsInCombat() || SharedCharacter::GetFollower(0) == apActor->formID || std::sscanf(acPlan.c_str(), "plan %u %n", &id, &at) != 1 || !at)
+    if (!apPlayer || std::sscanf(acPlan.c_str(), "plan %u %n", &id, &at) != 1 || !at)
         return;
+    if (apActor->IsInCombat())
+        return Refused(apActor, apPlayer, "plan", "you are in the middle of a fight");
+    if (SharedCharacter::GetFollower(0) == apActor->formID)
+        return Refused(apActor, apPlayer, "plan", "you are travelling with them and stay at their side");
+    if (IsUnderOrders(apActor) && !World::Get().ctx().at<BattleService>().IsManOf(apActor->formID, apPlayer))
+        return Refused(apActor, apPlayer, "plan", "you are under orders and may not leave for that");
     Plan plan{};
     plan.Id = id;
     plan.PlayerId = apPlayer->formID;
@@ -4330,6 +4707,7 @@ void NpcTalkService::StartPlan(Actor* apActor, Actor* apPlayer, const std::strin
     m_leading.erase(apActor->formID);
     if (apActor->GetExtension() && !apActor->GetExtension()->IsRemote())
         StandUp(apActor);
+    EndsWaiting(apActor);
     m_plans[apActor->formID] = std::move(plan);
 }
 
@@ -4340,6 +4718,7 @@ static bool IsDeed(const std::string& acVerb) noexcept
 
 void NpcTalkService::UpdatePlans() noexcept
 {
+    const Speaks cWhoSays(WalkRules::kSaid);
     const auto cNow = Clock::now();
     if (m_plans.empty() || cNow < m_nextPlans)
         return;
@@ -4379,7 +4758,8 @@ void NpcTalkService::UpdatePlans() noexcept
         Actor* pActor = GetNpc(cFormId);
         Actor* pPlayer = Cast<Actor>(TESForm::GetById(plan.PlayerId));
         const bool cIsDeed = plan.At < plan.Steps.size() && IsDeed(plan.Steps[plan.At].substr(0, plan.Steps[plan.At].find(':')));
-        if (plan.At >= plan.Steps.size() || !pActor || !pActor->GetNiNode() || !pPlayer || !pPlayer->GetNiNode() || (pActor->IsInCombat() && !cIsDeed) || SharedCharacter::GetFollower(0) == cFormId || m_question.FormId == cFormId)
+        const bool cToldToWait = cIsMine(pActor) && pActor->actorValueOwner.GetValue(ActorValueInfo::kWaitingForPlayer) > 0.f;
+        if (plan.At >= plan.Steps.size() || !pActor || !pActor->GetNiNode() || !pPlayer || !pPlayer->GetNiNode() || (pActor->IsInCombat() && !cIsDeed) || SharedCharacter::GetFollower(0) == cFormId || m_question.FormId == cFormId || cToldToWait)
         {
             spdlog::info("{:X} is done with plan {}, {} of {} steps", cFormId, plan.Id, plan.At, plan.Steps.size());
             cLetGo(plan.Called);
@@ -4397,7 +4777,7 @@ void NpcTalkService::UpdatePlans() noexcept
         std::string rest = cColon == std::string::npos ? std::string() : step.substr(cColon + 1);
         const auto cTakes = cNow - plan.Since;
         const bool cMine = cIsMine(pActor);
-        if (std::hypot(pActor->position.x - plan.LastX, pActor->position.y - plan.LastY) > 60.f)
+        if (m_menuSpeaker == cFormId || std::hypot(pActor->position.x - plan.LastX, pActor->position.y - plan.LastY) > 60.f)
         {
             plan.Moved = cNow;
             plan.LastX = pActor->position.x;
@@ -4430,7 +4810,11 @@ void NpcTalkService::UpdatePlans() noexcept
             bool isKnown = std::sscanf(rest.c_str(), "@%f,%f,%f", &x, &y, &z) == 3;
             if (const auto* pPlace = isKnown ? nullptr : Cast<TESObjectREFR>(TESForm::GetById(static_cast<uint32_t>(std::strtoul(rest.c_str(), nullptr, 16)))))
                 x = pPlace->position.x, y = pPlace->position.y, z = pPlace->position.z, isKnown = true;
-            isDone = !isKnown || std::hypot(x - pActor->position.x, y - pActor->position.y) < 260.f || cIsStuck || cTakes > 180s;
+            const float cFar = isKnown ? std::hypot(x - pActor->position.x, y - pActor->position.y) : 0.f;
+            if (isKnown && plan.Longest < std::chrono::seconds(180))
+                plan.Longest = std::chrono::seconds(180 + static_cast<int>(cFar / 60.f));
+            // On a long way a short stop is no reason to give up
+            isDone = !isKnown || cFar < 260.f || (cIsStuck && (cFar < RoadWalk::kNear || cNow - plan.Moved > 40s)) || cTakes > plan.Longest;
             if (!isDone && cMine)
                 WalkTo(pActor, pPlayer, x, y, z);
         }
@@ -4497,6 +4881,7 @@ void NpcTalkService::UpdatePlans() noexcept
         plan.Sends = 0;
         plan.NextTry = {};
         plan.Since = plan.Moved = cNow;
+        plan.Longest = {};
         plan.X = pActor->position.x;
         plan.Y = pActor->position.y;
         plan.Z = pActor->position.z;
@@ -4826,7 +5211,7 @@ void NpcTalkService::TownUpdate() noexcept
         {
             const auto* pExtension = apActor->GetExtension();
             const uint32_t cId = apActor->formID;
-            if (!pExtension || pExtension->IsPlayer() || pExtension->IsRemote() || !apActor->GetNiNode() || m_townSides.count(cId) || !IsPerson(apActor) || IsKid(apActor) || cId == SharedCharacter::GetFollower(0) || cId == SharedCharacter::GetFollower(1))
+            if (!pExtension || pExtension->IsPlayer() || pExtension->IsRemote() || !apActor->GetNiNode() || m_townSides.count(cId) || IsUnderOrders(apActor) || !IsPerson(apActor) || IsKid(apActor) || cId == SharedCharacter::GetFollower(0) || cId == SharedCharacter::GetFollower(1))
                 return;
             if (apActor->IsInCombat() || m_plans.count(cId) || m_leading.count(cId) || m_smoking.count(cId) || m_working.count(cId) || m_peace.count(cId) || m_question.FormId == cId || m_outing.FormId == cId)
                 return;
@@ -4969,7 +5354,7 @@ bool NpcTalkService::StartDaily() noexcept
         if (!pSmith && IsIn(pActor, kSmiths))
             pSmith = pActor;
         const auto it = m_worked.find(pActor->formID);
-        if (!pActor->GetExtension()->IsRemote() && !m_leading.count(pActor->formID) && !m_sheltering.count(pActor->formID) && pActor->formID != SharedCharacter::GetFollower(0) && (it == m_worked.end() || cNow - it->second > kRestsFor) && pActor->GetNiNode() &&
+        if (!IsSpokenFor(pActor) && !pActor->GetExtension()->IsRemote() && (it == m_worked.end() || cNow - it->second > kRestsFor) && pActor->GetNiNode() &&
             Native<int32_t>("GetSitState", 0, pActor) == 0)
             free.push_back(pActor);
     }
@@ -5037,8 +5422,8 @@ bool NpcTalkService::StartVisit() noexcept
     for (Actor* pActor : cPeople)
     {
         const auto it = m_worked.find(pActor->formID);
-        if (pActor->GetExtension()->IsRemote() || !pActor->GetNiNode() || pActor->IsTemporary() || m_leading.count(pActor->formID) || m_plans.count(pActor->formID) || m_sheltering.count(pActor->formID) || m_awake.count(pActor->formID) ||
-            pActor->formID == SharedCharacter::GetFollower(0) || Native<bool>("IsGuard", false, pActor) || IsIn(pActor, kInnkeepers) || (it != m_worked.end() && cNow - it->second < kRestsFor))
+        if (IsSpokenFor(pActor) || pActor->GetExtension()->IsRemote() || !pActor->GetNiNode() || pActor->IsTemporary() ||
+            Native<bool>("IsGuard", false, pActor) || IsIn(pActor, kInnkeepers) || (it != m_worked.end() && cNow - it->second < kRestsFor))
             continue;
         std::string names;
         for (Actor* pOther : cPeople)
@@ -5075,8 +5460,24 @@ void NpcTalkService::EndShelter(uint32_t aFormId, bool aLetGo) noexcept
 }
 
 // The game that has them sends some of those who stand in the rain to the closest door, where most houses have a roof
+bool NpcTalkService::IsUnderOrders(Actor* apActor) const noexcept
+{
+    return apActor && (World::Get().ctx().at<BattleService>().IsSoldier(apActor) || ShackleService::IsBound(apActor->formID) || HasFolkOrder(apActor->formID));
+}
+
+bool NpcTalkService::IsSpokenFor(Actor* apActor) const noexcept
+{
+    if (!apActor)
+        return true;
+    const uint32_t cId = apActor->formID;
+    const auto cHidden = m_hidden.find(cId);
+    return IsUnderOrders(apActor) || apActor->IsInCombat() || cId == SharedCharacter::GetFollower(0) || m_leading.count(cId) || m_plans.count(cId) || m_working.count(cId) || m_sheltering.count(cId) || m_awake.count(cId) || m_townSides.count(cId) || m_picking.count(cId) ||
+           m_question.FormId == cId || m_outing.FormId == cId || (cHidden != m_hidden.end() && cHidden->second.IsAway && cHidden->second.IsHeld);
+}
+
 void NpcTalkService::UpdateShelter() noexcept
 {
+    const Speaks cWhoSays(WalkRules::kRoutine);
     const auto cNow = Clock::now();
     if (cNow < m_nextShelter)
         return;
@@ -5110,7 +5511,7 @@ void NpcTalkService::UpdateShelter() noexcept
         Actor* pActor = GetNpc(formId);
         const bool cIsMine = pActor && pActor->GetNiNode() && pActor->GetExtension() && !pActor->GetExtension()->IsRemote();
         // Those walk the same way and end it themselves
-        const bool cHasOtherPlans = m_leading.count(formId) || m_plans.count(formId) || m_working.count(formId) || m_awake.count(formId) || m_question.FormId == formId || m_outing.FormId == formId || SharedCharacter::GetFollower(0) == formId;
+        const bool cHasOtherPlans = m_leading.count(formId) || m_plans.count(formId) || m_working.count(formId) || m_awake.count(formId) || m_question.FormId == formId || m_outing.FormId == formId || SharedCharacter::GetFollower(0) == formId || (pActor && IsUnderOrders(pActor));
         if (!cIsMine || cHasOtherPlans || cIsOver || !pPlayer || !pPlayer->GetNiNode() || pActor->IsInCombat() || m_smoking.count(formId) || !IsOutside(pActor))
         {
             done.emplace_back(formId, !cHasOtherPlans);
@@ -5160,7 +5561,7 @@ void NpcTalkService::UpdateShelter() noexcept
     for (Actor* pActor : PeopleAround(kLivesNear))
     {
         const uint32_t cFormId = pActor->formID;
-        if (pActor->GetExtension()->IsRemote() || !pActor->GetNiNode() || !IsOutside(pActor) || m_wentDry.count(cFormId) || m_sheltering.count(cFormId) || HasFolkOrder(cFormId) || m_leading.count(cFormId) || m_plans.count(cFormId) || m_awake.count(cFormId) || m_speakers.count(cFormId) ||
+        if (IsSpokenFor(pActor) || pActor->GetExtension()->IsRemote() || !pActor->GetNiNode() || !IsOutside(pActor) || m_wentDry.count(cFormId) || m_sheltering.count(cFormId) || HasFolkOrder(cFormId) || m_leading.count(cFormId) || m_plans.count(cFormId) || m_awake.count(cFormId) || m_speakers.count(cFormId) ||
             m_question.FormId == cFormId || m_outing.FormId == cFormId || cFormId == SharedCharacter::GetFollower(0) || Native<bool>("IsGuard", false, pActor) || IsIn(pActor, 0x2BF9A) || IsIn(pActor, 0x2BF9B) || Native<int32_t>("GetSitState", 0, pActor) != 0)
             continue;
         if (cFormId * 2654435761u >> 30 == 0) // a quarter of them don't mind, always the same ones
@@ -5288,7 +5689,7 @@ void NpcTalkService::StartBearer(Actor* apBody) noexcept
     for (Actor* pActor : PeopleAround(kLivesNear))
     {
         const float cAway = Distance(pActor, apBody) * (Native<bool>("IsGuard", false, pActor) ? kGuardsFirst : 1.f);
-        if (cAway >= best || pActor->GetExtension()->IsRemote() || !pActor->GetNiNode() || pActor->IsTemporary() || m_leading.count(pActor->formID) || m_plans.count(pActor->formID) || pActor->formID == SharedCharacter::GetFollower(0) || IsFrom(pActor, "TogetherDragonborn.esp") ||
+        if (cAway >= best || IsUnderOrders(pActor) || m_working.count(pActor->formID) || pActor->GetExtension()->IsRemote() || !pActor->GetNiNode() || pActor->IsTemporary() || m_leading.count(pActor->formID) || m_plans.count(pActor->formID) || pActor->formID == SharedCharacter::GetFollower(0) || IsFrom(pActor, "TogetherDragonborn.esp") ||
             std::abs(pActor->position.z - apBody->position.z) > kSameFloor)
             continue;
         best = cAway;
@@ -5357,7 +5758,7 @@ void NpcTalkService::UpdateBodies() noexcept
         for (Actor* pActor : PeopleAround(kLivesNear))
         {
             const float cAway = Distance(pActor, pBody);
-            if (cAway >= best || pActor->GetExtension()->IsRemote() || !pActor->GetNiNode() || pActor->IsTemporary() || m_leading.count(pActor->formID) || m_plans.count(pActor->formID) || pActor->formID == SharedCharacter::GetFollower(0) ||
+            if (cAway >= best || IsUnderOrders(pActor) || m_working.count(pActor->formID) || pActor->GetExtension()->IsRemote() || !pActor->GetNiNode() || pActor->IsTemporary() || m_leading.count(pActor->formID) || m_plans.count(pActor->formID) || pActor->formID == SharedCharacter::GetFollower(0) ||
                 Native<bool>("IsGuard", false, pActor) || std::abs(pActor->position.z - pBody->position.z) > 300.f)
                 continue;
             best = cAway;
@@ -5437,6 +5838,7 @@ void StepOff(Actor* apActor, const NiPoint3& acStood) noexcept
 
 void NpcTalkService::UpdateWork() noexcept
 {
+    const Speaks cWhoSays(WalkRules::kRoutine);
     UpdatePosed();
     const auto cNow = Clock::now();
     for (const auto& [formId, seated] : m_working) // every frame, the chair pushes them away
@@ -5454,13 +5856,14 @@ void NpcTalkService::UpdateWork() noexcept
     for (auto it = m_working.begin(); it != m_working.end();)
     {
         auto& work = it->second;
+        const Speaks cAsked(work.IsSeat ? WalkRules::kSaid : WalkRules::kRoutine); // a seat a player asked for counts as their word
         Actor* pActor = GetNpc(it->first);
         PlayerCharacter* pPlayer = PlayerCharacter::Get();
         auto* pTarget = Cast<TESObjectREFR>(TESForm::GetById(work.TargetId));
         Actor* pSmith = work.IsVisit ? GetNpc(work.TargetId) : nullptr;
         const bool cIsHere = pActor && pActor->GetNiNode() && pActor->GetExtension() && !pActor->GetExtension()->IsRemote() && pPlayer && pPlayer->GetNiNode() && pTarget && (!work.IsVisit || (pSmith && pSmith->GetNiNode()));
         const float cLeft = cIsHere ? std::hypot(pTarget->position.x - pActor->position.x, pTarget->position.y - pActor->position.y) : 0.f;
-        const bool cIsBusy = cIsHere && (pActor->IsInCombat() || m_leading.count(it->first) || m_plans.count(it->first) || (SharedCharacter::GetFollower(0) == it->first && !work.IsSeat));
+        const bool cIsBusy = cIsHere && (pActor->IsInCombat() || m_leading.count(it->first) || m_plans.count(it->first) || (SharedCharacter::GetFollower(0) == it->first && !work.IsSeat) || (!work.IsSeat && IsUnderOrders(pActor)));
 
         if (work.HasBegun)
         {
@@ -5829,6 +6232,8 @@ void NpcTalkService::FistsStart(Actor* apActor, Actor* apPlayer) noexcept
     if (!apPlayer || apPlayer->IsDead() || !CanFist(apActor) || Distance(apActor, apPlayer) > 1000.f || std::any_of(m_fists.begin(), m_fists.end(), [&](const Fists& acFists) { return acFists.PlayerId == apPlayer->formID; }))
     {
         spdlog::info("{:X} can't have a fistfight now", apActor->formID);
+        if (apPlayer)
+            Refused(apActor, apPlayer, "fists", apPlayer->IsDead() ? "they are in no state to fight" : apActor->IsInCombat() ? "you are in a real fight" : Distance(apActor, apPlayer) > 1000.f ? "they are too far away" : "this is no moment for a fistfight");
         return;
     }
     Fists fists{};
@@ -6147,12 +6552,20 @@ void NpcTalkService::BodyStart(Actor* apActor, Actor* apPlayer, const std::strin
     const bool cIsMine = apActor->GetExtension() && !apActor->GetExtension()->IsRemote();
     if (acWay == "sheathe" || acWay == "draw")
     {
+        if (acWay == "draw")
+            m_toldToDraw.insert(apActor->formID);
+        else
+            m_toldToDraw.erase(apActor->formID);
+        if (acWay == "sheathe" && apActor->IsInCombat())
+            return Refused(apActor, apPlayer, "body sheathe", "you are in the middle of a fight");
         if (cIsMine && !apActor->IsInCombat())
             apActor->SetWeaponDrawnEx(acWay == "draw");
         return;
     }
     if (acWay == "sit")
     {
+        if (apActor->IsInCombat())
+            return Refused(apActor, apPlayer, "body sit", "you are in the middle of a fight");
         if (!cIsMine)
             m_posed.try_emplace(apActor->formID, Posed{cNow, cNow, apActor->position.x, apActor->position.y, false});
         if (!cIsMine || apActor->IsInCombat() || IsOnSeat(apActor->formID) || Native<int32_t>("GetSitState", 0, apActor) != 0)
@@ -6297,6 +6710,12 @@ void NpcTalkService::BodyFree(Actor* apActor, const Actor* apPlayer, BodyWay& aW
         StandUp(apActor);
         return;
     }
+    // A soldier is never set down next to anybody, he goes on walking (1/1/2027)
+    if (World::Get().ctx().at<BattleService>().IsASoldier(apActor->formID))
+    {
+        aWay.Frees = 0;
+        return;
+    }
     // Behind the player there's room, that's where they came from
     NiPoint3 to = apPlayer->position;
     to.x -= std::sin(apPlayer->rotation.z) * 90.f;
@@ -6353,6 +6772,7 @@ void NpcTalkService::WalksAlong() noexcept
 
 void NpcTalkService::BodyUpdate() noexcept
 {
+    const Speaks cWhoSays(WalkRules::kBody);
     WalksAlong();
     const auto cNow = Clock::now();
     if (m_bodyWays.empty() || cNow < m_nextBody)
@@ -6463,7 +6883,7 @@ void NpcTalkService::StartChat() noexcept
         {
             const auto it = m_chatted.find(std::minmax(people[i]->formID, people[j]->formID));
             const bool cIsLongAgo = it == m_chatted.end() || cNow - it->second > kChatsAgain;
-            if (cIsLongAgo && Distance(people[i], people[j]) < kChatApart && std::abs(people[i]->position.z - people[j]->position.z) < 100.f && NameOf(people[i]->baseForm) != NameOf(people[j]->baseForm))
+            if (cIsLongAgo && !IsUnderOrders(people[i]) && !IsUnderOrders(people[j]) && Distance(people[i], people[j]) < kChatApart && std::abs(people[i]->position.z - people[j]->position.z) < 100.f && NameOf(people[i]->baseForm) != NameOf(people[j]->baseForm))
                 pairs.emplace_back(people[i], people[j]);
         }
     }
@@ -6557,7 +6977,7 @@ void NpcTalkService::UpdateInitiative() noexcept
             auto* pExtension = apActor->GetExtension();
             const float cDistance = Distance(apActor, pPlayer);
             const auto it = m_spokeUp.find(apActor->formID);
-            if (cDistance >= best || !pExtension || pExtension->IsPlayer() || apActor->IsInCombat() || (it != m_spokeUp.end() && cNow - it->second < kSpeaksUpAgain) || m_smoking.count(apActor->formID) || NameOf(apActor->baseForm).empty())
+            if (cDistance >= best || !pExtension || pExtension->IsPlayer() || apActor->IsInCombat() || IsUnderOrders(apActor) || (it != m_spokeUp.end() && cNow - it->second < kSpeaksUpAgain) || m_smoking.count(apActor->formID) || NameOf(apActor->baseForm).empty())
                 return;
             if (!IsPerson(apActor) || IsKid(apActor) || IsAsleep(apActor) || Native<void*>("GetCurrentScene", nullptr, apActor) || Native<bool, Actor*>("IsHostileToActor", true, apActor, pPlayer) ||
                 !Native<bool>("HasLOS", false, apActor, static_cast<TESObjectREFR*>(pPlayer)))
@@ -7153,6 +7573,7 @@ void NpcTalkService::LeaveSpot(Actor* apActor, Hidden& aHidden) noexcept
 
 bool NpcTalkService::UpdateVisitor(Actor* apActor, Hidden& aHidden) noexcept
 {
+    const Speaks cWhoSays(WalkRules::kTalked);
     constexpr auto kWalksFor = 14s; // then something is in the way, and they are put there
     constexpr float kIsThere = 90.f, kComesBack = 220.f, kGivesUpAt = 1200.f, kWalksUpTo = 3500.f, kSeesThem = 9000.f;
     const auto cNow = Clock::now();
@@ -7345,7 +7766,7 @@ void NpcTalkService::EndTask() noexcept
 void NpcTalkService::Order(Actor* apActor, const std::string& acOrder) noexcept
 {
     if (SharedCharacter::GetFollower(0) != apActor->formID)
-        return;
+        return Refused(apActor, PlayerCharacter::Get(), "order " + acOrder, "you are not travelling with them");
     const auto cNow = Clock::now();
     const auto cSpace = acOrder.find(' ');
     const std::string cVerb = acOrder.substr(0, cSpace), cWords = cSpace == std::string::npos ? std::string() : acOrder.substr(cSpace + 1);
@@ -7452,6 +7873,7 @@ void NpcTalkService::Order(Actor* apActor, const std::string& acOrder) noexcept
 
 void NpcTalkService::UpdateOrder() noexcept
 {
+    const Speaks cWhoSays(WalkRules::kOrder);
     const auto cNow = Clock::now();
     if (cNow < m_nextOrder || (!m_sneaks && m_task.What == Job::kNone))
         return;
@@ -8134,12 +8556,18 @@ void NpcTalkService::OnOwnLine(uint32_t aFormId, bool aIsPlayer, const char* acp
 }
 
 // "heard:>what the player said<newline><what they said", in pieces the server lets through
-void NpcTalkService::HeardUpdate() noexcept
+void NpcTalkService::HeardUpdate(bool aIsNow) noexcept
 {
     std::vector<OwnLine> lines;
     {
         std::scoped_lock _(s_hushLock);
-        if (s_ownLines.empty() || std::chrono::steady_clock::now() - s_ownLineAt < kDialogueOver)
+        if (s_ownLines.empty())
+            return;
+        // Talk menu shut: over in a moment, so a question out loud right after it finds them knowing what was picked
+        static const BSFixedString s_talkMenu("Dialogue Menu");
+        const auto cQuiet = std::chrono::steady_clock::now() - s_ownLineAt;
+        auto* pUi = UI::Get();
+        if (!aIsNow && cQuiet < kDialogueOver && (cQuiet < 1500ms || !pUi || pUi->GetMenuOpen(s_talkMenu)))
             return;
         lines.swap(s_ownLines);
     }
@@ -8149,8 +8577,13 @@ void NpcTalkService::HeardUpdate() noexcept
     {
         if (text.empty())
             return;
-        Report(speaker, "heard:" + text);
-        m_reports.back().Tries = 1;
+        // Right ahead of a talk it can't wait for the next round of reports
+        Actor* pActor = aIsNow && m_transport.IsOnline() ? GetNpc(speaker) : nullptr;
+        if (!pActor || !Tell(pActor, "heard:" + text, true))
+        {
+            Report(speaker, "heard:" + text);
+            m_reports.back().Tries = 1;
+        }
         text.clear();
     };
     for (const OwnLine& line : lines)
@@ -8159,6 +8592,9 @@ void NpcTalkService::HeardUpdate() noexcept
             cSend();
         speaker = line.FormId;
         text += (text.empty() ? "" : "\n") + std::string(line.IsPlayer ? ">" : "<") + line.Text;
+        // and whoever stands there has heard it
+        if (Actor* pOther = GetNpc(line.FormId))
+            Noted(line.IsPlayer ? PlayerCharacter::Get() : pOther, line.Text, line.IsPlayer ? pOther : PlayerCharacter::Get(), false);
     }
     cSend();
 }
@@ -8768,8 +9204,13 @@ bool NpcTalkService::ItemAct(Actor* apActor, Actor* apPlayer, bool aIsMe, const 
         char kind = 0;
         uint32_t number = 0;
         int at = 0;
-        if (std::sscanf(cpRest, "%c%x %n", &kind, &number, &at) != 2 || !at || !apPlayer || (kind == 'n' && !aIsMe) || apActor->IsInCombat() || m_plans.count(cFormId) || IsTheDragonborn(apActor))
+        if (std::sscanf(cpRest, "%c%x %n", &kind, &number, &at) != 2 || !at || !apPlayer || (kind == 'n' && !aIsMe) || IsTheDragonborn(apActor))
             return true;
+        if (apActor->IsInCombat() || m_plans.count(cFormId))
+        {
+            Refused(apActor, apPlayer, acAction, apActor->IsInCombat() ? "you are in the middle of a fight" : "you are busy with an errand already");
+            return true;
+        }
         const auto [it, cIsNew] = m_picking.try_emplace(cFormId);
         auto& picking = it->second;
         if (cIsNew)
@@ -8846,6 +9287,7 @@ bool NpcTalkService::ItemAct(Actor* apActor, Actor* apPlayer, bool aIsMe, const 
 // Walks there, bends down, takes it, and brings it to the player if that's what they wanted
 bool NpcTalkService::UpdatePick(Actor* apActor, Actor* apPlayer, Picking& aPicking) noexcept
 {
+    const Speaks cWhoSays(WalkRules::kBody);
     const auto cNow = Clock::now();
     const uint32_t cFormId = apActor->formID;
     const bool cIsMine = !apActor->GetExtension()->IsRemote();
@@ -9387,6 +9829,7 @@ void NpcTalkService::DebtUpdateDeal() noexcept
 // Whoever waits for their money and sees this player comes up to them. The helper says who that is, and how often.
 void NpcTalkService::DebtUpdate() noexcept
 {
+    const Speaks cWhoSays(WalkRules::kTalked);
     constexpr float kSpotsYou = 2200.f, kStandsBefore = 230.f;
     constexpr auto kAsksWho = 90s, kComes = 45s, kComesAgain = 600s;
     const auto cNow = Clock::now();
@@ -9487,6 +9930,7 @@ void NpcTalkService::OnUpdate(const UpdateEvent&) noexcept
     UpdateLead();
     UpdateTrail();
     HeardUpdate();
+    TakeTurns();
     ParleyUpdate();
     UpdatePeace();
     BrawlUpdate();
@@ -9497,6 +9941,7 @@ void NpcTalkService::OnUpdate(const UpdateEvent&) noexcept
     UpdateWork();
     UpdateShelter();
     UpdateFolk();
+    UpdateHall();
     MenuTopicManager::UpdateAnswers();
     MenuTopicManager::SkipToPlea();
     UpdateBearers();
@@ -9537,6 +9982,7 @@ void NpcTalkService::OnUpdate(const UpdateEvent&) noexcept
     UpdatePlans();
     ItemUpdate();
     UpdateReports();
+    UpdateNotes();
     UpdateMenuTalks();
     UpdateAwake();
     UpdateOrder();
@@ -9572,8 +10018,16 @@ void NpcTalkService::OnUpdate(const UpdateEvent&) noexcept
                 PlayGesture(pActor, cLine.Gesture, Utils::GetByServerId<Actor>(cLine.To));
                 continue; // the sentence that goes with it is next
             }
+            if (const char* const cpWhy = CantSay(pActor, speaker, cLine))
+            {
+                NpcWatchService::Tell(pActor->formID, 8, fmt::format("drops a line, {}", cpWhy));
+                continue;
+            }
             speaker.IsShowing = true;
             Hush(pActor->formID);
+            if (cLine.IsScripted)
+                Said(pActor, cLine.Text);
+            Noted(pActor, cLine.Text, cLine.IsScripted || !speaker.To ? nullptr : Utils::GetByServerId<Actor>(speaker.To), cLine.IsScripted);
             const auto cVoiceTime = Speak(pActor, cLine.Voice);
             speaker.Until = cNow + (cVoiceTime > 0ms ? cVoiceTime + 150ms : TimeFor(cLine.Text));
             if (speaker.To && Utils::GetByServerId<Actor>(speaker.To) == PlayerCharacter::Get())
@@ -9602,6 +10056,8 @@ void NpcTalkService::OnUpdate(const UpdateEvent&) noexcept
 
         if (pActor)
             LookAt(pActor, nullptr);
+        else if (!speaker.Lines.empty())
+            NpcWatchService::Tell(it->first, 8, "drops what was left to say, dead or gone");
         HideSubtitle(it->first);
         it = m_speakers.erase(it);
     }
@@ -9622,6 +10078,7 @@ void NpcTalkService::OnDisconnected(const DisconnectedEvent&) noexcept
             EndGesture(pActor);
     }
     m_gestures.clear();
+    ReleaseStanding();
     m_shows.Clear();
     m_outing = {};
     m_hidden.clear();
@@ -9641,6 +10098,9 @@ void NpcTalkService::OnDisconnected(const DisconnectedEvent&) noexcept
         steered.insert(formId);
     m_bodyWays.clear();
     m_did.clear();
+    m_notes.clear();
+    m_saidAt.clear();
+    m_toldToDraw.clear();
     m_road = {};
     m_toldName.clear();
     for (const auto& [formId, lead] : m_leading)
@@ -9736,7 +10196,9 @@ bool NpcTalkService::CallOut(Actor* apActor, const std::string& acText, std::str
 {
     if (!apActor || !apActor->GetNiNode() || m_speakers.count(apActor->formID))
         return false;
-    m_speakers[apActor->formID].Lines.push_back(Line{acText, std::move(aVoice)});
+    Line line{acText, std::move(aVoice)};
+    line.IsScripted = true;
+    m_speakers[apActor->formID].Lines.push_back(std::move(line));
     return true;
 }
 
@@ -9771,4 +10233,8 @@ void NpcTalkService::OnDraw() noexcept
 
 #include "NpcHangs.inl"
 #include "NpcFolk.inl"
+#include "NpcHall.inl"
+#include "NpcThere.inl"
+#include "NpcTurns.inl"
 #include "NpcColors.inl"
+#include "NpcWatch.inl"

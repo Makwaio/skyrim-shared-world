@@ -378,7 +378,7 @@ bool War::SendThieves(uint8_t aSide, size_t aFrom, size_t aTarget, uint32_t aCou
         thief.Squad = cSquad;
         thief.Is = Thief::State::kTravels;
         thief.Way = 0.;
-        thief.Seconds = std::max(pRoad->GetLength() - kKeepsOff, pRoad->GetLength() / 2.) / (std::max(m_rules.Road.Pace, 1.) * kPace);
+        thief.Seconds = std::max(pRoad->GetLength() - kKeepsOff, pRoad->GetLength() / 2.) / std::max(std::max(m_rules.Road.Pace, 1.) * kPace, kRunsAt);
         ++sent;
     }
     if (!sent)
@@ -553,7 +553,7 @@ void War::Strike(uint32_t aSquad) noexcept
 
 void War::MoveThieves(double aSeconds) noexcept
 {
-    const double cPace = std::max(m_rules.Road.Pace, 1.) * kPace;
+    const double cPace = std::max(std::max(m_rules.Road.Pace, 1.) * kPace, kRunsAt);
     std::set<uint32_t> strikes;
     for (Thief& thief : m_thieves)
     {

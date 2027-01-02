@@ -76,6 +76,9 @@ struct NotifyGates final : ServerMessage
     TiltedPhoques::Vector<uint8_t> Rung{};   // the places near the player whose bell rings
     // Where the villagers of a place have to be: always the place and behind it the other place, or one of these. For everybody
     static constexpr uint8_t kFolkIn = 0xFF, kFolkBack = 0xFE; // at home behind their doors; they were away and are on their way home
+    // While the bell is in force, beside those above: the villagers go into the town hall (NpcHall.inl), and the soldiers of the side
+    // that holds the place come in behind the walls (kGarrison + that side, BattleGarrison.inl)
+    static constexpr uint8_t kFolkHall = 0xFD, kGarrison = 0xC0;
     TiltedPhoques::Vector<uint8_t> Folk{};
     TiltedPhoques::Vector<Man> Men{};
 };

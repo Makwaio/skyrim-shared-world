@@ -1,5 +1,7 @@
 #include "Prison.h"
 
+#include <Structs/BattleRoad.h>
+
 #include <algorithm>
 #include <charconv>
 #include <iterator>
@@ -24,16 +26,28 @@ constexpr Prison::Mine kMines[kCities] = {
     {0x2C779, 2074, -2053, -408, -192, -1104, -112, "Quicksilver Mine"},
 };
 constexpr uint32_t kLaws[kCities] = {0x267EA, 0x267E3, 0x29DB0, 0x2816C, 0x2816B, 0x28170, 0x2816D, 0x2816E, 0x2816F};
+// The city of the hold each of the four new cities lies in (Bromjunaar, Valdnhold, Stonecrest, Granite Hill), for its law and mine
+constexpr size_t kNewHolds[] = {6, 8, 5, 5};
+
+bool HasJail(size_t aPlace) noexcept
+{
+    return aPlace < kCities || (aPlace >= BattleRoad::kNewCities && aPlace < BattleRoad::kPlaces);
+}
+
+size_t HoldOf(size_t aPlace) noexcept
+{
+    return aPlace >= BattleRoad::kNewCities && aPlace < BattleRoad::kPlaces ? kNewHolds[aPlace - BattleRoad::kNewCities] : std::min(aPlace, kCities - 1);
+}
 } // namespace
 
 const Prison::Mine& Prison::MineOf(size_t aCity) noexcept
 {
-    return kMines[std::min(aCity, kCities - 1)];
+    return kMines[HoldOf(aCity)];
 }
 
 uint32_t Prison::LawOf(size_t aCity) noexcept
 {
-    return kLaws[std::min(aCity, kCities - 1)];
+    return kLaws[HoldOf(aCity)];
 }
 
 Prison::Held* Prison::Get(std::string_view aLogin) noexcept
@@ -49,7 +63,7 @@ const Prison::Held* Prison::Find(std::string_view aLogin) const noexcept
 
 bool Prison::Take(const std::string& acLogin, Kind aKind, uint8_t aHolder, uint8_t aSide, size_t aCity) noexcept
 {
-    if (acLogin.empty() || acLogin.find_first_of("\t\n") != std::string::npos || Get(acLogin) || aCity >= kCities)
+    if (acLogin.empty() || acLogin.find_first_of("\t\n") != std::string::npos || Get(acLogin) || !HasJail(aCity))
         return false;
     Held held;
     held.Login = acLogin;
@@ -227,7 +241,8 @@ void Prison::Read(const std::string& acText) noexcept
         held.Now = static_cast<Stage>(std::min<int64_t>(cNumber(3), 2));
         held.Holder = static_cast<uint8_t>(cNumber(4));
         held.Side = static_cast<uint8_t>(cNumber(5));
-        held.City = std::min<size_t>(static_cast<size_t>(cNumber(6)), kCities - 1);
+        const auto cCity = static_cast<size_t>(cNumber(6));
+        held.City = HasJail(cCity) ? cCity : kCities - 1;
         held.Left = static_cast<double>(cNumber(7));
         held.Ore = static_cast<uint32_t>(cNumber(8));
         held.Why = static_cast<Ending>(std::min<int64_t>(cNumber(9), 4));

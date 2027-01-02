@@ -231,7 +231,10 @@ void PlayerService::RunRespawnUpdates() noexcept
     }
     if (s_isLying && s_startTimer && cHealth > pPlayer->GetActorPermanentValue(ActorValueInfo::kHealth) * 0.1f) // somebody healed them, what comes back by itself is less
         s_isLying = false;
-    if (!cIsOut && !s_isLying)
+    // A death stays a death until there's health again: a pose that is put on somebody who is down (the ropes of a prisoner) takes them
+    // off their knees for a moment, and that must not start the wait over or call it off (failed test of 1/1: down for ten minutes)
+    const bool cIsStillDown = s_startTimer && cHealth <= 0.f;
+    if (!cIsOut && !s_isLying && !cIsStillDown)
     {
         m_cachedMainSpellId = pPlayer->magicItems[0] ? pPlayer->magicItems[0]->formID : 0;
         m_cachedSecondarySpellId = pPlayer->magicItems[1] ? pPlayer->magicItems[1]->formID : 0;

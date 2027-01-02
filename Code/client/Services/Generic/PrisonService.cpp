@@ -1,6 +1,7 @@
 #include <Services/PrisonService.h>
 
 #include <Services/PapyrusService.h>
+#include <Services/ShackleService.h>
 #include <Services/SharedCharacter.h>
 #include <Services/TransportService.h>
 
@@ -12,6 +13,8 @@
 #include <Forms/ActorValueInfo.h>
 #include <Forms/TESObjectCELL.h>
 #include <Forms/TESWorldSpace.h>
+#include <ExtraData/ExtraDataList.h>
+#include <Games/Misc/Lock.h>
 #include <Games/ActorExtension.h>
 #include <Games/Overrides.h>
 #include <Games/References.h>
@@ -25,6 +28,7 @@
 namespace
 {
 constexpr uint32_t kPickaxe = 0xE3C16;
+constexpr uint32_t kCellCuffs = 0x103941; // as ShackleService's
 constexpr uint32_t kOres[] = {0x71CF3, 0x5ACDB, 0x5ACDC, 0x5ACDD, 0x5ACDE, 0x5ACDF, 0x5ACE0, 0x5ACE1, 0x5ACE2}; // iron to quicksilver
 constexpr int32_t kBounty = 100; // that the game has something to lock them up for: a day in its own time
 constexpr auto kWordEvery = 60s;
@@ -155,8 +159,11 @@ void PrisonService::TakeMine() noexcept
 
 void PrisonService::OnDisconnected(const DisconnectedEvent&) noexcept
 {
+    OpenHall();
     s_isHeld = s_wantsMine = false;
     s_waitsChest = 0;
+    m_guard = 0;
+    m_scene = 0;
     m_step = Step::kNone;
     m_now = {};
     m_wasJailed = false;
@@ -286,6 +293,8 @@ void PrisonService::GoIn() noexcept
     if (m_step == Step::kNone)
         pPlayer->RemoveAllItems();
     m_wasJailed = JailedBy(pPlayer) != nullptr;
+    if (m_now.IsHall && m_step == Step::kAsked) // no law takes their things for a hall, the server has the list
+        pPlayer->RemoveAllItems();
     if (!m_wasJailed && m_step == Step::kJailed) // the game didn't do it
     {
         spdlog::warn("Prison: the game's own jail didn't take them, so they are just put there");
@@ -301,6 +310,119 @@ void PrisonService::GoIn() noexcept
     m_nextWord = {};
     m_wasAtWork = IsAtWork();
     Set(Step::kIsIn, 6s);
+    // Led to jail by somebody: he comes into the cell with them
+    m_guard = !m_now.IsMine ? ShackleService::LedInBy() : 0;
+    m_scene = 0;
+    m_sceneAt = Clock::now() + 2s;
+}
+
+void PrisonService::CellScene() noexcept
+{
+    if (!m_guard || Clock::now() < m_sceneAt)
+        return;
+    PlayerCharacter* pPlayer = PlayerCharacter::Get();
+    if (!pPlayer->parentCell || !IsInCell())
+        return EndScene();
+    Actor* pGuard = Utils::GetByServerId<Actor>(m_guard);
+    const bool cIsMine = pGuard && !pGuard->IsDead() && pGuard->GetExtension() && !pGuard->GetExtension()->IsRemote();
+    const auto cPlay = [](Actor* apActor, const char* acpEvent) {
+        BSFixedString name(acpEvent);
+        apActor->SendAnimationEvent(&name);
+    };
+    switch (m_scene++)
+    {
+    case 0: // in he comes, and down they go
+    {
+        if (cIsMine && pGuard->parentCell)
+        {
+            m_guardCell = pGuard->parentCell->formID;
+            m_guardX = pGuard->position.x, m_guardY = pGuard->position.y, m_guardZ = pGuard->position.z;
+            NiPoint3 beside = pPlayer->position;
+            beside.x += 90.f * std::sin(pPlayer->rotation.z);
+            beside.y += 90.f * std::cos(pPlayer->rotation.z);
+            pGuard->MoveTo(pPlayer->parentCell, beside);
+        }
+        if (TESForm* pCuffs = TESForm::GetById(kCellCuffs))
+            Call<Actor, TESForm*, bool, bool>("Actor", "EquipItem", pPlayer, pCuffs, false, true);
+        cPlay(pPlayer, "IdleBoundKneesStart");
+        Utils::ShowHudMessage("You're forced to your knees.");
+        m_sceneAt = Clock::now() + 4s;
+        return;
+    }
+    case 1:
+        if (cIsMine)
+            cPlay(pGuard, "IdleLockPick");
+        m_sceneAt = Clock::now() + 3s;
+        return;
+    case 2:
+        cPlay(pPlayer, "IdleForceDefaultState");
+        m_world.ctx().at<ShackleService>().CutMeLoose();
+        Utils::ShowHudMessage("They untie you.");
+        m_sceneAt = Clock::now() + 2s;
+        return;
+    default:
+        Utils::ShowHudMessage("The door is locked behind them.");
+        return EndScene();
+    }
+}
+
+// Only in this player's game: LockChange called from here isn't sent on to the others
+void PrisonService::BarHall() noexcept
+{
+    TESObjectCELL* pCell = PlayerCharacter::Get()->parentCell;
+    if (!pCell)
+        return;
+    m_isBarred = true;
+    const Vector<FormType> cDoors{FormType::Door};
+    for (TESObjectREFR* pDoor : pCell->GetRefsByFormTypes(cDoors))
+    {
+        auto* pExtra = pDoor ? pDoor->GetExtraDataList() : nullptr;
+        if (!pExtra || !pExtra->Contains(ExtraDataType::Teleport)) // only the doors that lead out
+            continue;
+        Lock* pLock = pDoor->GetLock();
+        if (pLock && pLock->IsLocked())
+            continue; // not ours to open later
+        if (!pLock)
+            pLock = pDoor->CreateLock();
+        if (!pLock)
+            continue;
+        pLock->lockLevel = 75;
+        pLock->SetLock(true);
+        pDoor->LockChange();
+        m_barred.push_back(pDoor->formID);
+    }
+    spdlog::info("Prison: {} ways out of the hall are locked", m_barred.size());
+}
+
+void PrisonService::OpenHall() noexcept
+{
+    for (const uint32_t cId : m_barred)
+    {
+        auto* pDoor = Cast<TESObjectREFR>(TESForm::GetById(cId));
+        if (Lock* pLock = pDoor ? pDoor->GetLock() : nullptr; pLock && pLock->IsLocked())
+        {
+            pLock->SetLock(false);
+            pDoor->LockChange();
+        }
+    }
+    m_barred.clear();
+    m_isBarred = false;
+}
+
+// He goes out where he came from, the cell stays locked
+void PrisonService::EndScene() noexcept
+{
+    Actor* pGuard = m_guard && m_scene > 0 ? Utils::GetByServerId<Actor>(m_guard) : nullptr;
+    if (auto* pCell = m_guardCell ? Cast<TESObjectCELL>(TESForm::GetById(m_guardCell)) : nullptr; pCell && pGuard && pGuard->GetExtension() && !pGuard->GetExtension()->IsRemote())
+    {
+        NiPoint3 back{};
+        back.x = m_guardX, back.y = m_guardY, back.z = m_guardZ;
+        pGuard->MoveTo(pCell, back);
+    }
+    if (m_scene > 0 && m_scene <= 3)
+        m_world.ctx().at<ShackleService>().CutMeLoose();
+    m_guard = m_guardCell = 0;
+    m_scene = 0;
 }
 
 void PrisonService::HandIn() noexcept
@@ -342,6 +464,9 @@ void PrisonService::TellTime() noexcept
 
 void PrisonService::StayIn() noexcept
 {
+    // A hall of a new city: once whoever led them in is gone, the way out is locked, once. Who picks that lock has broken out
+    if (m_now.IsHall && !m_guard && !m_isBarred && IsInCell())
+        BarHall();
     // Those who dig are taken out in the morning and back in for the night
     if (m_now.IsMine && !s_isLed && m_wasAtWork != IsAtWork())
     {
@@ -367,6 +492,8 @@ void PrisonService::StayIn() noexcept
         RequestCaptivity request{};
         request.What = RequestCaptivity::kServed;
         m_transport.Send(request);
+        EndScene();
+        m_world.ctx().at<ShackleService>().CutMeLoose();
     }
 }
 
@@ -375,6 +502,9 @@ void PrisonService::GoOut() noexcept
     PlayerCharacter* pPlayer = PlayerCharacter::Get();
     auto* pLaw = Cast<TESFaction>(TESForm::GetById(m_world.GetModSystem().GetGameId(m_now.Law)));
     constexpr uint8_t cEscaped = 3; // Prison::Ending, a break-out
+    OpenHall();
+    // Slept off or waited out: nothing of the arrest stays on them outside. Once before the door and once after the loading screen
+    m_world.ctx().at<ShackleService>().CutMeLoose();
     if (m_step != Step::kLeaves)
     {
         TESObjectCELL* pCell = pPlayer->parentCell;
@@ -453,7 +583,10 @@ void PrisonService::OnUpdate(const UpdateEvent&) noexcept
         return;
     s_isHeld = m_now.Now == NotifyCaptivity::kIn && m_step != Step::kNone;
     if (m_step == Step::kIsIn && cNow - m_saidAt < 30s)
+    {
         HoldChain(); // every picture
+        CellScene();
+    }
     if (cNow < m_next && !s_wantsMine)
         return;
     m_next = cNow + 1s;
@@ -482,6 +615,7 @@ void PrisonService::OnUpdate(const UpdateEvent&) noexcept
             GoIn();
         break;
     case NotifyCaptivity::kOut:
+        EndScene();
         if (m_step == Step::kGetsAll)
         {
             RequestCaptivity request{};

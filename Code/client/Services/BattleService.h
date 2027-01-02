@@ -76,6 +76,23 @@ struct BattleService
     // A leader, or a player who commands for an enemy of the soldier who strikes: they go down, and don't die of it (BattleHeads.inl)
     [[nodiscard]] static bool OnlyGoesDown(Actor* apWho, Actor* apHitter) noexcept;
     static void WentDown(Actor* apWho) noexcept;
+    static void WasAttacked(const Actor* apBy) noexcept; // somebody hit this player, or goes for them
+    static void HitByPlayer(const Actor* apBy, bool aKills) noexcept; // another player struck this one: the server decides about an arrest
+    // A leader who lost their city (BattleHeads.inl): down to their last 15% they give up. What of a blow gets through to them
+    [[nodiscard]] static float LeaderHolds(Actor* apWho, float aHealth, float aDamage) noexcept;
+    [[nodiscard]] static bool HasGivenUp(uint32_t aFormId) noexcept;
+    // How a soldier is, by his rank and for himself. Empty: nobody in particular
+    [[nodiscard]] std::string NatureOf(const Actor* apSoldier) const noexcept;
+    static void ClearFleeing() noexcept;
+    static void SetFleeing(uint32_t aFormId, uint8_t aSide) noexcept;
+    [[nodiscard]] bool IsFriendSoldier(const Actor* apSoldier) const noexcept;
+    // One of the war's soldiers or of somebody's platoon: he is never set down anywhere, he walks (1/1/2027)
+    [[nodiscard]] bool IsASoldier(uint32_t aFormId) const noexcept;
+    // In a battle that is on: 2 a soldier who should be fighting, 1 one who keeps to what they were told (a row, hiding, given up), 0 neither
+    [[nodiscard]] uint8_t FightDuty(uint32_t aFormId) const noexcept;
+    [[nodiscard]] bool MayBeHeld(uint32_t aFormId) const noexcept;  // nobody of a player's and nobody on an errand of the battle
+    [[nodiscard]] bool HoldsGround(uint32_t aFormId) const noexcept; // of the side whose city is fought over
+    [[nodiscard]] bool IsManOf(uint32_t aFormId, const Actor* apPlayer) const noexcept; // one of that player's platoon
     [[nodiscard]] bool IsFoeSoldier(const Actor* apSoldier) const noexcept;
     [[nodiscard]] static bool IsHead(const Actor* apWho) noexcept;
     static void SetSought(bool aIsSought) noexcept; // this player commands for somebody
@@ -83,6 +100,8 @@ struct BattleService
     // A blow of this player that wasn't meant for this one: in a fight with others, or a kick in passing. It has no consequences then
     [[nodiscard]] bool TakesAsStray(uint32_t aFormId, bool aIsBareHanded) noexcept;
     [[nodiscard]] bool IsSoldier(Actor* apActor) noexcept;
+    // "the Legion", empty for a soldier of no side
+    [[nodiscard]] std::string WhoseSoldier(Actor* apActor) noexcept;
     // Who around here belongs on the compass: players, soldiers who are after this player, and the men they lead
     [[nodiscard]] std::vector<CompassService::Mark> ListForCompass() noexcept;
     // Those too who gave up
@@ -130,6 +149,30 @@ struct BattleService
     };
     [[nodiscard]] std::vector<TowerLabel> TowerLabels() const noexcept;
 
+    // For the watcher (NpcWatchService), all of it in BattleWatch.inl
+    struct Duty
+    {
+        bool IsOurs{};   // a soldier of the war, or somebody's man
+        bool IsParty{};  // a player leads him
+        bool IsCalm{};   // told to start nothing: weapons away, lying in wait, a captive, given up
+        bool IsPlaced{}; // stands or is moved just as it's meant to be: in a row, up a ladder, at work, on a horse
+        bool IsInBattle{};
+        bool HasGoal{};  // on the way To
+        bool HasPost{};  // keeps watch at Post
+        NiPoint3 To{}, Post{};
+        std::string Where; // the name of where he's going, empty when it has none
+    };
+    [[nodiscard]] Duty DutyOf(Actor* apActor) noexcept;
+    // What he is doing and who told him to, for whoever answers in his name. Empty: nothing of the war
+    [[nodiscard]] std::string DoingOf(Actor* apActor) noexcept;
+    // Of the same side or an ally of it, and nobody told one of them to go for the other
+    [[nodiscard]] bool AreComrades(const Actor* apOne, const Actor* apOther) noexcept;
+    bool GetsOn(Actor* apActor) noexcept;  // stuck: on by another way, see GoRound
+    bool GoesOn(Actor* apActor) noexcept;  // what he was told last, said again
+    bool GoesBack(Actor* apActor) noexcept; // lets whoever he's after go, and back to his post
+    // The name of a commander who has something to say to this player, in large letters. acLine: under it, when he can't say it himself
+    void ShowRival(const std::string& acName, const std::string& acLine) noexcept;
+
   protected:
     void OnUpdate(const UpdateEvent&) noexcept;
     void OnBattle(const NotifyBattle& acMessage) noexcept;
@@ -170,6 +213,9 @@ struct BattleService
         bool Halts{};                   // their commander was told to wait where he is
         std::map<uint32_t, NiPoint3> Rows; // and how: everybody's place, by their number on the server
         float Turn{};                   // the way they look then
+        uint32_t Lurks{};               // the one of them who crouches there, by his number on the server
+        bool Runs{};                    // scouts and couriers
+        uint8_t To{0xFF};               // the place at the end of the road
     };
     struct Volunteer // one of the people who fights, and how they were before that
     {
@@ -182,6 +228,8 @@ struct BattleService
         float LastX{}, LastY{};
         Clock::time_point MovedAt{}, ArrivedAt{}, NextHunt{};
         uint32_t Stuck{};
+        float HopX{}, HopY{}; // where the first of their jumps off a spot was, and how many since (GoRound)
+        uint32_t Hops{};
         float FightX{}, FightY{}; // where they were when they last got anywhere in a fight
         Clock::time_point FightAt{}, CalmUntil{};
         float Temper{}; // how aggressive they were before they gave somebody up
@@ -204,6 +252,12 @@ struct BattleService
         double WayWas{-1.}, Behind{}; // so far behind his place in the column
         bool CatchesUp{};
         double RunsTo{-1.}; // the mark he was sent to
+        float AroundX{}, AroundY{}; // stuck with somebody looking: he goes by here first
+        Clock::time_point AroundUntil{};
+        float RoundX{}, RoundY{}; // where that was last, and how often there (GoRound)
+        uint32_t Rounds{};
+        uint32_t Held{};          // tries in a row that didn't move them at all
+        float StuckX{}, StuckY{}; // where they were counted as standing last
         float RowX{}, RowY{};       // the place in the formation he was sent to last
         Clock::time_point NextRow{};
         int32_t Watch{-1}; // keeps watch at an outpost: four times its number and which of the four he is. From kGuards on at a place itself
@@ -374,9 +428,28 @@ struct BattleService
     // Whoever got up again, and the creatures somebody called, fight for that one, whatever they were before
     void UpdateConjured() noexcept;
     void NameCommanders() noexcept;
+    // Every soldier by his name, and now and then a word from one of this player's own (SoldierNames)
+    void NameSoldiers() noexcept;
+    struct Soul
+    {
+        uint8_t Rank{};
+        uint32_t No{};
+        uint8_t Side{};
+    };
+    std::map<uint32_t, Soul> m_souls; // by form id
+    // The game's own soldiers and guards, who the server has no number for
+    void NamePlainSoldiers(std::map<uint32_t, Soul>& aSouls) noexcept;
+    std::map<uint64_t, uint32_t> m_plainNumbers;
+    // A way round what somebody is stuck against
+    bool GoRound(Actor* apActor, Fighter& aFighter, const NiPoint3& acToward, Clock::time_point aNow) noexcept;
+    std::map<uint32_t, Clock::time_point> m_greeted;
+    Clock::time_point m_nextNames{}, m_nextGreet{};
     // Men at a checkpoint call to a player of their enemies, and go for him when they have found him out
     void UpdateChecks() noexcept;
     void UpdateHeads() noexcept;
+    void RunsHome(Actor* apLeader, uint8_t aSide) noexcept; // tough, loud, and on their knees in the end
+    static void Yields(uint32_t aFormId, uint8_t aSide) noexcept; // down they go, and the server hears of it
+    void LeaderSays(Actor* apLeader, uint8_t aSide, size_t aLine) noexcept; // LeaderWords: 0 to 2 the lost city, 3 and 4 giving up
     [[nodiscard]] std::optional<uint32_t> ServerIdOf(uint32_t aFormId) const noexcept;
     Clock::time_point m_nextHeads{};
     [[nodiscard]] Actor* BodyOf(uint32_t aServerId) const noexcept;
@@ -413,6 +486,7 @@ struct BattleService
     std::set<std::pair<uint32_t, uint32_t>> m_called; // that one, and who goes
     void UpdateHelp(std::chrono::steady_clock::time_point aNow) noexcept;
     [[nodiscard]] uint8_t SideOfAny(Actor* apActor) noexcept;
+    [[nodiscard]] bool IsOwnPeople(Actor* apActor) noexcept; // townsfolk and guards of the player's own side
     // Whom the soldiers go for among the players, see BattleNeutral.inl
     struct Blows
     {
@@ -435,6 +509,16 @@ struct BattleService
     [[nodiscard]] bool IsFoeOf(const Actor* apSoldier, const Actor* apPlayer) const noexcept;
     [[nodiscard]] bool ServesEnemyOf(uint8_t aSide, const Actor* apPlayer) const noexcept;
     void CountBlow(Actor* apHit) noexcept;
+    // Enemy commanders who know this player, see BattleRivals.inl
+    void UpdateRivals(std::chrono::steady_clock::time_point aNow) noexcept;
+    void DrawRival(float aWidth, float aHeight) const noexcept; // under m_drawLock
+    std::map<uint32_t, std::chrono::steady_clock::time_point> m_rivalBlows; // whom this player struck last, by form id
+    std::chrono::steady_clock::time_point m_nextRivals{};
+    struct RivalBanner
+    {
+        std::string Name, Line;
+        std::chrono::steady_clock::time_point From{}, Until{};
+    } m_rivalBanner; // under m_drawLock
     void UpdateNeutral(std::chrono::steady_clock::time_point aNow) noexcept;
     struct Soldier
     {
@@ -506,8 +590,10 @@ struct BattleService
     {
         NiPoint3 At{};
         float Turn{};
+        bool Crouches{};
     };
     std::map<uint32_t, RowPlace> m_inRows; // whose army waits in a formation, and his place there
+    std::set<uint32_t> m_crouching;        // those who were told to, by form
     bool StandInRow(Actor* apActor, Fighter& aFighter, std::chrono::steady_clock::time_point aNow) noexcept;
     size_t m_bodies{}; // of soldiers around here, whichever game ran them
     std::map<uint32_t, Fighter> m_fighters; // those this game runs
@@ -576,6 +662,7 @@ struct BattleService
     bool m_isShutIn{};
     Clock::time_point m_nextCommand{}, m_nextWord{}, m_noDrill{}, m_nextSteps{};
     // Aloud, with a voice of their people, for whoever stands close enough. False: nothing to hear
+    bool YellOrder(Actor* apWho, const std::string& acOrder, bool aIsLate, Clock::time_point aNow) noexcept;
     bool CallOut(Actor* apWho, uint8_t aSide, WarWords::Word aWord, const std::string& acMore = "") noexcept;
     // One of his people says yes to it a moment later
     void UpdateAnswers(Clock::time_point aNow) noexcept;
@@ -656,6 +743,12 @@ struct BattleService
         Clock::time_point SentAt{}, NextFoe{}, FoughtAt{}, ShunsUntil{};
         uint32_t Shuns{}; // nobody could get to that one
         bool IsAway{};    // the weapon
+        std::vector<NiPoint3> Back{}; // stuck: the way he walks instead, over the nearest road
+        size_t BackAt{};
+        uint32_t Blocked{};           // how often he got stuck since he was last where he belongs
+        NiPoint3 TriedAt{};           // where he stood at the last try to get him going
+        uint32_t Still{};             // and how often he hasn't taken a step since
+        Clock::time_point BackSince{};
     };
     std::map<std::string, Platoon> m_platoons;
     std::map<uint32_t, std::string> m_party; // whose man somebody around here is
@@ -672,6 +765,7 @@ struct BattleService
     bool m_isWheelDown{}, m_closesWheel{};
     Clock::time_point m_wheelDownAt{}, m_nextInfo{};
     [[nodiscard]] Platoon* MyPlatoon() noexcept;
+    [[nodiscard]] const SquadStep* StepOf(uint32_t aFormId) const noexcept; // what his group was told, nullptr: to follow
     void ForgetSquads() noexcept;
     void UpdateRanks(const std::set<uint32_t>& acOwn) noexcept;
     Marching* MarchingOf(const Actor* apActor) noexcept;
@@ -720,6 +814,9 @@ struct BattleService
     void OnShadows(const NotifyShadows& acMessage) noexcept;
     void LetShadowGo(Actor* apActor, const ShadowDoes& acDoes) noexcept;
     void UpdateShadows(Clock::time_point aNow) noexcept;
+    // Scouts and couriers that this game runs never walk
+    void UpdateRunners(Clock::time_point aNow) noexcept;
+    Clock::time_point m_nextRunners{};
     // Outposts, and soldiers who repair (BattleOutposts.inl)
     struct Tower
     {
@@ -729,6 +826,10 @@ struct BattleService
         };
         NotifyOutposts::Post Is;
         std::array<Piece, 7> Wood{};
+        bool IsSiege{}; // a ladder up the wall inside a locked gate (BattleSiege.inl), the server knows nothing of it
+        const CityGate* pGate{};
+        uint8_t Misses{};              // of a siege ladder: how many in a row didn't get to it
+        Clock::time_point NoUseUntil{}; // and then nobody is sent there
     };
     struct Climber
     {
@@ -741,10 +842,14 @@ struct BattleService
         };
         uint32_t Tower{}, Number{};
         Step Is{kGoes};
+        bool IsSiege{};
+        uint8_t Spot{}; // which of those up there
+        Clock::time_point NextShot{};
         float Up{}, Off{}, Turn{};
         bool HasTurned{};
         NiPoint3 From{};
         Clock::time_point Next{}, Since{};
+        int8_t Sees{-1}; // up a siege ladder: whether a besieger could be seen at the last look
     };
     struct Worker
     {
@@ -758,6 +863,20 @@ struct BattleService
         Clock::time_point At{}, Next{};
     };
     std::map<uint32_t, Tower> m_towers;
+    // Behind a locked gate: who stands where in the rows, who shoots, and the ladders (BattleGates.cpp, BattleSiege.inl)
+    std::map<uint32_t, int> m_rowPlaces;
+    const CityGate* m_pRowsAt{};
+    Clock::time_point m_nextRows{}, m_nextSiege{};
+    std::set<uint32_t> m_bowmen;
+    std::map<uint32_t, Clock::time_point> m_noClimb;
+    void RankRows(const CityGate& acGate, uint16_t aFirst, uint8_t aCount, Clock::time_point aNow) noexcept;
+    [[nodiscard]] float GroundBehind(const CityGate& acGate, float aX, float aY) const noexcept;
+    [[nodiscard]] bool IsUnderLadder(const NiPoint3& acAt) const noexcept;
+    Actor* BesiegerFor(Actor* apActor, const CityGate& acGate) noexcept;
+    void UpdateSiege(Clock::time_point aNow) noexcept;
+    bool RetreatsIn(Actor* apActor, Fighter& aFighter, Clock::time_point aNow) noexcept; // BattleGarrison.inl
+    std::map<uint32_t, Clock::time_point> m_retreating{}; // on the way in at the garrison bell: when they are sent again
+    std::map<uint32_t, uint8_t> m_garrisoned{};           // in the rows behind a gate of that place
     std::map<uint32_t, Climber> m_climbers;           // by form id
     std::map<uint32_t, Worker> m_workers;
     std::map<uint32_t, NotifyOutposts::Job> m_jobs;   // by server id

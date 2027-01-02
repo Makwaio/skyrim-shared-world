@@ -112,6 +112,7 @@ void BattleService::CountBlow(Actor* apHit) noexcept
     if (m_world.ctx().at<NpcTalkService>().IsFistfight(apHit->formID))
         return; // the two agreed on it
     const auto cNow = Clock::now();
+    m_rivalBlows[apHit->formID] = cNow;
     bool isMeant = false;
     const auto cParty = m_party.find(apHit->formID);
     const bool cIsWithUs = cSide == m_world.ctx().at<TerritoryService>().GetSworn() || (cParty != m_party.end() && cParty->second == SaidName(pMe));

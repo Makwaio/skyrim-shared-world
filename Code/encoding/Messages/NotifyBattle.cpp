@@ -87,6 +87,8 @@ void NotifyBattle::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const no
         for (const uint32_t cMember : army.Members)
             Serialization::WriteVarInt(aWriter, cMember);
         Serialization::WriteBool(aWriter, army.Halts);
+        Serialization::WriteBool(aWriter, army.Runs);
+        Serialization::WriteVarInt(aWriter, army.Lurks);
         Serialization::WriteVarInt(aWriter, army.Via.size());
         for (const uint8_t cPlace : army.Via)
             Serialization::WriteVarInt(aWriter, cPlace);
@@ -133,6 +135,12 @@ void NotifyBattle::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const no
     {
         Serialization::WriteVarInt(aWriter, titled.Id);
         Serialization::WriteString(aWriter, titled.Name);
+    }
+    Serialization::WriteVarInt(aWriter, Soldiers.size());
+    for (const Numbered& soldier : Soldiers)
+    {
+        Serialization::WriteVarInt(aWriter, soldier.Id);
+        Serialization::WriteVarInt(aWriter, soldier.No);
     }
     WriteBytes(aWriter, Owners);
     Serialization::WriteVarInt(aWriter, Contested);
@@ -298,6 +306,8 @@ void NotifyBattle::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexce
         for (uint64_t member = 0; member < cMembers && member < kMost; ++member)
             army.Members.push_back(ReadNumber(aReader));
         army.Halts = Serialization::ReadBool(aReader);
+        army.Runs = Serialization::ReadBool(aReader);
+        army.Lurks = ReadNumber(aReader);
         const uint64_t cVia = ReadCount(aReader);
         for (uint64_t place = 0; place < cVia && place < kMost; ++place)
             army.Via.push_back(ReadByte(aReader));
@@ -363,6 +373,15 @@ void NotifyBattle::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexce
         titled.Id = ReadNumber(aReader);
         titled.Name = Serialization::ReadString(aReader);
         Titles.push_back(titled);
+    }
+    count = ReadCount(aReader);
+    Soldiers.clear();
+    for (uint64_t i = 0; i < count && i < kMost; ++i)
+    {
+        Numbered soldier;
+        soldier.Id = ReadNumber(aReader);
+        soldier.No = ReadNumber(aReader);
+        Soldiers.push_back(soldier);
     }
     ReadBytes(aReader, Owners);
     Contested = Serialization::ReadVarInt(aReader) & 0xFFFF;

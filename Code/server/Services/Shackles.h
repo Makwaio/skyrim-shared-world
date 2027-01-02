@@ -66,6 +66,12 @@ struct Shackles
     // Everybody gets off, and stays there or follows whoever still has the rope
     void Empty(uint32_t aCart) noexcept;
     bool Lend(uint32_t aWho, bool aIsLent) noexcept;
+    // The time they're kept starts anew: they are on their way somewhere, nobody works a rope loose on a carriage that's still coming
+    void Keep(uint32_t aWho) noexcept
+    {
+        if (Bond* pBond = Get(aWho))
+            pBond->Since = 0.;
+    }
     // Whoever takes over, by a purchase for example
     bool Pass(uint32_t aWho, uint32_t aBy, uint8_t aSide) noexcept;
     void Gone(uint32_t aWho) noexcept; // dead, or left the game. A holder who is gone lets go of the rope, the hands stay bound

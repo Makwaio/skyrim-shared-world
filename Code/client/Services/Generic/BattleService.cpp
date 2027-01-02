@@ -6,6 +6,7 @@
 #include <Services/CharacterService.h>
 #include <Services/ImguiService.h>
 #include <Services/HandsService.h>
+#include <Services/NpcMovesService.h>
 #include <Services/NpcTalkService.h>
 #include <Services/TakedownService.h>
 #include <Services/OverlayService.h>
@@ -37,6 +38,9 @@
 #include <Structs/BattleRoad.h>
 #include <Structs/BattleLeader.h>
 #include <Structs/BattleSide.h>
+#include <Structs/SoldierNames.h>
+#include <Structs/WarRanks.h>
+#include <Structs/LeaderWords.h>
 #include <Structs/GridCellCoords.h>
 #include <Structs/WarBalance.h>
 
@@ -62,6 +66,7 @@
 #include <World.h>
 #include <DInputHook.hpp>
 #include <Services/SquadWords.h>
+#include <Structs/WorldWays.h>
 #include <Services/VoiceService.h>
 
 #include <imgui.h>
@@ -112,6 +117,9 @@ constexpr auto kLooksAround = 5s;
 constexpr auto kStands = 12s; // not a step in this time: stuck
 constexpr auto kHangs = 2s;   // no step of ours in this time: the game hung
 constexpr float kAStep = 80.f;
+constexpr float kGotOn = 600.f; // this far on from where they stood last, and they count as standing for the first time again
+constexpr float kGotAway = 250.f; // on the way: closer to it than this, and walking about is not getting anywhere
+constexpr float kHighHop = 230.f; // how high the jumps go that follow four that didn't help
 constexpr float kSeesFoe = 7000.f;    // so far those who wait see an enemy
 constexpr float kKeepsWatch = 9000.f; // and so far who does nothing else
 constexpr size_t kWatchSpots = 24;    // the markers from there on are theirs, outside of battles nobody needs them
@@ -766,6 +774,12 @@ void BattleService::OnDisconnected(const DisconnectedEvent&) noexcept
         TakeTower(tower);
     m_towers.clear();
     m_climbers.clear();
+    m_rowPlaces.clear();
+    m_retreating.clear();
+    m_garrisoned.clear();
+    m_pRowsAt = nullptr;
+    m_bowmen.clear();
+    m_noClimb.clear();
     m_workers.clear();
     m_jobs.clear();
     m_runners.clear();
@@ -854,6 +868,7 @@ void BattleService::OnUpdate(const UpdateEvent&) noexcept
     UpdateWheel(cNow);
     UpdateOutposts(cNow); // every picture: somebody may be on a ladder
     UpdateShadows(cNow);
+    UpdateRunners(cNow);
     if (cNow < m_nextStep)
         return;
     m_nextStep = cNow + kStep;
@@ -865,10 +880,12 @@ void BattleService::OnUpdate(const UpdateEvent&) noexcept
     UpdateTownGuards();
     UpdateConjured();
     NameCommanders();
+    NameSoldiers();
     UpdateChecks();
     UpdateHeads();
     UpdateHelp(cNow);
     UpdateNeutral(cNow);
+    UpdateRivals(cNow);
     UpdateAnswers(cNow);
     UpdateMoves(cNow);
     UpdateCaptains(cNow);
@@ -1442,16 +1459,225 @@ uint8_t BattleService::MindOf(Role aRole) const noexcept
     return (aRole == Role::kDefender) != m_battle.AreWeAttacking ? m_battle.DefendersMind : m_battle.AttackersMind;
 }
 
+// A name of our own over somebody's head. A soldier from a levelled body can have the plain "Stormcloak Soldier" written on them already
+// (LeveledNpcSystem does that so both games read the same): that one is written over, or they'd never get a name (failed test of 1/1)
+static void PutName(Actor* apActor, const std::string& acName) noexcept
+{
+    auto* pText = Cast<ExtraTextDisplayData>(apActor->extraData.GetByType(ExtraDataType::TextDisplayData));
+    if (!pText)
+    {
+        apActor->extraData.Add(ExtraDataType::TextDisplayData, ExtraTextDisplayData::Create(acName.c_str()));
+        return;
+    }
+    pText->DisplayName.Set(acName.c_str());
+    pText->usCustomNameLength = static_cast<uint16_t>(acName.size());
+    pText->pDisplayNameText = nullptr;
+    pText->pOwnerQuest = nullptr;
+    pText->iOwnerInstance = -2;
+}
+
+static std::string NameOnThem(Actor* apActor) noexcept
+{
+    const auto* pText = Cast<ExtraTextDisplayData>(apActor->extraData.GetByType(ExtraDataType::TextDisplayData));
+    const char* cpName = pText && pText->usCustomNameLength > 0 ? pText->DisplayName.AsAscii() : nullptr;
+    return cpName ? cpName : "";
+}
+
 // Everybody sees the same man: his body comes from the list of his side, his name from the server
 void BattleService::NameCommanders() noexcept
 {
     for (const NotifyBattle::Titled& titled : m_battle.Titles)
     {
         Actor* pActor = titled.Name.empty() ? nullptr : BodyOf(titled.Id);
-        if (!pActor || pActor->IsDead() || !pActor->GetNiNode() || pActor->extraData.Contains(ExtraDataType::TextDisplayData))
+        if (!pActor || pActor->IsDead() || !pActor->GetNiNode() || NameOnThem(pActor) == titled.Name.c_str())
             continue;
-        pActor->extraData.Add(ExtraDataType::TextDisplayData, ExtraTextDisplayData::Create(titled.Name.c_str()));
+        PutName(pActor, titled.Name.c_str());
         spdlog::info("Battle: {:X} is {}", pActor->formID, titled.Name.c_str());
+    }
+}
+
+std::string BattleService::NatureOf(const Actor* apSoldier) const noexcept
+{
+    const auto it = apSoldier ? m_souls.find(apSoldier->formID) : m_souls.end();
+    if (it == m_souls.end())
+        return {};
+    const char* cpRace = apSoldier->race ? apSoldier->race->value.AsAscii() : nullptr;
+    return SoldierNames::Nature(it->second.Side, cpRace ? cpRace : "", static_cast<SoldierNames::Rank>(it->second.Rank), it->second.No);
+}
+
+// 1/1/2027: "every soldier gets a unique name that fits their faction, plus a bit of personality by rank". Names and words only:
+// nothing of this touches how anybody fights
+void BattleService::NameSoldiers() noexcept
+{
+    const auto cNow = Clock::now();
+    if (cNow < m_nextNames)
+        return;
+    m_nextNames = cNow + 1s;
+    const uint32_t cOurs = FormOf(kRaiders) - kRaiders; // of TogetherBattles
+    PlayerCharacter* pPlayer = PlayerCharacter::Get();
+    std::map<uint32_t, Soul> souls;
+    for (const NotifyBattle::Numbered& soldier : m_battle.Soldiers)
+    {
+        Actor* pActor = BodyOf(soldier.Id);
+        if (!pActor || pActor->IsDead() || !pActor->GetNiNode() || !pActor->baseForm)
+            continue;
+        const uint32_t cBase = pActor->baseForm->formID;
+        const auto cWho = cOurs && cBase >> 24 == cOurs >> 24 ? BattleSide::WhoIs(cBase & 0xFFFFFF) : std::nullopt;
+        if (!cWho || cWho->Is >= BattleSide::kRuler || cWho->Side >= SoldierNames::kSides)
+            continue;
+        const uint8_t cKind = static_cast<uint8_t>(cWho->Kind & ~BattleSide::kBetter);
+        const bool cIsCaptain = cKind == BattleSide::kCaptain, cIsElite = cKind == BattleSide::kElite || cKind == BattleSide::kEliteBow;
+        const bool cIsBetter = (cWho->Kind & BattleSide::kBetter) != 0;
+        const auto cRank = cIsCaptain ? SoldierNames::kCaptain : cIsElite ? SoldierNames::kVeteran : cIsBetter ? SoldierNames::kSoldier : SoldierNames::kRecruit;
+        souls[pActor->formID] = {static_cast<uint8_t>(cRank), soldier.No, static_cast<uint8_t>(cWho->Side)};
+        // Ours has the rank after a comma. "Traveller" is somebody who isn't to be known
+        if (const std::string cOn = NameOnThem(pActor); cOn != "Traveller" && cOn.find(", ") == std::string::npos)
+        {
+            const auto cTitle = cIsCaptain ? WarRanks::kCommander : cIsElite ? WarRanks::kElite : cIsBetter ? WarRanks::kSoldier : WarRanks::kRecruit;
+            const auto* pNpc = Cast<TESNPC>(pActor->baseForm);
+            const bool cIsWoman = pNpc && pNpc->actorData.actorBaseFlags & 1;
+            // by the race of the body, and by the side for a race there are no names for
+            const char* cpRace = pActor->race ? pActor->race->value.AsAscii() : nullptr;
+            std::string name = SoldierNames::OfRace(cpRace ? cpRace : "", cWho->Side, cIsWoman, soldier.No);
+            if (name.empty())
+                name = SoldierNames::Of(cWho->Side, cIsWoman, soldier.No);
+            const std::string cName = name + ", " + WarRanks::Of(cWho->Side, cTitle);
+            PutName(pActor, cName);
+        }
+        // A word to their commander who stands with them, outside a fight: one at a time, and each of them seldom
+        if (cNow >= m_nextGreet && pPlayer && !pPlayer->IsInCombat() && !pActor->IsInCombat() && Flat(pActor->position, pPlayer->position) < 220.f && IsFriendSoldier(pActor))
+        {
+            auto& last = m_greeted[pActor->formID];
+            if (cNow - last > 600s && m_world.ctx().at<NpcTalkService>().CallOut(pActor, SoldierNames::Greet(cWho->Side, cRank, soldier.No + static_cast<uint32_t>(cNow.time_since_epoch() / 600s)), ""))
+            {
+                last = cNow;
+                m_nextGreet = cNow + 45s;
+            }
+        }
+    }
+    NamePlainSoldiers(souls);
+    // Who was here a moment ago and lies there now: the others saw it
+    for (const auto& [formId, _] : m_souls)
+    {
+        Actor* pActor = souls.count(formId) ? nullptr : Cast<Actor>(TESForm::GetById(formId));
+        if (pActor && pActor->IsDead())
+            m_world.ctx().at<NpcTalkService>().NotedFell(pActor);
+    }
+    m_souls = std::move(souls);
+    if (m_greeted.size() > 500)
+        std::erase_if(m_greeted, [&](const auto& acOne) { return cNow - acOne.second > 600s; });
+}
+
+// The plain names of the game's own soldiers and guards, and the side and the rank that go with them
+static bool IsPlainSoldier(std::string_view aName, uint8_t& aSide, SoldierNames::Rank& aRank) noexcept
+{
+    const auto cEnds = [&](std::string_view aEnd) { return aName.size() >= aEnd.size() && aName.substr(aName.size() - aEnd.size()) == aEnd; };
+    aRank = SoldierNames::kSoldier;
+    if (aName == "Guard" || cEnds(" Guard"))
+    {
+        aSide = aName.substr(0, 8) == "Whiterun" ? 3 : aName.substr(0, 8) == "Windhelm" || aName.substr(0, 10) == "Stormcloak" ? 2 : 0;
+        return true;
+    }
+    for (const auto& [cArmy, side] : {std::pair<std::string_view, uint8_t>{"Imperial ", 0}, {"Stormcloak ", 2}})
+    {
+        if (aName.substr(0, cArmy.size()) != cArmy)
+            continue;
+        aSide = side;
+        const std::string_view cIs = aName.substr(cArmy.size());
+        if (cIs == "Captain" || cIs == "Commander" || cIs == "Legate" || cIs == "Officer")
+            aRank = SoldierNames::kVeteran;
+        else if (cIs != "Soldier" && cIs != "Archer" && cIs != "Scout" && cIs != "Legionnaire" && cIs != "Quartermaster")
+            return false;
+        return true;
+    }
+    return false;
+}
+
+// The game's own soldiers and guards (roaming groups, the extra ones by a fight, those who were always there): their bodies aren't of
+// TogetherBattles, so the server has no number for them (failed test of 1/1: "Stormcloak Soldier" stayed). The number comes from what is the
+// same in every game: their reference, or for one made on the spot their number on the server. From the top: the server counts from nought
+void BattleService::NamePlainSoldiers(std::map<uint32_t, Soul>& aSouls) noexcept
+{
+    if (!m_transport.IsOnline())
+        return;
+    const uint32_t cOurs = FormOf(kRaiders) - kRaiders;
+    std::map<uint32_t, uint32_t> onServer; // form to the number of the body there
+    for (const auto entity : m_world.view<FormIdComponent, LocalComponent>())
+        onServer[m_world.get<FormIdComponent>(entity).Id] = m_world.get<LocalComponent>(entity).Id;
+    for (const auto entity : m_world.view<FormIdComponent, RemoteComponent>())
+        onServer[m_world.get<FormIdComponent>(entity).Id] = m_world.get<RemoteComponent>(entity).Id;
+
+    struct Plain
+    {
+        uint64_t Key{};
+        Actor* pActor{};
+        std::string On; // what they're called now, without a name of their own
+        uint8_t Side{};
+        SoldierNames::Rank Rank{};
+    };
+    std::vector<Plain> plain;
+    ForEachNear([&](Actor* apActor) {
+        const auto* pExtension = apActor->GetExtension();
+        if (apActor->IsDead() || aSouls.count(apActor->formID) || !apActor->GetNiNode() || !apActor->baseForm || (pExtension && pExtension->IsPlayer()))
+            return;
+        if (cOurs && apActor->baseForm->formID >> 24 == cOurs >> 24)
+            return; // ours: the server numbers those
+        const auto* pNpc = Cast<TESNPC>(apActor->baseForm);
+        std::string on = NameOnThem(apActor);
+        if (on.empty() && pNpc)
+            if (const char* cpName = pNpc->fullName.value.AsAscii())
+                on = cpName;
+        if (const auto cAt = on.rfind(", "); cAt != std::string::npos)
+            on = on.substr(cAt + 2); // has a name already, what they were called stands after it
+        Plain one{0, apActor, on};
+        if (!IsPlainSoldier(one.On, one.Side, one.Rank))
+            return;
+        if (apActor->IsTemporary())
+        {
+            const auto it = onServer.find(apActor->formID);
+            if (it == onServer.end())
+                return; // not on the server yet, in a moment
+            one.Key = (uint64_t{1} << 32) | it->second;
+        }
+        else
+            one.Key = apActor->formID;
+        plain.push_back(std::move(one));
+    });
+    std::sort(plain.begin(), plain.end(), [](const Plain& acLeft, const Plain& acRight) { return acLeft.Key < acRight.Key; });
+
+    // No two who are here get the same number, and so the same name
+    constexpr uint32_t kHalf = SoldierNames::kMost / 2;
+    std::set<uint32_t> taken;
+    for (const auto& [_, soul] : aSouls)
+        taken.insert(soul.No % SoldierNames::kMost);
+    for (const Plain& one : plain)
+        if (const auto it = m_plainNumbers.find(one.Key); it != m_plainNumbers.end())
+            taken.insert(it->second);
+    if (m_plainNumbers.size() > 4000)
+        m_plainNumbers.clear(); // names they carry stay on them
+    for (const Plain& one : plain)
+    {
+        auto it = m_plainNumbers.find(one.Key);
+        if (it == m_plainNumbers.end())
+        {
+            uint32_t slot = Mixed(static_cast<uint32_t>(one.Key) ^ static_cast<uint32_t>(one.Key >> 32) * 0x9E3779B9u) % kHalf;
+            for (uint32_t i = 0; i < kHalf && taken.count(SoldierNames::kMost - 1 - slot); ++i)
+                slot = (slot + 1) % kHalf;
+            it = m_plainNumbers.emplace(one.Key, SoldierNames::kMost - 1 - slot).first;
+            taken.insert(it->second);
+        }
+        aSouls[one.pActor->formID] = {static_cast<uint8_t>(one.Rank), it->second};
+        const std::string cOn = NameOnThem(one.pActor);
+        if (cOn.find(", ") != std::string::npos)
+            continue;
+        const auto* pNpc = Cast<TESNPC>(one.pActor->baseForm);
+        const bool cIsWoman = pNpc && pNpc->actorData.actorBaseFlags & 1;
+        const char* cpRace = one.pActor->race ? one.pActor->race->value.AsAscii() : nullptr;
+        std::string name = SoldierNames::OfRace(cpRace ? cpRace : "", one.Side, cIsWoman, it->second);
+        if (name.empty())
+            name = SoldierNames::Of(one.Side, cIsWoman, it->second);
+        PutName(one.pActor, name + ", " + one.On);
+        spdlog::info("Battle: {:X} is {}, {}", one.pActor->formID, name.c_str(), one.On.c_str());
     }
 }
 
@@ -1534,8 +1760,15 @@ void BattleService::UpdateChecks() noexcept
     if (!m_transport.IsOnline() || !PlayerCharacter::Get() || !PlayerCharacter::Get()->parentCell)
         return;
     bool amSought = false;
+    ClearFleeing();
     for (const NotifyBattle::Hunted& hunted : m_battle.Hunts)
     {
+        if ((hunted.Side & 0xF0) == NotifyBattle::Hunted::kFlees)
+        {
+            if (const Actor* pWho = BodyOf(hunted.Who))
+                SetFleeing(pWho->formID, static_cast<uint8_t>(hunted.Side & 0x0F));
+            continue;
+        }
         if ((hunted.Side & NotifyBattle::Hunted::kGuest) == NotifyBattle::Hunted::kGuest)
         {
             if (const Actor* pWho = BodyOf(hunted.Who))
@@ -2869,7 +3102,7 @@ void BattleService::UpdateFighters(Clock::time_point aNow) noexcept
         {
             const auto it = column.pRoad && column.Halts ? column.Rows.find(number) : column.Rows.end();
             if (it != column.Rows.end())
-                m_inRows[formId] = {it->second, column.Turn};
+                m_inRows[formId] = {it->second, column.Turn, column.Lurks == number};
         }
         for (size_t column = NotifyBattle::Army::kPatrol; column < std::size(m_columns); ++column)
         {
@@ -3155,6 +3388,31 @@ void BattleService::UpdateFighters(Clock::time_point aNow) noexcept
             fighter.MovedAt = aNow;
             continue;
         }
+        // Up a ladder inside a locked gate, or on the way to it (BattleSiege.inl)
+        if (const auto cLadder = m_climbers.find(pActor->formID); cLadder != m_climbers.end() && cLadder->second.IsSiege)
+        {
+            fighter.MovedAt = aNow;
+            fighter.IsInside = false;
+            if (cLadder->second.Is == Climber::kGoes) // calm on the way there, or a fight takes them off it
+            {
+                if (aNow >= fighter.CalmUntil)
+                    fighter.Temper = std::max(1.f, pActor->GetActorValue(ActorValueInfo::kAggression));
+                fighter.CalmUntil = aNow + kStaysCalm;
+                if (pActor->GetActorValue(ActorValueInfo::kAggression) > 0.f)
+                    Soothe(pActor, 0.f);
+                if (pActor->IsInCombat())
+                    pActor->StopCombat();
+            }
+            else if (fighter.CalmUntil != Clock::time_point{}) // up there they shoot
+            {
+                Soothe(pActor, fighter.Temper);
+                fighter.CalmUntil = {};
+            }
+            continue;
+        }
+        // The garrison bell: in through the gates, and into the rows once they are shut (BattleGarrison.inl)
+        if (RetreatsIn(pActor, fighter, aNow))
+            continue;
         if (const bool cIsBusy = NpcTalkService::IsWithSteel(pActor->formID) || m_world.ctx().at<ShackleService>().IsLeading(pActor); !pActor->IsInCombat() && (cIsBusy || (pStops && ColumnOf(pActor) == pStops && !cIsAtGate(pActor))))
         {
             fighter.MovedAt = aNow;
@@ -3770,6 +4028,9 @@ void BattleService::SetColumns(const TiltedPhoques::Vector<NotifyBattle::Army>& 
         m_columns[i].Members.clear();
         m_columns[i].Halts = pRoad && it->Halts;
         m_columns[i].Rows.clear();
+        m_columns[i].Lurks = pRoad ? it->Lurks : 0;
+        m_columns[i].Runs = pRoad && it->Runs;
+        m_columns[i].To = pRoad ? it->To : uint8_t{0xFF};
         if (pRoad)
         {
             m_columns[i].Turn = static_cast<float>(it->Turn) / 1000.f;
@@ -4224,12 +4485,24 @@ bool BattleService::CatchUp(Actor* apActor, Fighter& aFighter, Column& aColumn, 
 bool BattleService::StandInRow(Actor* apActor, Fighter& aFighter, Clock::time_point aNow) noexcept
 {
     const auto it = m_inRows.find(apActor->formID);
+    const bool cCrouches = it != m_inRows.end() && it->second.Crouches && !apActor->IsInCombat();
+    // Up again when he's told to move, or it comes to a fight
+    if (!cCrouches && m_crouching.erase(apActor->formID) && Ask<bool, Actor>("Actor", "IsSneaking", false, apActor))
+    {
+        BSFixedString up("SneakStop");
+        apActor->SendAnimationEvent(&up);
+    }
     if (it == m_inRows.end() || RiderService::StaysUp(apActor))
         return false;
     aFighter.MovedAt = aNow;
     aFighter.Stuck = 0;
     if (apActor->IsInCombat())
         return true;
+    if (cCrouches && Flat(apActor->position, it->second.At) < 200.f && !Ask<bool, Actor>("Actor", "IsSneaking", false, apActor))
+    {
+        Call<Actor>("Actor", "StartSneaking", apActor);
+        m_crouching.insert(apActor->formID);
+    }
     NiPoint3 to = it->second.At;
     const float cAway = Flat(apActor->position, to);
     if (cAway < 500.f)
@@ -4250,7 +4523,8 @@ bool BattleService::StandInRow(Actor* apActor, Fighter& aFighter, Clock::time_po
     apActor->SetRotation(0.f, 0.f, std::fmod(it->second.Turn + 12.5663706f, 6.2831853f));
     const uint32_t cMix = Mixed(apActor->formID + static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::seconds>(aNow.time_since_epoch()).count() / 20));
     static constexpr const char* s_stands[] = {"attention", "look", "horizon", "attention", "arms", "attention"};
-    m_moves.push_back({apActor->formID, s_stands[cMix % std::size(s_stands)], aNow + 500ms});
+    if (!cCrouches) // no stretching and looking around while hidden
+        m_moves.push_back({apActor->formID, s_stands[cMix % std::size(s_stands)], aNow + 500ms});
     aFighter.NextIdle = aNow + std::chrono::seconds(30 + cMix / 64 % 40);
     return true;
 }
@@ -4329,7 +4603,7 @@ void BattleService::WalkRoad(Actor* apActor, Fighter& aFighter, Column& aColumn,
         aFighter.Way -= road.GetLap(); // around once more
         aFighter.Goal = static_cast<size_t>(-1);
     }
-    if (aColumn.Halts && StandInRow(apActor, aFighter, aNow))
+    if ((aColumn.Halts || m_crouching.count(apActor->formID)) && StandInRow(apActor, aFighter, aNow))
         return;
     const bool cHasNoMarks = &aColumn - m_columns >= NotifyBattle::Army::kMore;
     if (aColumn.Halts && (!cIsNew || cHasNoMarks)) // to where they were sent last, and there they wait until the word comes to go on
@@ -4354,7 +4628,10 @@ void BattleService::WalkRoad(Actor* apActor, Fighter& aFighter, Column& aColumn,
         aFighter.LastX = apActor->position.x;
         aFighter.LastY = apActor->position.y;
         aFighter.MovedAt = aNow;
-        aFighter.Stuck = off < kBesideTheRoad ? 0 : aFighter.Stuck;
+        // Only one who has really got away from where they stood: a step there and back started the count again every time (test of 2/1:
+        // one stood at the same spot, 1. time, 2. time, 1. time, and never got as far as a jump)
+        if (off < kBesideTheRoad && (cIsAtEnd || std::hypot(apActor->position.x - aFighter.StuckX, apActor->position.y - aFighter.StuckY) > kGotAway))
+            aFighter.Stuck = 0;
     }
     const bool cRides = RiderService::StaysUp(apActor);
     if (cRides && !cIsNew && aColumn.OnFoot >= 0. && aFighter.Way > aColumn.OnFoot + kLeads)
@@ -4364,11 +4641,33 @@ void BattleService::WalkRoad(Actor* apActor, Fighter& aFighter, Column& aColumn,
     }
     if (!cWaits && !cIsNew && CatchUp(apActor, aFighter, aColumn, aNow))
         return;
+    // On his way around what held him: nothing else is said to him until he's there
+    if (aNow < aFighter.AroundUntil)
+    {
+        if (std::hypot(apActor->position.x - aFighter.AroundX, apActor->position.y - aFighter.AroundY) > 120.f)
+            return;
+        aFighter.AroundUntil = {};
+        aFighter.Goal = static_cast<size_t>(-1);
+        // Still far off the road: the road's own order doesn't get them back from there (test of 1/1 21:53), so on over the walkable
+        // land, one stretch after the other, until they're beside it again
+        if (aFighter.Stuck >= 3 && off > kThere && !cRides)
+        {
+            const auto cOn = road.At(aFighter.Way + 600.);
+            NiPoint3 toward{};
+            toward.x = cOn.X, toward.y = cOn.Y, toward.z = cOn.Z;
+            aFighter.Rounds = 0; // the way over the land, not off to one side
+            if (GoRound(apActor, aFighter, toward, aNow))
+                return;
+        }
+    }
     const bool cStands = !cIsNew && aNow - aFighter.MovedAt > kStands;
     if (!cIsNew && !cStands && cStop == aFighter.Goal)
         return;
     if (cStands)
     {
+        if (std::hypot(apActor->position.x - aFighter.StuckX, apActor->position.y - aFighter.StuckY) > kGotOn)
+            aFighter.Stuck = 0;
+        aFighter.StuckX = apActor->position.x, aFighter.StuckY = apActor->position.y;
         ++aFighter.Stuck;
         spdlog::info("Battle: {:X} stands at {:.0f} {:.0f} {:.0f} on the way, {}. time", apActor->formID, apActor->position.x, apActor->position.y, apActor->position.z, aFighter.Stuck);
         if (aFighter.Stuck == 2 && !cRides) // the others get off their horse next
@@ -4385,7 +4684,20 @@ void BattleService::WalkRoad(Actor* apActor, Fighter& aFighter, Column& aColumn,
         if (aFighter.Stuck >= 3 && ToNearestPlayer(apActor->position) > cFarEnough && ToNearestPlayer(spot) > cFarEnough)
         {
             if (TESObjectCELL* pCell = CellAt(PlayerCharacter::Get()->GetWorldSpace(), spot); pCell && pCell->IsAttached())
+            {
                 apActor->MoveTo(pCell, spot);
+                spdlog::info("Battle: {:X} is set down on the road at {:.0f} {:.0f}, nobody is near", apActor->formID, spot.x, spot.y);
+            }
+        }
+        // Somebody is looking, so nobody is set down anywhere: he walks out of it (failed test of 1/1: the same man at the same spot
+        // thirty times). See GoRound
+        else if (aFighter.Stuck >= 3 && !cRides)
+        {
+            const auto cOn = road.At(aFighter.Way + 600.);
+            NiPoint3 toward{};
+            toward.x = cOn.X, toward.y = cOn.Y, toward.z = cOn.Z;
+            if (GoRound(apActor, aFighter, toward, aNow))
+                return;
         }
     }
     aFighter.MovedAt = aNow;
@@ -4410,14 +4722,120 @@ void BattleService::WalkRoad(Actor* apActor, Fighter& aFighter, Column& aColumn,
     Call<Actor>("Actor", "EvaluatePackage", apActor);
 }
 
+// Shoves a body the way a hard blow does, which walls stop
+static void ShoveBody(Actor* apActor, float aX, float aY) noexcept
+{
+    using TShove = void(bhkCharacterController*, const NiPoint3*, float);
+    POINTER_SKYRIMSE(TShove, s_shove, 78282);
+    constexpr float kLasts = 0.3f; // seconds
+    bhkCharacterController* pController = apActor->currentProcess ? apActor->currentProcess->GetCharController() : nullptr;
+    if (!pController)
+        return;
+    NiPoint3 way{}; // it starts at this speed and dies away evenly
+    way.x = 2.f * aX / kLasts;
+    way.y = 2.f * aY / kLasts;
+    s_shove.Get()(pController, &way, kLasts);
+}
+
+// Somebody whose legs go and who gets nowhere is against something the game's way-finding doesn't know of (our own walls and buildings).
+// So: a way round, another one each time at the same spot. First the way over the walkable land, then off to one side and the other of
+// where they're going, then straight back, wider each round. From the second try a shove that way as well (failed tests of 1/1: one stood
+// at the same spot for two minutes). Whoever a try didn't move at all stands where the game has no way from, a rock for one (test of
+// 1/1 21:53: ten of them, eleven tries): they jump off it, towards where they're going first, then back, then to the sides
+bool BattleService::GoRound(Actor* apActor, Fighter& aFighter, const NiPoint3& acToward, Clock::time_point aNow) noexcept
+{
+    const NiPoint3 cAt = apActor->position;
+    const float cSince = std::hypot(cAt.x - aFighter.RoundX, cAt.y - aFighter.RoundY); // moved since the last try
+    if (cSince > 400.f)
+        aFighter.Rounds = 0;
+    aFighter.Held = aFighter.Rounds && cSince < 150.f ? aFighter.Held + 1 : 0;
+    aFighter.RoundX = cAt.x, aFighter.RoundY = cAt.y;
+    const uint32_t cTry = aFighter.Rounds++;
+    Call<Actor>("Actor", "ClearKeepOffsetFromActor", apActor);
+    Call<TESObjectREFR>("ObjectReference", "MoveToNearestNavmeshLocation", apActor);
+
+    static constexpr float kOff[] = {1.75f, -1.75f, 2.5f, -2.5f, 3.14159f}; // off the straight line to where they're going
+    const float cAhead = std::atan2(acToward.x - cAt.x, acToward.y - cAt.y);
+    const float cMirror = Mixed(apActor->formID) % 2 ? 1.f : -1.f; // not all of them to the same side
+    const float cTurn = cAhead + cMirror * kOff[cTry % std::size(kOff)];
+    const float cFar = 350.f + 250.f * static_cast<float>(cTry / std::size(kOff) % 3);
+    NiPoint3 to{};
+    to.x = cAt.x + std::sin(cTurn) * cFar;
+    to.y = cAt.y + std::cos(cTurn) * cFar;
+    to.z = cAt.z;
+    if (const TESWorldSpace* pWorld = apActor->GetWorldSpace(); !cTry && pWorld && pWorld->formID == 0x3C)
+    {
+        for (const auto& point : WorldWays::Shared().Way({cAt.x, cAt.y, cAt.z}, {acToward.x, acToward.y, acToward.z}))
+        {
+            if (std::hypot(point.X - cAt.x, point.Y - cAt.y) > 300.f)
+            {
+                to.x = point.X, to.y = point.Y, to.z = point.Z;
+                break;
+            }
+        }
+    }
+    // Only out on the land, and not where they're going lies far below: that could be the edge of a cliff
+    const TESWorldSpace* pLand = apActor->GetWorldSpace();
+    const bool cHops = aFighter.Held && pLand && pLand->formID == 0x3C && acToward.z > cAt.z - 800.f;
+    // Jumps are counted for as long as they're near the place of the first one: a jump that got them a little way and no further started
+    // again with the same direction every time (test of 2/1: still on the ledge after four jumps)
+    if (std::hypot(cAt.x - aFighter.HopX, cAt.y - aFighter.HopY) > kGotOn)
+        aFighter.Hops = 0;
+    float reach = 0.f, high = 0.f;
+    if (cHops)
+    {
+        static constexpr float kAway[] = {0.f, 3.14159f, 1.5708f, -1.5708f}; // back the way they came second
+        if (!aFighter.Hops)
+            aFighter.HopX = cAt.x, aFighter.HopY = cAt.y;
+        const uint32_t cHop = aFighter.Hops++;
+        // The second time around: between those directions, farther, and over what a man can't jump
+        const bool cIsHigh = cHop / std::size(kAway) % 2 != 0;
+        const float cAim = cAhead + cMirror * (kAway[cHop % std::size(kAway)] + (cIsHigh ? 0.7854f : 0.f));
+        reach = cIsHigh ? 450.f : 300.f;
+        high = cIsHigh ? kHighHop : 0.f;
+        to.x = cAt.x + std::sin(cAim) * reach;
+        to.y = cAt.y + std::cos(cAim) * reach;
+        to.z = cAt.z;
+    }
+    if (!SendToPost(apActor, to)) // and on they walk that way once they're down
+        return false;
+    if (cHops)
+        m_world.ctx().at<NpcMovesService>().HopOff(apActor, to, reach, high);
+    else if (cTry)
+    {
+        const float cLong = std::max(1.f, std::hypot(to.x - cAt.x, to.y - cAt.y));
+        ShoveBody(apActor, (to.x - cAt.x) / cLong * 120.f, (to.y - cAt.y) / cLong * 120.f);
+    }
+    aFighter.AroundX = to.x, aFighter.AroundY = to.y;
+    aFighter.AroundUntil = aNow + (cHops ? 4s : 8s);
+    aFighter.MovedAt = aNow;
+    spdlog::info("Battle: {:X} {} {:.0f} {:.0f}, try {}", apActor->formID, cHops ? "jumps off towards" : "goes round by", to.x, to.y, cTry + 1);
+    return true;
+}
+
 void BattleService::March(Actor* apActor, Fighter& aFighter, Role aRole, Clock::time_point aNow) noexcept
 {
+    // Held where they are for not getting at anyone: that isn't being stuck, and nothing else is to move them
+    if (m_world.ctx().at<NpcTalkService>().IsStandingStill(apActor->formID))
+    {
+        aFighter.MovedAt = aNow;
+        return;
+    }
     if (Column* pColumn = ColumnOf(apActor))
         WalkRoad(apActor, aFighter, *pColumn, aNow);
     if (!m_isOn)
         return;
     const auto& goals = BattleGround::Of(m_battle.City).Goals;
     const bool cHolds = (aRole == Role::kDefender) != m_battle.AreWeAttacking; // whose city it is
+    // On the way round what held them: nothing else is said to them until they're there
+    if (aNow < aFighter.AroundUntil)
+    {
+        if (std::hypot(apActor->position.x - aFighter.AroundX, apActor->position.y - aFighter.AroundY) > 120.f)
+            return;
+        aFighter.AroundUntil = {};
+        SendTo(apActor, aFighter, aFighter.Goal, aNow);
+        return;
+    }
     const std::optional<size_t> cFlagGoal = FlagGoalFor(cHolds, apActor->formID);
     if (aFighter.MovedAt == Clock::time_point{}) // new here, or taken over from another player's game
     {
@@ -4497,10 +4915,15 @@ void BattleService::March(Actor* apActor, Fighter& aFighter, Role aRole, Clock::
     }
     if (aNow - aFighter.MovedAt < kStands)
         return;
+    if (std::hypot(apActor->position.x - aFighter.StuckX, apActor->position.y - aFighter.StuckY) > kGotOn)
+        aFighter.Stuck = 0;
+    aFighter.StuckX = apActor->position.x, aFighter.StuckY = apActor->position.y;
     ++aFighter.Stuck;
     spdlog::info("Battle: {:X} stands at {:.0f} {:.0f} {:.0f}, wants to go to {}, {}. time", apActor->formID, apActor->position.x, apActor->position.y, apActor->position.z, aFighter.Goal, aFighter.Stuck);
+    // Where they were walking to, for a way round it
+    const NiPoint3 cToward = aFighter.Leg >= 0 && static_cast<size_t>(aFighter.Leg) < yard.size() ? ToPoint(yard[static_cast<size_t>(aFighter.Leg)]) : cGoal;
     // Far off the game may find no way at all: by the road then, leg by leg
-    if (aFighter.Leg < 0 && Flat(cGoal, apActor->position) > 2500.f && cWalkTo(NextLeg(apActor->position, cGoal)))
+    if (aFighter.Leg < 0 && aFighter.Stuck % 3 == 1 && Flat(cGoal, apActor->position) > 2500.f && cWalkTo(NextLeg(apActor->position, cGoal)))
     {
         spdlog::info("Battle: {:X} goes there by the road, from point {}", apActor->formID, aFighter.Leg);
         return;
@@ -4543,6 +4966,10 @@ void BattleService::March(Actor* apActor, Fighter& aFighter, Role aRole, Clock::
             return;
         }
     }
+    // With somebody looking nobody is set down anywhere else: they walk out of it (failed test of 1/1: this was only done on the road)
+    // Only those on the way in, outside a fight: guards at their post who can't get somewhere aren't walked and shoved about
+    if (aFighter.Stuck >= 2 && !cHolds && !apActor->IsInCombat() && !RiderService::StaysUp(apActor) && GoRound(apActor, aFighter, cToward, aNow))
+        return;
     SendTo(apActor, aFighter, !cHolds && aFighter.Stuck >= 2 ? Reachable(goals, NextGoal(aFighter.Goal, apActor->formID + aFighter.Stuck, goals.size(), aFighter.IsStorm && aFighter.Stuck < 4), aFighter.Goal, aFighter.IsStorm && aFighter.Stuck < 4) : aFighter.Goal, aNow);
 }
 
@@ -5083,7 +5510,7 @@ void BattleService::UpdateFlags() noexcept
         TiltedPhoques::Vector<NotifyBattle::Flag> all = m_flags;
         for (const auto& [id, tower] : m_towers)
         {
-            if (!tower.Is.Burns)
+            if (!tower.Is.Burns && !tower.IsSiege)
                 all.push_back({kTowerFlag, static_cast<uint8_t>(id), 1, tower.Is.Side, tower.Is.Raises, tower.Is.Up, tower.Is.Takers, tower.Is.Holders});
         }
         for (const NotifyBattle::Flag& flag : all)
@@ -5103,7 +5530,7 @@ void BattleService::UpdateFlags() noexcept
             }
             else if (flag.Place == kTowerFlag)
             {
-                const auto it = std::find_if(m_towers.begin(), m_towers.end(), [&](const auto& acOne) { return static_cast<uint8_t>(acOne.first) == flag.Index; });
+                const auto it = std::find_if(m_towers.begin(), m_towers.end(), [&](const auto& acOne) { return !acOne.second.IsSiege && static_cast<uint8_t>(acOne.first) == flag.Index; });
                 at.x = static_cast<float>(it->second.Is.X), at.y = static_cast<float>(it->second.Is.Y), at.z = static_cast<float>(it->second.Is.Z);
             }
             else
@@ -5418,6 +5845,14 @@ void BattleService::UpdateAnswers(Clock::time_point aNow) noexcept
         {
             Actor* pActor = pLeader && squad.Leader == cReply.Leader && formId != cReply.Leader ? Cast<Actor>(TESForm::GetById(formId)) : nullptr;
             if (!pActor || pActor->IsDead() || !pActor->GetNiNode() || m_conjured.count(formId))
+                continue;
+            if (const float cFar = Flat(pActor->position, pLeader->position); cFar < nearest)
+                pBest = pActor, nearest = cFar;
+        }
+        for (const auto& [formId, role] : m_roles) // on the road nobody is in a squad: whoever of them walks beside him
+        {
+            Actor* pActor = pBest && m_squad.count(pBest->formID) ? nullptr : pLeader && role.Side == cReply.Side && formId != cReply.Leader && !m_conjured.count(formId) ? Cast<Actor>(TESForm::GetById(formId)) : nullptr;
+            if (!pActor || pActor->IsDead() || !pActor->GetNiNode())
                 continue;
             if (const float cFar = Flat(pActor->position, pLeader->position); cFar < nearest)
                 pBest = pActor, nearest = cFar;
@@ -5935,7 +6370,7 @@ void BattleService::UpdateSigns() noexcept
 void BattleService::OnDraw() noexcept
 {
     std::scoped_lock _(m_drawLock);
-    if (!m_board.IsShown && m_flagLabels.empty() && s_extra.Coming.empty() && m_wheel.GetInfo().Men.empty() && !m_wheel.IsOpen())
+    if (!m_board.IsShown && m_flagLabels.empty() && s_extra.Coming.empty() && m_wheel.GetInfo().Men.empty() && !m_wheel.IsOpen() && Clock::now() >= m_rivalBanner.Until)
         return;
     // Where the game hides its own display, this one goes too
     for (const char* cpMenu : {"Loading Menu", "MapMenu", "InventoryMenu", "MagicMenu", "ContainerMenu", "BarterMenu", "GiftMenu", "StatsMenu", "Journal Menu", "Book Menu", "Crafting Menu", "Lockpicking Menu", "Sleep/Wait Menu"})
@@ -5956,6 +6391,7 @@ void BattleService::OnDraw() noexcept
     m_wheel.DrawParty(*pDrawList, cSize.x, cSize.y);
     m_wheel.Draw(*ImGui::GetForegroundDrawList(), cSize.x, cSize.y);
     m_board.Draw(*pDrawList, cSize.x, cSize.y, s_extra);
+    DrawRival(cSize.x, cSize.y);
     if (!m_board.IsShown || m_board.IsOver)
         return;
     for (const Sign& sign : m_board.Signs)
@@ -5973,6 +6409,10 @@ void BattleService::OnDraw() noexcept
 #include <Services/Generic/BattleSquads.inl>
 #include <Services/Generic/BattleHelp.inl>
 #include <Services/Generic/BattleNeutral.inl>
+#include <Services/Generic/BattleRivals.inl>
 #include <Services/Generic/BattleHeads.inl>
 #include <Services/Generic/BattleOutposts.inl>
+#include <Services/Generic/BattleSiege.inl>
+#include <Services/Generic/BattleGarrison.inl>
 #include <Services/Generic/BattleShadows.inl>
+#include <Services/Generic/BattleWatch.inl>

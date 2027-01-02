@@ -18,7 +18,7 @@ constexpr double kInOne = 100.;         // under one commander
 constexpr size_t kAtOnce = 3;           // places, at one look
 constexpr double kClosestPlaces = 14;
 constexpr double kOutside = 3600.;      // units: not in the middle of a town
-constexpr double kOffRoad = 20000.;     // the closest road may be so far from where somebody pointed
+constexpr double kOffRoad = 1e9;        // wherever somebody points they go to the closest road, a checkpoint can be anywhere (01/01/2027)
 constexpr uint32_t kFewHere = 20;       // smaller groups go under the commander of another one
 constexpr uint32_t kMostTogether = 200;
 
@@ -164,6 +164,7 @@ uint32_t War::MoveToSpot(uint32_t aArmy, double aX, double aY, const std::string
     meeting.X = cSpot->X, meeting.Y = cSpot->Y, meeting.Z = cSpot->Z;
     meeting.By = acPlayer;
     meeting.Alone = true;
+    meeting.Cave = Hideout::At(aX, aY);
     const uint32_t cId = meeting.Id;
     m_meetings[cId] = std::move(meeting);
     Change change{};
@@ -304,12 +305,37 @@ std::string War::WriteMeetings(const std::function<std::string(size_t)>& acWordO
         for (const uint8_t cPlace : meeting.From)
             text += " " + acWordOf(cPlace);
         text += "\n";
+        // By themselves: an older server leaves these lines out
+        if (meeting.Aim < BattleRoad::kPlaces)
+            text += "aim " + std::to_string(id) + " " + acWordOf(meeting.Aim) + "\n";
+        if (const Hideout* pCave = Hideout::Get(meeting.Cave))
+            text += "cave " + std::to_string(id) + " " + std::to_string(std::lround(pCave->X)) + " " + std::to_string(std::lround(pCave->Y)) + "\n";
+        for (const std::string& line : meeting.Then)
+            text += "after " + std::to_string(id) + " " + line + "\n";
     }
     return text;
 }
 
 bool War::ReadMeetings(const std::vector<std::string>& acWord, const std::function<size_t(const std::string&)>& acPlaceOf) noexcept
 {
+    if (acWord.size() >= 3 && (acWord[0] == "aim" || acWord[0] == "cave" || acWord[0] == "after"))
+    {
+        const auto it = m_meetings.find(static_cast<uint32_t>(std::strtoul(acWord[1].c_str(), nullptr, 10)));
+        if (it == m_meetings.end())
+            return true;
+        if (acWord[0] == "aim")
+            it->second.Aim = static_cast<uint8_t>(std::min<size_t>(acPlaceOf(acWord[2]), 0xFF));
+        else if (acWord[0] == "cave")
+            it->second.Cave = acWord.size() > 3 ? Hideout::At(std::atof(acWord[2].c_str()), std::atof(acWord[3].c_str())) : Hideout::kNone;
+        else
+        {
+            std::string line = acWord[2];
+            for (size_t i = 3; i < acWord.size(); ++i)
+                line += " " + acWord[i];
+            it->second.Then.push_back(std::move(line));
+        }
+        return true;
+    }
     if (acWord.size() < 7 || (acWord[0] != "meeting" && acWord[0] != "spot" && acWord[0] != "point"))
         return false;
     const size_t cSide = BattleSide::Find(acWord[2]);

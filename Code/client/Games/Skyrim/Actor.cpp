@@ -1427,6 +1427,21 @@ bool TP_MAKE_THISCALL(HookDamageActor, Actor, float aDamage, Actor* apHitter, bo
         realDamage = cKept;
         aKillMove = false;
     }
+    if (realDamage > 0.f && apHitter && apThis == PlayerCharacter::Get())
+    {
+        BattleService::WasAttacked(apHitter);
+        if (World::Get().GetServerSettings().PvpEnabled && apHitter->GetExtension() && apHitter->GetExtension()->IsRemotePlayer())
+            BattleService::HitByPlayer(apHitter, currentHealth > 0.f && currentHealth - realDamage <= 0.f);
+    }
+    if (realDamage > 0.f && currentHealth > 0.f)
+    {
+        if (const float cThrough = BattleService::LeaderHolds(apThis, currentHealth, realDamage); cThrough < realDamage)
+        {
+            aDamage *= cThrough / realDamage;
+            realDamage = cThrough;
+            aKillMove = false;
+        }
+    }
     if (realDamage > 0.f && currentHealth > 0.f && currentHealth - realDamage < 1.f && BattleService::OnlyGoesDown(apThis, apHitter))
     {
         const float cKept = std::max(currentHealth - 1.f, 0.f);

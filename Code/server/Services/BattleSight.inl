@@ -387,6 +387,21 @@ void BattleService::LookAround(const Watcher& acPlayer, NotifySight& aTo) const 
             cAdd(cBond(army.Side), army.Side, cAt->X, cAt->Y, army.Engines[0], Unit::kRam);
             cAdd(cBond(army.Side), army.Side, cAt->X, cAt->Y, army.Engines[1], Unit::kTrebuchet);
         }
+        if (const Hideout* const pCave = m_war.HidesIn(army)) // only their own and their friends know of them
+        {
+            if (cBond(army.Side) % 5 <= Unit::kAlly)
+                cAdd(cBond(army.Side), army.Side, pCave->X, pCave->Y, army.Walk.GetAlive(), Unit::kAmbush);
+            continue;
+        }
+        // The icon of what they keep to, for their own side: on the way there it is empty, and they are still somewhere else
+        if (const auto cStand = cBond(army.Side) % 5 <= Unit::kOwn ? m_war.StandOf(army) : std::nullopt)
+        {
+            constexpr uint8_t s_icons[] = {Unit::kCheckpoint, Unit::kGuard, Unit::kRounds, Unit::kAmbush};
+            const uint8_t cIcon = s_icons[static_cast<size_t>(cStand->Is)];
+            cAdd(cBond(army.Side), army.Side, cStand->X, cStand->Y, army.Walk.GetAlive(), cIcon);
+            if (cStand->Is == War::Stand::Kind::kPatrol)
+                cAdd(cBond(army.Side), army.Side, cStand->OtherX, cStand->OtherY, army.Walk.GetAlive(), cIcon);
+        }
         if (army.Is == War::State::kMarch)
         {
             for (const March::Lead& lead : cGroups(army.Walk))
@@ -406,6 +421,15 @@ void BattleService::LookAround(const Watcher& acPlayer, NotifySight& aTo) const 
         {
             if (!cIsSecret(patrol, lead.At.X, lead.At.Y))
                 cAdd(cBond(patrol.Side), patrol.Side, lead.At.X, lead.At.Y, lead.Men, WhatIs(patrol));
+        }
+    }
+    // Prison carriages on the road, found by spies or men like everybody else
+    {
+        const auto& shackles = m_world.ctx().at<ShackleService>();
+        for (const auto& [id, trip] : shackles.GetTrips())
+        {
+            if (const auto cAt = trip.Is.Now != CartCall::Stage::kIsHome ? shackles.TripAt(id) : std::nullopt)
+                cAdd(cBond(trip.Side), trip.Side, cAt->x, cAt->y, 1, Unit::kWagon);
         }
     }
     for (size_t place = 0; place < BattleRoad::kPlaces; ++place)

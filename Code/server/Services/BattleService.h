@@ -17,6 +17,7 @@
 #include <Services/CaptiveGround.h>
 #include <Services/Musters.h>
 #include <Services/Patrols.h>
+#include <Services/Rivals.h>
 #include <Services/PlayerChecks.h>
 #include <Services/War.h>
 #include <Services/WarTable.h>
@@ -95,6 +96,11 @@ struct BattleService
     // Of anybody around, by the key the helper has for them. And back
     [[nodiscard]] std::optional<uint32_t> FindBody(const std::string& acKey) const noexcept;
     [[nodiscard]] std::string KeyOfBody(uint32_t aId) const noexcept;
+    // A soldier's blow would have killed somebody who attacked a player: they're tied up instead, and jailed for a day (BattleCarriages.inl)
+    void Subdue(uint32_t aWho, uint32_t aSoldier) noexcept;
+    // An arrest somewhere: their commander, or else the men who have the prisoner, call a carriage. It's made in a city and drives
+    // from there; where no city can, a cart comes as before. False: neither
+    bool CallCarriage(uint8_t aSide, float aX, float aY) noexcept;
     [[nodiscard]] std::string CaptiveKeyOf(const std::string& acKey) const noexcept { return CaptiveOf(acKey); }
     [[nodiscard]] std::optional<uint8_t> SideOfBody(uint32_t aId) const noexcept; // of a soldier
 
@@ -170,6 +176,8 @@ struct BattleService
         std::optional<SquadStep> Step; // what he was told, none: he follows
         uint8_t Apart{};              // seconds he has been left behind
         Post From; // where he was taken from
+        bool Outdoors{};              // In is the land of Skyrim's map, not a room
+        Battle::Spot Out{};           // where he last was under the sky
     };
     std::map<uint32_t, PlatoonMan> m_platoon; // by their bodies
     struct Trailer // has no body just now: his player went where he couldn't walk (BattlePlatoon.inl)
@@ -183,12 +191,23 @@ struct BattleService
         Post From;
         double Ready{}; // not before this
         bool ByDoor{};  // he stands at the door his player went through
+        bool Outdoors{}; // StoodIn is the land, not a room
+        Battle::Spot Out{}; // where he last stood under the sky
+    };
+    struct Hop // a player went from one place into another
+    {
+        GameId From, To;
+        Battle::Spot Exit, Entry; // where they left the first, and came into the second
+        bool FromOutdoors{}, ToOutdoors{}; // on Skyrim's map
+        double Since{};
     };
     struct Walked // where a player went, for the men who walk after them
     {
         GameId In, Was;
         Battle::Spot Door, Exit, Last;   // came in here, left the place before there, and is here
         std::vector<Battle::Spot> Crumbs; // the way they walked, under the sky
+        std::vector<Hop> Hops;            // their last doors, the oldest first
+        bool IsOutdoors{};
         double At{}, Next{};
         bool IsTold{};
     };
@@ -274,6 +293,14 @@ struct BattleService
     static constexpr double kCryLasts = 10.;
     std::vector<Cry> m_cries;
     void Aid(const Player* apAsks, const std::string& acLine) noexcept;
+    // One player struck another: the soldiers of the side the struck one serves arrest whoever began it (BattleHelp.inl)
+    struct Blows
+    {
+        double First{}, Last{};
+        uint32_t Count{};
+    };
+    std::map<std::pair<std::string, std::string>, Blows> m_blows; // by the logins of who struck and who was struck
+    void HitBy(const Player* apAsks, const std::string& acLine) noexcept;
     void TellCries(NotifyBattle& aNotify, const Watcher& acPlayer) noexcept;
     struct Anger // a player who has struck the men of a side, see BattleNeutral.inl
     {
@@ -562,6 +589,26 @@ struct BattleService
     void JudgePeople(Clash& aClash, bool aHasFallen) noexcept;
     void LoadPeople() noexcept;
     void WatchHeads() noexcept; // leaders and players who command, BattleHeads.inl
+    // Those subdued, until a soldier walks them off. And the prison carriages: enemies break them, friends cut people loose (BattleCarriages.inl)
+    struct Subdued
+    {
+        uint8_t Side{};
+        uint32_t Number{}; // as a captive's body, 0: nobody's soldier
+        double Since{};
+        bool Called{};     // a carriage comes for them
+    };
+    struct Escaped
+    {
+        uint8_t Side{}; // of the carriage
+        double Since{};
+    };
+    std::map<uint32_t, Subdued> m_subdued;                // by body
+    std::map<uint32_t, std::set<uint32_t>> m_aboard;      // by carriage
+    std::map<uint32_t, Escaped> m_escaped;                // by body
+    std::set<uint32_t> m_riding;                          // subdued ones who sit in a carriage, jailed where it ends
+    void WatchSubdued() noexcept;
+    void WatchCarriages() noexcept;
+    [[nodiscard]] std::optional<uint8_t> SideOfPrisoner(uint32_t aWho) const noexcept;
     // Spies and thieves in front of a player (BattleShadows.inl)
     struct Shadow
     {
@@ -574,6 +621,10 @@ struct BattleService
     std::map<uint32_t, std::pair<uint8_t, double>> m_runningRiders; // couriers a thief is after: whose, and since when they know
     std::set<uint32_t> m_shadowsTold;
     void KeepShadows() noexcept;
+    // How fast spies, thieves and couriers with a body really are, into the log every five seconds (the running test reads it)
+    std::map<uint32_t, std::pair<Battle::Spot, double>> m_gaits; // by body: where it was, and when
+    double m_nextGaits{};
+    void LogGaits() noexcept;
     // How an army stands that waits (BattleRows.inl)
     struct Rows
     {
@@ -610,6 +661,7 @@ struct BattleService
     void WatchOutposts() noexcept;
     void TellOutposts(const Watcher& acPlayer) noexcept;
     void TellBreaches() noexcept;
+    void TellYells() noexcept;
     [[nodiscard]] bool IsVillager(const Someone& acWho, uint8_t aSide) const noexcept;
     void OnBuildOutpost(const Watcher& acPlayer) noexcept;
     // Soldiers who repair (BattleRepairs.inl)
@@ -659,8 +711,19 @@ struct BattleService
     // Bound people whom a carriage or somebody's word brought to a place: a leader goes to jail, anybody with a name is a captive
     void Delivered(const std::vector<entt::entity>& acPeople, uint8_t aSide, size_t aPlace) noexcept;
     void HeadDown(uint32_t aId) noexcept; // a soldier's blow would have killed them
+    // A leader who is down to their last strength gives up (1/1/2027), and whoever of their enemies binds them has them
+    void HeadYields(uint32_t aId) noexcept;
+    bool TakeSurrender(uint32_t aId, Player& aPlayer) noexcept; // true: that was one who gave up, and it's dealt with
     // War::Officer::Id of the commander who has that body. 0: he's nobody like that
     [[nodiscard]] uint32_t CommanderOf(entt::entity aBody) const noexcept;
+    // Where this one's memory is filed, for a soldier or a commander of the war. Empty for everybody else
+    [[nodiscard]] std::string TalkKeyOf(entt::entity aBody) const noexcept;
+    void WasSpokenTo(entt::entity aBody) noexcept;
+    // Enemy commanders a player gets to know, see BattleRivals.inl. Whether that one listens to an enemy now, what was between the two for
+    // his answer ("rival:...,"), and what a player said to him or he did with them
+    [[nodiscard]] bool HearsRival(entt::entity aBody) const noexcept;
+    [[nodiscard]] std::string RivalTraitOf(entt::entity aBody, const Player* apPlayer) const noexcept;
+    void RivalDoes(entt::entity aBody, const Player* apPlayer, const std::string& acWhat) noexcept;
     // The War::Officer number of the commander whose platoon this player joined, 0 for nobody (the compass marker asks)
     [[nodiscard]] uint32_t PlatoonChiefOf(const std::string& acAccount) const noexcept;
 
@@ -680,6 +743,25 @@ struct BattleService
         uint8_t EscortFrom{0xFF};            // who held that player
     };
     std::map<uint32_t, ThiefRun> m_thiefRuns; // by squad
+    struct Duel // a commander and a player who fight each other now, BattleRivals.inl
+    {
+        uint32_t Body{};
+        double Last{};           // when they were at each other
+        float Part{1.f}, Low{1.f}; // of his health, now and at the least
+        bool IsOpened{}, HasHalf{}; // what he has said
+        Battle::Spot At;
+    };
+    Rivals m_rivals;
+    std::map<Rivals::Key, Duel> m_duels;
+    std::map<Rivals::Key, double> m_rivalMet, m_rivalDrank, m_rivalPeace;
+    std::map<uint32_t, double> m_rivalSaid;
+    [[nodiscard]] uint32_t RivalFor(const std::string& acAccount, const Someone& acWho) const noexcept;
+    bool RivalMeets(uint32_t aOfficer, const std::string& acAccount) noexcept;
+    void RivalSays(uint32_t aBody, uint32_t aOfficer, const Watcher& acPlayer, const char* acpKind, Rivals::Case aCase) noexcept;
+    void RivalFights(const Player* apAsks, const std::string& acLine) noexcept;
+    void EndDuel(uint32_t aOfficer, const std::string& acAccount, Rivals::Last aHow) noexcept;
+    void WatchRivals() noexcept;
+    void RivalFell(const Someone& acWho, uint32_t aKiller) noexcept;
     void KeepThieves() noexcept;
     [[nodiscard]] uint32_t CommanderOf(const Someone& acWho) const noexcept;
     void Judge(uint8_t aCity, bool aHasFallen) noexcept;
@@ -689,6 +771,7 @@ struct BattleService
     void SetTableBlocks() noexcept;
     void HearSentence(const std::vector<std::string>& acLine) noexcept;
     [[nodiscard]] std::vector<WarTable::Carriage> SeeCarriages() noexcept;
+    [[nodiscard]] std::vector<WarTable::Wagon> SeeWagons() noexcept; // the prison carriages that can be picked
     // Where they should be at this time of the day
     // Four faces for soldiers and four for the elite, everybody keeps theirs
     [[nodiscard]] static uint8_t LooksOf(const Captives::Captive& acCaptive) noexcept;
@@ -788,6 +871,7 @@ struct BattleService
     std::map<std::pair<uint32_t, std::string>, std::string> m_toldNeeds; // by connection and key: what was said last
     [[nodiscard]] double Now() const noexcept;
     [[nodiscard]] GameId IdOf(const char* acpPlugin, uint32_t aId) const noexcept;
+    [[nodiscard]] bool IsOnMap(const GameId& acWorld) const noexcept;
     [[nodiscard]] GameId IdOf(const BattleGround::Person& acPerson) const noexcept;
     [[nodiscard]] GameId IdOf(const BattleGround::Room& acRoom) const noexcept;
 
@@ -814,7 +898,31 @@ struct BattleService
         uint32_t Near{}; // seconds that his own stand beside him
         double Since{};
         std::string Key; // as a captive
+        bool IsLed{};    // a player took their surrender and brings them
     };
+    std::map<uint32_t, double> m_surrendered;  // leaders on their knees who wait to be bound, and since when
+    // Every soldier's number for his name (SoldierNames): by body, and of each side which are taken and where the count is
+    struct Namesake // who a soldier is, whatever body he has. See BattleSouls.inl
+    {
+        uint32_t No{};   // his name and nature are made of it, and no other ever gets it
+        uint8_t Side{};
+        uint32_t Base{}; // in the plugin: the face
+        Post From;       // where he belongs
+        std::string Account; // of the player he is out with
+        bool IsKnown{};      // a player has talked with him
+    };
+    std::map<uint32_t, Namesake> m_numbers; // by body
+    std::vector<Namesake> m_away;           // no body just now, the longest gone first
+    std::set<uint32_t> m_namesTaken;        // No % SoldierNames::kMost of all of both
+    uint32_t m_nextNumber{};
+    bool m_hasReadSouls{};
+    double m_nextSouls{};
+    std::string m_soulsText;
+    void LoadSouls() noexcept;
+    void KeepSouls() noexcept;
+    void ForgetOneAway() noexcept;
+    void ForgetNumbers() noexcept; // of those who are gone
+    [[nodiscard]] std::optional<uint32_t> NumberOfSoldier(const Someone& acWho) noexcept;
     std::map<uint32_t, HeadTied> m_headsTied;  // by the number of his body as a captive, or its id and the highest bit when it's his own
     std::map<uint32_t, double> m_headsDown;    // whom a soldier's blow would have killed, and when
     std::map<std::string, uint8_t> m_knownCaptives; // and who has them

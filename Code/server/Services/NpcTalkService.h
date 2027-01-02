@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Events/PacketEvent.h>
+#include <Services/NpcJourney.h>
 
 #include <deque>
 #include <map>
@@ -63,6 +64,7 @@ struct NpcTalkService
         uint32_t OtherId{}; // two NPCs talking to each other
         bool IsAttacking{}; // the player who talks to them
         uint32_t Round{};   // of m_rounds, when it was asked
+        bool IsNote{};      // only for their memory: nobody waits for an answer, and none is heard
     };
     struct Heard
     {
@@ -104,9 +106,22 @@ struct NpcTalkService
     // "name:near|name:far" for a guard who hears about a crime, and for plans
     [[nodiscard]] std::string OtherPlayers(entt::entity aNpc, const Player* apSpeaker) const noexcept;
 
+    // Long ways somebody sent one of them on: they go on while no game has them (NpcJourney.h)
+    struct LongWay
+    {
+        NpcJourney Journey;
+        GameId FormId{}, World{};
+    };
+    // Every order that goes out for one of them: a long way starts with it, and any other one that moves them ends it
+    void NoteJourney(entt::entity aNpc, const std::string& acAction) noexcept;
+    void UpdateJourneys() noexcept;
+    std::map<uint64_t, LongWay> m_journeys; // by form
+    std::chrono::steady_clock::time_point m_journeysAt{};
+
     World& m_world;
     std::shared_ptr<Inbox> m_inbox{std::make_shared<Inbox>()};
     std::map<ConnectionId_t, uint32_t> m_waiting; // questions of each player without an answer yet
+    std::map<uint32_t, std::string> m_there; // by server id: what this one saw and heard, for the next talk
     std::map<uint32_t, uint32_t> m_rounds; // how often a fight broke off what an NPC was saying: answers from before aren't heard any more
     [[nodiscard]] uint32_t RoundOf(uint32_t aServerId) const noexcept;
     std::map<uint32_t, std::chrono::steady_clock::time_point> m_foughtAt;

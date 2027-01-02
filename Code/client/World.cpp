@@ -49,6 +49,7 @@
 #include <Services/GoreService.h>
 #include <Services/ExecutionService.h>
 #include <Services/NpcTalkService.h>
+#include <Services/NpcWatchService.h>
 #include <Services/OwnCrimesService.h>
 #include <Services/VoiceService.h>
 
@@ -113,6 +114,7 @@ World::World()
     ctx().emplace<CompassService>(*this, m_dispatcher, m_transport, ctx().at<ImguiService>());
     ctx().emplace<CityFloorService>(*this, m_dispatcher);
     ctx().emplace<AroundService>(*this, m_dispatcher, m_transport);
+    ctx().emplace<NpcWatchService>(*this, m_dispatcher, m_transport); // after those it looks after
     ctx().emplace<VoiceService>(*this, m_dispatcher, m_transport, ctx().at<ImguiService>());
 
     BehaviorVar::Get()->Init();

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Messages/NotifyDragonborn.h>
+#include <Services/RoadWalk.h>
 
 #include <chrono>
 #include <deque>
@@ -316,6 +317,12 @@ struct DragonbornService
     uint32_t m_rival{}, m_foe{};
     Clock::time_point m_rivalUntil{}, m_nextTurn{}, m_nextWeighed{};
     glm::vec3 m_goal{};
+    // A goal far off: his marker goes ahead of him, one stretch of the way at a time
+    void WalkFar(Actor* apActor) noexcept;
+    RoadWalk m_road;
+    glm::vec3 m_shows{}; // where the marker stands now
+    uint32_t m_markerId{};
+    Clock::time_point m_nextStretch{};
     std::map<uint32_t, uint8_t> m_worn; // what this game gave him already, and how finely it was worked
     std::map<uint32_t, int> m_putOn;    // what it took off him again, and how often he has put it on since
     std::chrono::steady_clock::time_point m_nextMirror{};

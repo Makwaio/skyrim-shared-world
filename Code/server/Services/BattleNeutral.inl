@@ -101,17 +101,20 @@ void BattleService::SeeThreats() noexcept
         const bool cIsLoud = !bFoesTalk || pCharacter->IsWeaponDrawn() || others >= kTooMany;
         const size_t cPlace = TerritoryAt(player.At.X, player.At.Y);
         const War::City* pTown = cPlace < BattleRoad::kPlaces ? m_war.TownAt(cPlace) : nullptr;
+        const auto cHeld = cPlace < BattleRoad::kPlaces ? m_war.HolderOf(cPlace) : std::nullopt;
         const bool cIsAlarmed = pTown && (pTown->Warned >= 0. || std::any_of(m_war.GetArmies().begin(), m_war.GetArmies().end(), [&](const War::Army& acArmy) {
             return acArmy.To == cPlace && acArmy.Why == War::Purpose::kAttack && acArmy.Is == War::State::kSiege;
         }));
         for (uint8_t side = 0; side < BattleSide::All().size(); ++side)
         {
-            if (!cIsEnemy(side) || !(cIsLoud || (cIsAlarmed && pTown->Owner == side)))
+            // On their own land, with a war running between the two, nobody is left be (1/1)
+            const bool cIsAtWar = cHeld && *cHeld == side && !m_war.HasTruce(side, static_cast<uint8_t>(cHis));
+            if (!cIsEnemy(side) || !(cIsLoud || cIsAtWar || (cIsAlarmed && pTown->Owner == side)))
                 continue;
             const auto cKey = std::make_pair(static_cast<uint32_t>(*cBody), side);
             if (!m_threats.count(cKey))
-                spdlog::info("Battle: {} see a threat in {}: {}", BattleSide::All()[side].cpKey, player.Name, !cIsLoud ? "their place expects an attack" : pCharacter->IsWeaponDrawn() ? "weapon in hand" : fmt::format("{} with them", others));
-            m_threats[cKey] = std::max(m_threats[cKey], Now() + (cIsLoud ? kStaysWary : kStaysAlarmed));
+                spdlog::info("Battle: {} see a threat in {}: {}", BattleSide::All()[side].cpKey, player.Name, !cIsLoud ? (cIsAtWar ? "at war, on their land" : "their place expects an attack") : pCharacter->IsWeaponDrawn() ? "weapon in hand" : fmt::format("{} with them", others));
+            m_threats[cKey] = std::max(m_threats[cKey], Now() + (cIsLoud || cIsAtWar ? kStaysWary : kStaysAlarmed));
         }
     }
 }

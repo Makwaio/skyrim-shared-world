@@ -14,6 +14,7 @@ constexpr float kFootBack = -429.f, kFootUp = -8.f, kTopBack = -142.f, kTopUp = 
 constexpr float kRung = 27.f;                               // from one to the next, straight up
 constexpr float kClimbs = 62.f;                             // so far up in a second
 constexpr float kWoodSeen = 13000.f;
+constexpr float kAsideUp = 70.f; // between those who shoot from a ladder inside a gate (BattleSiege.inl)
 constexpr int kRaises = 10;                                 // steps until the deck is where it belongs
 constexpr auto kWoodTries = 1500ms;
 constexpr float kTowerReach = 95.f;                         // from its wood, so close somebody strikes it
@@ -73,7 +74,7 @@ void BattleService::OnOutposts(const NotifyOutposts& acMessage) noexcept
     }
     for (auto it = m_towers.begin(); it != m_towers.end();)
     {
-        if (here.count(it->first))
+        if (here.count(it->first) || it->second.IsSiege)
         {
             ++it;
             continue;
@@ -125,7 +126,7 @@ uint32_t BattleService::TowerBefore(const TESObjectREFR* apWho) const noexcept
 {
     for (const auto& [id, tower] : m_towers)
     {
-        if (!tower.Wood[0].Ref || Flat(apWho->position, OfTower(tower.Is, 0.f, 0.f, 0.f)) > 500.f)
+        if (tower.IsSiege || !tower.Wood[0].Ref || Flat(apWho->position, OfTower(tower.Is, 0.f, 0.f, 0.f)) > 500.f)
             continue;
         // Its legs stand 115 to the sides and 160 ahead and behind
         const NiPoint3 cIn = InTower(tower.Is, apWho->position);
@@ -146,7 +147,7 @@ std::vector<BattleService::TowerLabel> BattleService::TowerLabels() const noexce
     {
         const NotifyOutposts::Post& is = tower.Is;
         const bool cIsWhole = is.Work >= 100 && is.Health >= 100 && !is.Burns;
-        if (!pPlayer || is.Side >= BattleSide::All().size() || cIsWhole || Flat(pPlayer->position, OfTower(is, 0.f, 0.f, 0.f)) > kTowerTold)
+        if (!pPlayer || tower.IsSiege || is.Side >= BattleSide::All().size() || cIsWhole || Flat(pPlayer->position, OfTower(is, 0.f, 0.f, 0.f)) > kTowerTold)
             continue;
         TowerLabel& label = labels.emplace_back();
         label.Name = std::string("Outpost of ") + BattleSide::All()[is.Side].cpName;
@@ -203,6 +204,12 @@ void BattleService::KeepTower(Tower& aTower) noexcept
 {
     const NotifyOutposts::Post& is = aTower.Is;
     const float cTurn = TurnOf(is);
+    if (aTower.IsSiege) // no roof over those who shoot, no spikes in the way of those inside
+    {
+        KeepWood(aTower.Wood[0], kTowerBase, OfTower(is, 0.f, 0.f, kTowerUp), cTurn);
+        KeepWood(aTower.Wood[3], kTowerLadder, OfTower(is, 0.f, kLadderBack, kLadderUp), cTurn);
+        return;
+    }
     const int cWork = is.Work, cStep = std::min(kRaises, cWork * kRaises / 60);
     const float cSinks = static_cast<float>(kRaises - cStep) * 27.f;
     // What it lost when somebody tore it down or burnt it
@@ -235,7 +242,7 @@ void BattleService::FreeFromTowers(Clock::time_point aNow) noexcept
     std::set<uint32_t> in;
     for (const auto& [_, tower] : m_towers)
     {
-        if (!tower.Wood[0].Ref)
+        if (!tower.Wood[0].Ref || tower.IsSiege) // nobody is moved from under a ladder inside a gate
             continue;
         const NotifyOutposts::Post& is = tower.Is;
         for (const auto& [id, fighter] : m_fighters)
@@ -308,6 +315,8 @@ void BattleService::UpdateOutposts(Clock::time_point aNow) noexcept
 {
     const float cDelta = std::min(std::chrono::duration<float>(aNow - std::exchange(m_climbedAt, aNow)).count(), 0.1f);
     const PlayerCharacter* pPlayer = PlayerCharacter::Get();
+    if (pPlayer && pPlayer->parentCell && !SharedCharacter::IsLoadingScreenUp())
+        UpdateSiege(aNow);
     if (m_towers.empty() && m_climbers.empty() && m_runners.empty())
         return;
     if (!pPlayer || !pPlayer->parentCell || SharedCharacter::IsLoadingScreenUp())
@@ -393,6 +402,14 @@ bool BattleService::ServesOutpost(Actor* apActor, uint32_t aNumber, Clock::time_
 {
     if (m_towers.empty() && m_jobs.empty() && m_workers.empty() && m_climbers.empty())
         return false;
+    if (const auto it = m_climbers.find(apActor->formID); it != m_climbers.end() && it->second.IsSiege)
+    {
+        if (it->second.Is != Climber::kGoes)
+            return true; // they come down first (Climb)
+        m_climbers.erase(it); // still walking there: whoever wants them now has them
+        m_watchMarks.erase(apActor->formID);
+        return false;
+    }
     if (const auto it = m_climbers.find(apActor->formID); it != m_climbers.end() && it->second.Is != Climber::kGoes)
         return true; // he can't do anything else on the way up or down
     if (!aNumber || apActor->IsInCombat())
@@ -471,7 +488,8 @@ bool BattleService::Climb(uint32_t aFormId, Climber& aClimber, float aDelta, Clo
     if (!pActor || pActor->IsDead() || !pActor->GetNiNode() || cTower == m_towers.end() || !IsOwn(aFormId))
         return cFree();
     const NotifyOutposts::Post& is = cTower->second.Is;
-    const bool cIsHis = !is.Burns && is.Watch == aClimber.Number;
+    // A ladder inside a gate: theirs while the city is shut, the fight is at that gate and no player wants them
+    const bool cIsHis = aClimber.IsSiege ? m_isOn && m_isShutIn && (!m_pFront || cTower->second.pGate == m_pFront) && !m_orders.count(aFormId) && !m_marching.count(aFormId) : !is.Burns && is.Watch == aClimber.Number;
     if (is.Work < 90 && aClimber.Is != Climber::kGoes) // it's down, and he with it
     {
         if (auto* pWood = cTower->second.Wood[0].Ref ? Cast<TESObjectREFR>(TESForm::GetById(cTower->second.Wood[0].Ref)) : nullptr)
@@ -487,12 +505,24 @@ bool BattleService::Climb(uint32_t aFormId, Climber& aClimber, float aDelta, Clo
     {
     case Climber::kGoes:
     {
-        if (!cIsHis || pActor->IsInCombat())
+        if (!cIsHis || (!aClimber.IsSiege && pActor->IsInCombat()))
             return cFree();
         const NiPoint3 cFoot = OfTower(is, 0.f, kFootBack - 26.f, 10.f);
         if (aClimber.Since == Clock::time_point{})
             aClimber.Since = aNow;
-        if (const float cOff = Flat(pActor->position, cFoot); cOff > 70.f && cOff < 900.f && aNow - aClimber.Since > 40s) // he can't get there
+        if (const float cOff = Flat(pActor->position, cFoot); aClimber.IsSiege && cOff > 70.f && aNow - aClimber.Since > 40s)
+        {
+            spdlog::info("Siege: {:X} didn't get to the ladder from {:.0f} {:.0f}", aFormId, pActor->position.x, pActor->position.y);
+            m_noClimb[aFormId] = aNow + 60s; // nobody is put there
+            if (++cTower->second.Misses >= 3) // nobody finds the way to this one: the others stay in their rows for a while
+            {
+                cTower->second.Misses = 0;
+                cTower->second.NoUseUntil = aNow + 5min;
+                spdlog::info("Siege: nobody gets to the ladder {}, it is left for five minutes", is.Id);
+            }
+            return cFree();
+        }
+        else if (cOff > 70.f && cOff < 900.f && aNow - aClimber.Since > 40s) // he can't get there
         {
             spdlog::info("Outpost: {:X} didn't find to the ladder of {} from {:.0f} {:.0f}, he's put there", aFormId, is.Id, pActor->position.x, pActor->position.y);
             pActor->ForcePosition(OnLadder(is, 0.f));
@@ -516,6 +546,11 @@ bool BattleService::Climb(uint32_t aFormId, Climber& aClimber, float aDelta, Clo
             }
             return true;
         }
+        // One after the other on a ladder
+        if (aClimber.IsSiege && std::any_of(m_climbers.begin(), m_climbers.end(), [&](const auto& acOne) {
+                return acOne.first != aFormId && acOne.second.Tower == aClimber.Tower && (acOne.second.Is == Climber::kComes || (acOne.second.Is == Climber::kClimbs && acOne.second.Up < 150.f));
+            }))
+            return true;
         m_world.ctx().at<NpcTalkService>().Perform(pActor, "stop");
         Call<Actor, bool>("Actor", "SetDontMove", pActor, true);
         aClimber.Is = Climber::kClimbs;
@@ -546,7 +581,8 @@ bool BattleService::Climb(uint32_t aFormId, Climber& aClimber, float aDelta, Clo
         if (aClimber.Up >= kDeckUp) // over the edge, and up there he walks to the middle
         {
             aClimber.Off = std::min(1.f, aClimber.Off + aDelta * 0.8f);
-            const NiPoint3 cEdge = OnLadder(is, kDeckUp), cOut = OfTower(is, 0.f, 20.f, kDeckUp + 2.f);
+            const float cAside = aClimber.IsSiege ? (static_cast<float>(aClimber.Spot) - 1.f) * kAsideUp : 0.f;
+            const NiPoint3 cEdge = OnLadder(is, kDeckUp), cOut = OfTower(is, cAside, 20.f, kDeckUp + 2.f);
             at.x = cEdge.x + (cOut.x - cEdge.x) * aClimber.Off, at.y = cEdge.y + (cOut.y - cEdge.y) * aClimber.Off, at.z = cOut.z;
             aClimber.Up = kDeckUp;
         }
@@ -557,6 +593,7 @@ bool BattleService::Climb(uint32_t aFormId, Climber& aClimber, float aDelta, Clo
             aClimber.Next = aNow + 1s;
             aClimber.Turn = TurnOf(is);
             spdlog::info("Outpost: {:X} is up in {}", aFormId, is.Id);
+            cTower->second.Misses = 0;
         }
         if (!cIsUpwards && aClimber.Up <= 0.f)
         {
@@ -583,6 +620,21 @@ bool BattleService::Climb(uint32_t aFormId, Climber& aClimber, float aDelta, Clo
         }
         if (pActor->IsInCombat())
             return true;
+        if (aClimber.IsSiege && aNow >= aClimber.NextShot)
+        {
+            aClimber.NextShot = aNow + 3s;
+            Actor* pFoe = BesiegerFor(pActor, *cTower->second.pGate);
+            if (const int8_t cSees = pFoe ? 1 : 0; cSees != aClimber.Sees) // whether the wall is in the way, for the tests
+            {
+                aClimber.Sees = cSees;
+                spdlog::info("Siege: {:X} up there sees {}", aFormId, pFoe ? "a besieger" : "no besieger");
+            }
+            if (pFoe)
+            {
+                pActor->StartCombat(pFoe);
+                return true;
+            }
+        }
         cFace(aClimber.Turn);
         if (aNow < aClimber.Next)
             return true;
@@ -636,6 +688,46 @@ void BattleService::PoseOnLadders() noexcept
     ForEachNear(cPose);
 }
 
+// "!attack To Whiterun!": out loud, then one of his men answers. False: somebody else talks right now, he tries again
+bool BattleService::YellOrder(Actor* apWho, const std::string& acOrder, bool aIsLate, Clock::time_point aNow) noexcept
+{
+    struct Order
+    {
+        const char* cpWhat;
+        WarWords::Word Is, Else; // Else: recorded long ago
+    };
+    static constexpr Order s_orders[] = {
+        {"attack", WarWords::kOrderAttack, WarWords::kMoveOut}, {"move", WarWords::kOrderMove, WarWords::kMoveOut}, {"patrol", WarWords::kOrderMove, WarWords::kMoveOut},
+        {"guard", WarWords::kOrderGuard, WarWords::kMoveOut},   {"hide", WarWords::kOrderHide, WarWords::kMoveOut}, {"help", WarWords::kOrderHelp, WarWords::kMoveOut},
+        {"garrison", WarWords::kOrderHome, WarWords::kMoveOut}, {"stop", WarWords::kOrderStop, WarWords::kWait},
+    };
+    const size_t cEnd = std::min(acOrder.find(' '), acOrder.size());
+    const std::string cWhat = acOrder.substr(1, cEnd - 1), cMore = cEnd + 1 < acOrder.size() ? acOrder.substr(cEnd) : std::string{};
+    const auto* pOrder = std::find_if(std::begin(s_orders), std::end(s_orders), [&](const Order& acOne) { return cWhat == acOne.cpWhat; });
+    if (pOrder == std::end(s_orders))
+        pOrder = &s_orders[1];
+    const auto cWho = m_roles.find(apWho->formID);
+    const uint8_t cSworn = m_world.ctx().at<TerritoryService>().GetSworn();
+    const uint8_t cSide = cWho != m_roles.end() && cWho->second.Side < BattleSide::All().size() ? cWho->second.Side : cSworn < BattleSide::All().size() ? cSworn : uint8_t{2};
+    if (CallOut(apWho, cSide, pOrder->Is, cMore) || CallOut(apWho, cSide, pOrder->Else, cMore))
+    {
+        m_replies.push_back({apWho->formID, cSide, aNow + 2800ms});
+        return true;
+    }
+    if (!aIsLate)
+        return false;
+    if (const auto* pPlayer = PlayerCharacter::Get(); pPlayer && Flat(apWho->position, pPlayer->position) < kHearsCall) // no voice: at least everybody reads it
+    {
+        NotifyChatMessageBroadcast line{};
+        line.MessageType = kSystemMessage;
+        const std::string cName = SaidName(apWho);
+        line.PlayerName = cName.empty() ? "Commander" : cName.c_str();
+        line.ChatMessage = (std::string(WarWords::kCalls[pOrder->Is].Lines[0]) + cMore).c_str();
+        m_pDispatcher->trigger(line);
+    }
+    return true;
+}
+
 // Somebody has seen many of an enemy: he runs up to the player and says it, or calls it down from up there
 void BattleService::RunAndTell(Clock::time_point aNow) noexcept
 {
@@ -644,6 +736,12 @@ void BattleService::RunAndTell(Clock::time_point aNow) noexcept
         Runner& runner = m_runners[i];
         Actor* pWho = Utils::GetByServerId<Actor>(runner.Who);
         Actor* pTo = runner.To ? Utils::GetByServerId<Actor>(runner.To) : nullptr;
+        if (runner.Says.starts_with('!')) // a commander, and what he was told
+        {
+            if (!pWho || pWho->IsDead() || !pWho->GetNiNode() || YellOrder(pWho, runner.Says, aNow - runner.At > 12s, aNow))
+                m_runners.erase(m_runners.begin() + static_cast<std::ptrdiff_t>(i--));
+            continue;
+        }
         const bool cIsOver = !pWho || pWho->IsDead() || !pWho->GetNiNode() || pWho->IsInCombat() || aNow - runner.At > 45s || (runner.To && !pTo);
         const bool cIsThere = !cIsOver && (!pTo || Flat(pWho->position, pTo->position) < 260.f);
         if (!cIsOver && !cIsThere)

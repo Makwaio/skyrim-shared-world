@@ -109,6 +109,17 @@ struct WarTable
         double Seconds{};
     };
     void SetCarriages(std::vector<Carriage> aCarriages) noexcept { m_carriages = std::move(aCarriages); }
+    // The prison carriages of a side, to be picked on the map and sent: those that wait in a city ("c3") and those on the road
+    struct Wagon
+    {
+        std::string Ref;
+        uint8_t Side{};
+        double X{}, Y{};
+        size_t Place{BattleRoad::kPlaces}; // where it waits, kPlaces: on the road
+        uint32_t Men{};
+        bool IsBroken{};
+    };
+    void SetWagons(std::vector<Wagon> aWagons) noexcept { m_wagons = std::move(aWagons); }
     // The blocks of the cities, only where the server has them
     struct Blocks
     {
@@ -367,6 +378,8 @@ struct WarTable
     std::vector<Guest> m_guests;
     std::vector<Walker> m_walkers;
     std::vector<Carriage> m_carriages;
+    std::vector<Wagon> m_wagons;
+    [[nodiscard]] std::string WagonsOf(uint8_t aSide) const noexcept;
     Blocks m_blocks;
     [[nodiscard]] std::string MarketOf(War& aWar, uint8_t aSide) const noexcept;
     void Captive(War& aWar, const std::string& acAccount, const std::string& acLine) noexcept;

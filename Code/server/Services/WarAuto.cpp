@@ -176,8 +176,10 @@ void War::FillPosts(double aSeconds) noexcept
         {
             if (HolderOf(place) != cSide || IsHeld(place) || IsStormed(place) || IsRung(place) || IsThreatened(place) || IsCalledTo(cSide, place))
                 continue;
-            if (const double cMen = WhoCanGo(cSide, place); cMen >= 1.)
-                can[place] = cMen, all += cMen, fresh += std::min(cMen, NewAt(place));
+            // Whoever is trained for a place that is attacked goes there, not to a post
+            const double cNew = NewAt(place), cAway = IsWantedAway(place) ? cNew : 0.;
+            if (const double cMen = WhoCanGo(cSide, place) - cAway; cMen >= 1.)
+                can[place] = cMen, all += cMen, fresh += std::min(cMen, cNew - cAway);
         }
         // Some have to be left for an attack and for the walls. Many posts and few men: small groups. Enough men: bigger ones
         double may = std::max((all - fresh + away) * kPart - away, 0.) + fresh;
@@ -249,7 +251,8 @@ void War::FillPosts(double aSeconds) noexcept
             can[from] -= cMen, may -= cMen;
             if (const auto cHole = state.Holes.find(from); cHole != state.Holes.end() && --cHole->second == 0)
                 state.Holes.erase(cHole);
-            TakeNew(from, can[from]);
+            if (!IsWantedAway(from))
+                TakeNew(from, can[from]);
         }
     }
     m_fillsPosts = false;
@@ -260,5 +263,7 @@ std::string War::WriteAuto() const noexcept
     std::string text;
     for (const uint8_t cSide : m_autoOff)
         text += std::string("byhand ") + BattleSide::All()[cSide].cpKey + "\n";
+    for (const auto& [side, habits] : m_habitsOff)
+        text += habits ? std::string("habits ") + BattleSide::All()[side].cpKey + " " + std::to_string(habits) + "\n" : std::string{};
     return text;
 }

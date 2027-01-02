@@ -26,6 +26,7 @@
 #include <Structs/BattleLeader.h>
 #include <Structs/BattleMuster.h>
 #include <Structs/BattleRoad.h>
+#include <Structs/Hideouts.h>
 #include <Structs/LookoutPlaces.h>
 #include <Structs/PlaceSize.h>
 
@@ -1492,6 +1493,7 @@ void TerritoryService::OnDraw() noexcept
     DrawFallen(*pList, cSize.x, cSize.y);
     if (m_strength > 0.01f)
     {
+        DrawHideouts(*pList, cSize.x, cSize.y);
         DrawPosts(*pList, cSize.x, cSize.y);
         DrawLeaderWays(*pList, cSize.x, cSize.y);
         DrawPlans(*pList, cSize.x, cSize.y);

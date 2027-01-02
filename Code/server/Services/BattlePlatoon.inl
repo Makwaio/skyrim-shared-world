@@ -144,6 +144,13 @@ std::optional<size_t> BattleService::BarracksNear(uint8_t aSide, const Battle::S
     return found;
 }
 
+// Under the sky of Skyrim's own map: the land and the cities' lands on it. Solstheim, Blackreach and the like count from elsewhere
+bool BattleService::IsOnMap(const GameId& acWorld) const noexcept
+{
+    const auto cGrounds = BattleGround::All();
+    return acWorld && (acWorld == IdOf(kSkyrim, kTamriel) || std::any_of(cGrounds.begin(), cGrounds.end(), [&](const BattleGround& acGround) { return acWorld == IdOf(kSkyrim, acGround.WorldId); }));
+}
+
 // He can't walk to where his player went (a door, fast travel, caves, a new login): his body goes and he comes after, as
 // somebody new with the same face. He stays on the war's books as out with a player. False when he isn't one of those
 bool BattleService::Strand(uint32_t aMan) noexcept
@@ -157,6 +164,8 @@ bool BattleService::Strand(uint32_t aMan) noexcept
         return false;
     const PlatoonMan man = it->second;
     m_trailers.push_back({man.Account, man.Side, man.Kind, man.Base, man.Step, man.At, man.In, man.From, Now() + kThroughDoor});
+    m_trailers.back().Outdoors = man.Outdoors;
+    m_trailers.back().Out = man.Outdoors ? man.At : man.Out;
     m_platoon.erase(it);
     if (pCharacter)
         TakeAway(aMan);
@@ -184,6 +193,34 @@ void BattleService::FollowPlatoons() noexcept
                 if (man.Group && group.Id == man.Group && !group.Steps.empty())
                     one.Step = group.Steps.front();
             }
+        }
+    }
+    // Whoever serves a side that is now at war with their player's doesn't stay with them: after an oath broken and another sworn, or a
+    // war declared (1/1/2027, Imperial soldiers in a Stormcloak's list). He leaves the list and walks home
+    for (const Watcher& watcher : m_players)
+    {
+        const int cMine = watcher.Account.empty() ? -1 : m_table.SideOf(watcher.Account);
+        if (cMine < 0 || !watcher.pPlayer)
+            continue;
+        std::vector<uint32_t> gone;
+        for (const auto& [cMan, one] : led)
+        {
+            const auto cEntity = static_cast<entt::entity>(cMan);
+            if (one.Leader != watcher.Id || !m_world.valid(cEntity) || !m_world.try_get<CharacterComponent>(cEntity))
+                continue;
+            const Someone cWho = See(cEntity);
+            if (cWho.IsSoldier && cWho.Side < BattleSide::All().size() && m_war.GetRelation(cWho.Side, static_cast<uint8_t>(cMine)) == War::Relation::kEnemy)
+                gone.push_back(cMan);
+        }
+        for (const uint32_t cMan : gone)
+        {
+            squads.Strand(watcher.Id, cMan);
+            led.erase(cMan);
+        }
+        if (!gone.empty())
+        {
+            spdlog::info("Platoon: {} men leave {}, their side is at war with {}", gone.size(), watcher.Account, BattleSide::All()[static_cast<size_t>(cMine)].cpName);
+            TellPlatoonOwner(watcher, std::to_string(gone.size()) + (gone.size() == 1 ? " of your men leaves: he serves your enemy now." : " of your men leave: they serve your enemy now."));
         }
     }
     std::vector<std::pair<uint32_t, uint32_t>> behind; // man and leader
@@ -229,13 +266,20 @@ void BattleService::FollowPlatoons() noexcept
             continue;
         man.Base = cWho.Base;
         man.In = PlaceOf(cWho.World, cWho.Cell);
-        man.Step = one.Step;
+        man.Outdoors = IsOnMap(cWho.World);
+        if (man.Outdoors)
+            man.Out = cWho.At;
+        else if (cWho.World)
+            man.Out = {}; // over the sea or under the ground: no spot of Skyrim to go back to
+        // Called back is following: he comes wherever his player goes
+        const bool cIsBack = one.Step && one.Step->What == SquadStep::kFallBack;
+        man.Step = cIsBack ? std::nullopt : one.Step;
         const auto cWatcher = std::find_if(m_players.begin(), m_players.end(), [&](const Watcher& acOne) { return acOne.Id == one.Leader; });
         if (cWatcher == m_players.end() || cWatcher->Account.empty())
             continue;
         man.Account = cWatcher->Account;
         // Whoever was told to do something stays with that, the others are with their player or come after
-        const bool cIsApart = (!one.Step || IsRally(one.Step)) && (man.In != PlaceOf(cWatcher->World, cWatcher->Cell) || (cWatcher->World && Flat(cWho.At, cWatcher->Here) > kLeftBehind));
+        const bool cIsApart = (!man.Step || IsRally(man.Step)) && (man.In != PlaceOf(cWatcher->World, cWatcher->Cell) || (cWatcher->World && Flat(cWho.At, cWatcher->Here) > kLeftBehind));
         man.Apart = cIsApart ? static_cast<uint8_t>(man.Apart + 1) : uint8_t{0};
         if (man.Apart >= kAwayFor)
             behind.emplace_back(cMan, one.Leader);
@@ -406,7 +450,7 @@ void BattleService::FillPlatoons() noexcept
             const auto cMan = std::find_if(trail.Men.begin(), trail.Men.end(), [&](const Trailer& acOne) { return acOne.Base == someone.Base; });
             if (cMan == trail.Men.end())
                 continue;
-            m_platoon[someone.Id] = {cMan->Side, cMan->Kind, someone.At, false, cMan->Base, PlaceOf(someone.World, someone.Cell), cMan->Account, cMan->Step, 0, cMan->From};
+            m_platoon[someone.Id] = {cMan->Side, cMan->Kind, someone.At, false, cMan->Base, PlaceOf(someone.World, someone.Cell), cMan->Account, cMan->Step, 0, cMan->From, IsOnMap(someone.World), cMan->Out};
             for (const Watcher& watcher : m_players)
             {
                 if (watcher.Id == trail.PlayerId)
@@ -561,6 +605,7 @@ void BattleService::BringTrailers() noexcept
         if (watcher.Account.empty())
             continue;
         const GameId cIn = PlaceOf(watcher.World, watcher.Cell);
+        const bool cOnMap = IsOnMap(watcher.World);
         float heading = 0.f;
         if (const auto* pMovement = watcher.pPlayer->GetCharacter() ? m_world.try_get<MovementComponent>(*watcher.pPlayer->GetCharacter()) : nullptr)
             heading = pMovement->Rotation.z;
@@ -569,6 +614,13 @@ void BattleService::BringTrailers() noexcept
         way.At = Now();
         if (way.In != cIn)
         {
+            if (way.In)
+            {
+                way.Hops.push_back({way.In, cIn, way.Last, watcher.Here, way.IsOutdoors, cOnMap, Now()});
+                if (way.Hops.size() > 32)
+                    way.Hops.erase(way.Hops.begin());
+            }
+            way.IsOutdoors = cOnMap;
             way.Was = way.In;
             way.Exit = way.Last;
             way.In = cIn;
@@ -578,12 +630,19 @@ void BattleService::BringTrailers() noexcept
         }
         else if (watcher.World && Flat(way.Last, watcher.Here) > 3000.f)
         {
+            // Out of a door the place comes after the name of the land: that's where they came out
+            if (!way.Hops.empty() && way.Hops.back().To == cIn && !way.Hops.back().FromOutdoors && Now() - way.Hops.back().Since < 5.)
+                way.Hops.back().Entry = watcher.Here;
             way.Crumbs.clear();
             way.IsTold = false;
         }
         // A game names its new cell before its place in it: the door is taken again once that place comes
         if (!watcher.World && Flat(way.Door, watcher.Here) > 20000.f)
+        {
             way.Door = watcher.Here;
+            if (!way.Hops.empty() && way.Hops.back().To == cIn)
+                way.Hops.back().Entry = watcher.Here;
+        }
         way.Last = watcher.Here;
         if (watcher.World && (way.Crumbs.empty() || Flat(way.Crumbs.back(), watcher.Here) > 200.f))
         {
@@ -605,8 +664,13 @@ void BattleService::BringTrailers() noexcept
                 if (IsRally(man.Step))
                 {
                     const GameId cTamriel = IdOf(kSkyrim, kTamriel);
-                    if (man.StoodIn != cTamriel) // out of a house first, at the door their player took
-                        man.StoodIn = cTamriel, man.Stood = watcher.At;
+                    if (man.StoodIn != cTamriel) // out of a house first, by the door they went in at
+                    {
+                        if (!man.Outdoors)
+                            man.Stood = man.Out.X != 0.f || man.Out.Y != 0.f ? man.Out : watcher.At;
+                        man.StoodIn = cTamriel;
+                        man.Outdoors = true;
+                    }
                     const Battle::Spot cSpot{static_cast<float>(man.Step->X), static_cast<float>(man.Step->Y), man.Stood.Z};
                     const float cFar = Flat(man.Stood, cSpot);
                     if (cFar > 50.f)
@@ -617,12 +681,14 @@ void BattleService::BringTrailers() noexcept
                     }
                     if (watcher.World == cTamriel && Flat(man.Stood, watcher.Here) < kBackNear + 1000.f)
                         man.Stood.Z = watcher.Here.Z; // the ground is about as high as where their player is
+                    man.Out = man.Stood;
                 }
                 continue;
             }
             if (!man.StoodIn) // after a new start of the server nobody knows where he was
             {
                 man.StoodIn = cIn;
+                man.Outdoors = cOnMap;
                 man.Stood = watcher.World ? FarSpot(watcher.Here, heading, way.Crumbs, watcher.Here) : way.Door;
                 man.ByDoor = !watcher.World;
                 man.Ready = Now() + 10.;
@@ -630,8 +696,19 @@ void BattleService::BringTrailers() noexcept
             if (!watcher.World && man.StoodIn == cIn && Flat(man.Stood, way.Door) > 20000.f) // put at the outdoor door
                 man.Stood = way.Door, man.ByDoor = true;
             const bool cIsHere = man.StoodIn == cIn;
-            const Battle::Spot cTo = cIsHere ? (watcher.World ? watcher.Here : way.Door) : man.StoodIn == way.Was ? way.Exit : man.Stood;
-            const float cFar = Flat(man.Stood, cTo), cStops = cIsHere && watcher.World ? kAppears : kAtDoor;
+            // The door their player last left this man's place by: that's the way he takes. He never turns up at a door he didn't walk to
+            // (1/1/2027: "if they're in another city they should never be away from their commander")
+            const Hop* pHop = nullptr;
+            for (auto it = way.Hops.rbegin(); !cIsHere && !pHop && it != way.Hops.rend(); ++it)
+            {
+                if (it->From == man.StoodIn)
+                    pHop = &*it;
+            }
+            // From land to land (a city has a land of its own, on the same map) he walks to where their player came in, into a room or out
+            // of one to the door. Without a door to go by, both under the sky, he walks straight to their player
+            const bool cIsAcross = !cIsHere && !pHop && man.Outdoors && cOnMap;
+            const Battle::Spot cTo = cIsHere ? (watcher.World ? watcher.Here : way.Door) : pHop ? (pHop->FromOutdoors && pHop->ToOutdoors ? pHop->Entry : pHop->Exit) : cIsAcross ? watcher.Here : man.Stood;
+            const float cFar = Flat(man.Stood, cTo), cStops = (cIsHere && watcher.World) || cIsAcross ? kAppears : kAtDoor;
             if (cFar > cStops)
             {
                 const float cGoes = std::min(cRan, cFar - cStops + 1.f);
@@ -641,13 +718,38 @@ void BattleService::BringTrailers() noexcept
                 ++walking;
                 furthest = std::max(furthest, cFar - cStops);
             }
-            else if (!cIsHere || (!watcher.World && !man.ByDoor))
+            else if (pHop)
+            {
+                // Not before it's known where their player came out
+                if (Now() - pHop->Since > 2.)
+                {
+                    man.StoodIn = pHop->To;
+                    man.Stood = pHop->Entry;
+                    man.Outdoors = pHop->ToOutdoors;
+                    man.ByDoor = true;
+                    man.Ready = Now() + kThroughDoor;
+                }
+            }
+            else if (cIsAcross)
             {
                 man.StoodIn = cIn;
+                man.ByDoor = false;
+            }
+            else if (!cIsHere && !man.Outdoors && (man.Out.X != 0.f || man.Out.Y != 0.f)) // a room their player never left: out by his own door
+            {
+                man.StoodIn = IdOf(kSkyrim, kTamriel);
+                man.Stood = man.Out;
+                man.Outdoors = true;
+                man.ByDoor = false;
+            }
+            else if (cIsHere && !watcher.World && !man.ByDoor)
+            {
                 man.Stood = way.Door;
                 man.ByDoor = true;
                 man.Ready = Now() + kThroughDoor;
             }
+            if (man.Outdoors)
+                man.Out = man.Stood;
         }
         if (!way.IsTold && walking && furthest / kRuns > 30.f)
         {
@@ -748,29 +850,50 @@ void BattleService::KeepPlatoons() noexcept
             fields >> side >> kind >> base >> std::ws;
             if (fields.peek() == '@')
                 fields.get(), cReadPost();
+            Battle::Spot out{};
+            bool hasOut = false;
+            if (fields && fields.peek() == '^') // "^x:y:z": where he was under the sky
+            {
+                char first = 0, second = 0, third = 0;
+                fields >> first >> out.X >> second >> out.Y >> third >> out.Z >> std::ws;
+                hasOut = static_cast<bool>(fields);
+            }
             if (fields && std::getline(fields, account) && side < BattleSide::All().size() && base)
+            {
                 m_trailers.push_back({account, static_cast<uint8_t>(side), static_cast<uint8_t>(kind), base, {}, {}, {}, from});
+                if (hasOut)
+                {
+                    Trailer& man = m_trailers.back();
+                    man.Stood = man.Out = out;
+                    man.StoodIn = IdOf(kSkyrim, kTamriel);
+                    man.Outdoors = true;
+                }
+            }
         }
         m_platoonText = std::move(saved);
         spdlog::info("Platoon: {} men are still out with their players", m_trailers.size());
         return;
     }
     std::string text;
-    const auto cAdd = [&](uint8_t aSide, uint8_t aKind, uint32_t aBase, const std::string& acAccount, const Post& acFrom) {
-        if (aBase && !acAccount.empty())
-            text += fmt::format("{} {} {} @{}:{}:{:.0f} {}\n", aSide, aKind, aBase, acFrom.Is, acFrom.Id, acFrom.Full, acAccount);
+    const auto cAdd = [&](uint8_t aSide, uint8_t aKind, uint32_t aBase, const std::string& acAccount, const Post& acFrom, const Battle::Spot& acOut) {
+        if (!aBase || acAccount.empty())
+            return;
+        text += fmt::format("{} {} {} @{}:{}:{:.0f} ", aSide, aKind, aBase, acFrom.Is, acFrom.Id, acFrom.Full);
+        if (acOut.X != 0.f || acOut.Y != 0.f) // to the nearest 500, the file isn't written at every step
+            text += fmt::format("^{:.0f}:{:.0f}:{:.0f} ", std::round(acOut.X / 500.f) * 500.f, std::round(acOut.Y / 500.f) * 500.f, std::round(acOut.Z / 100.f) * 100.f);
+        text += acAccount + "\n";
     };
     for (const auto& [_, man] : m_platoon)
     {
         if (!man.IsBack)
-            cAdd(man.Side, man.Kind, man.Base, man.Account, man.From);
+            cAdd(man.Side, man.Kind, man.Base, man.Account, man.From, man.Outdoors ? man.At : man.Out);
     }
     for (const Trailer& man : m_trailers)
-        cAdd(man.Side, man.Kind, man.Base, man.Account, man.From);
+        cAdd(man.Side, man.Kind, man.Base, man.Account, man.From, man.Out);
     for (const auto& [_, trail] : m_trails)
     {
         for (const Trailer& man : trail.Men)
-            cAdd(man.Side, man.Kind, man.Base, man.Account, man.From);
+            cAdd(man.Side, man.Kind, man.Base, man.Account, man.From, man.Out);
     }
     for (const Leaving& man : m_leaving)
         text += fmt::format("gone {} {} {}:{}:{:.0f} {:.0f} {:.0f}\n", man.Side, man.Kind, man.From.Is, man.From.Id, man.From.Full, man.At.X, man.At.Y);

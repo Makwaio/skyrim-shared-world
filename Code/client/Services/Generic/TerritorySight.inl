@@ -211,6 +211,8 @@ void TerritoryService::DrawSight(ImDrawList& aList, float aWidth, float aHeight)
     // Friends below, then enemies, their own men on top. Of a kind the larger ones first
     const auto cRank = [](const Group& acOne) {
         static constexpr int s_rank[] = {4, 1, 1, 3, 2};
+        if (acOne.What >= Unit::kCheckpoint && acOne.What <= Unit::kAmbush)
+            return 6;
         return acOne.Is >= Unit::kPost ? 0 : acOne.What >= Unit::kCourier && acOne.What <= Unit::kTrebuchet ? 5 : s_rank[acOne.Is % 5];
     };
     std::sort(groups.begin(), groups.end(), [&](const Group& acOne, const Group& acOther) { return cRank(acOne) != cRank(acOther) ? cRank(acOne) < cRank(acOther) : acOne.Men > acOther.Men; });
@@ -234,6 +236,35 @@ void TerritoryService::DrawSight(ImDrawList& aList, float aWidth, float aHeight)
             cBox(1.f * cU, cBond == Unit::kEnemy ? kEnemyColor : side.Edge, 1.f);
             cBox(0.f, side.Fill, 1.f);
             cPen.Write(12.f, group.X, group.Y + 4.4f * cU, cMen, ToInk(kWhite, cAlpha), 0.5f, 0.7f);
+        }
+        else if (group.What >= Unit::kCheckpoint && group.What <= Unit::kAmbush)
+        {
+            // The icon that was put on the War Table, its point where they are to be (01/01/2027)
+            static constexpr uint32_t s_fills[] = {0x1F5A33, 0x274A78, 0x6D5416, 0x6E1F1A};
+            constexpr uint32_t kGold = 0xD9A945;
+            const float cX = group.X, cY = group.Y - 17.f * cU, cR = 8.5f * cU, cLine = 1.7f * cU;
+            const ImU32 cInk = ToInk(kPale, cAlpha);
+            aList.AddCircleFilled(ImVec2(cX, cY), cR + 2.6f * cU, ToInk(0x000000, 0.85f * cAlpha), 24);
+            aList.AddTriangleFilled(ImVec2(cX - 4.f * cU, cY + cR), ImVec2(cX + 4.f * cU, cY + cR), ImVec2(group.X, group.Y), ToInk(kGold, cAlpha));
+            aList.AddCircleFilled(ImVec2(cX, cY), cR + 1.4f * cU, ToInk(kGold, cAlpha), 24);
+            aList.AddCircleFilled(ImVec2(cX, cY), cR, ToInk(s_fills[group.What - Unit::kCheckpoint], cAlpha), 24);
+            const auto cStroke = [&](float aX, float aY, float aToX, float aToY) { aList.AddLine(ImVec2(cX + aX * cU, cY + aY * cU), ImVec2(cX + aToX * cU, cY + aToY * cU), cInk, cLine); };
+            if (group.What == Unit::kCheckpoint) // a flag
+            {
+                cStroke(-3.f, -5.5f, -3.f, 5.5f);
+                aList.AddTriangleFilled(ImVec2(cX - 3.f * cU, cY - 5.5f * cU), ImVec2(cX + 5.f * cU, cY - 2.5f * cU), ImVec2(cX - 3.f * cU, cY + 0.5f * cU), cInk);
+            }
+            else if (group.What == Unit::kGuard) // a shield
+                cStroke(-4.5f, -4.5f, 4.5f, -4.5f), cStroke(-4.5f, -4.5f, -4.f, 1.5f), cStroke(4.5f, -4.5f, 4.f, 1.5f), cStroke(-4.f, 1.5f, 0.f, 5.5f), cStroke(4.f, 1.5f, 0.f, 5.5f);
+            else if (group.What == Unit::kRounds) // there and back
+                cStroke(-5.f, -2.2f, 5.f, -2.2f), cStroke(5.f, -2.2f, 2.2f, -5.f), cStroke(5.f, 2.2f, -5.f, 2.2f), cStroke(-5.f, 2.2f, -2.2f, 5.f);
+            else // the way into a cave, and a blade in it
+            {
+                cStroke(-5.5f, 5.f, -4.5f, -1.5f), cStroke(-4.5f, -1.5f, 0.f, -5.5f), cStroke(0.f, -5.5f, 4.5f, -1.5f), cStroke(4.5f, -1.5f, 5.5f, 5.f);
+                cStroke(0.f, -2.f, 0.f, 5.f), cStroke(-2.f, 2.5f, 2.f, 2.5f);
+            }
+            if (group.Men > 1)
+                cPen.Write(12.f, cX + cR + 3.f * cU, cY, Count(group.Men), ToInk(kPale, cAlpha));
         }
         else if (group.What >= Unit::kCourier && group.What <= Unit::kTrebuchet)
         {
@@ -305,7 +336,9 @@ void TerritoryService::DrawSight(ImDrawList& aList, float aWidth, float aHeight)
     static constexpr const char* s_many[] = {"soldiers", "soldiers", "couriers", "spies", "thieves", "wagon guards", "rams", "trebuchets", "soldiers"};
     const size_t cKind = std::min<size_t>(pPointed->What, std::size(s_ones) - 1);
     const char* const cpWith = pPointed->What == Unit::kCommander ? " with their commander" : pPointed->What == Unit::kPatrol ? " on patrol" : "";
-    const std::string cWhat = fmt::format("{} {}{}{}", Count(cMen), cMen == 1 ? s_ones[cKind] : s_many[cKind], pPointed->Is >= Unit::kPost ? cMen == 1 ? " holds this place" : " hold this place" : cpWith, s_bonds[pPointed->Is % 5]);
+    static constexpr const char* s_told[] = {" at a checkpoint", " on guard", " on their patrol", " in ambush"};
+    const bool cIsTold = pPointed->What >= Unit::kCheckpoint && pPointed->What <= Unit::kAmbush;
+    const std::string cWhat = cIsTold ? fmt::format("{} {}{}{}", Count(cMen), cMen == 1 ? "soldier" : "soldiers", s_told[pPointed->What - Unit::kCheckpoint], s_bonds[pPointed->Is % 5]) : fmt::format("{} {}{}{}", Count(cMen), cMen == 1 ? s_ones[cKind] : s_many[cKind], pPointed->Is >= Unit::kPost ? cMen == 1 ? " holds this place" : " hold this place" : cpWith, s_bonds[pPointed->Is % 5]);
     const float cHalf = std::max(cPen.Wide(16.f, cWho), cPen.Wide(15.f, cWhat)) / 2.f + 14.f * cU, cTop = pPointed->Y + 13.f * cU;
     cPen.Plate(pPointed->X, cHalf, cTop, cTop + 40.f * cU, 0.85f);
     cPen.Write(16.f, pPointed->X, cTop + 16.f * cU, cWho, ToInk(kWhite, 1.f), 0.5f);
@@ -313,6 +346,42 @@ void TerritoryService::DrawSight(ImDrawList& aList, float aWidth, float aHeight)
 }
 
 // ---- Lookouts and enemies in the land --------------------------------------------------------------------------------------
+
+// A small cave mouth where soldiers can hide (Hideouts.h), its name when it is pointed at
+void TerritoryService::DrawHideouts(ImDrawList& aList, float aWidth, float aHeight) const noexcept
+{
+    const Pen cPen(aList, aHeight);
+    const float cU = cPen.Unit;
+    const ImVec2 cMouse(m_isPad ? aWidth / 2.f : m_cursor[0] * aWidth, m_isPad ? aHeight / 2.f : m_cursor[1] * aHeight);
+    const Hideout* pPointed = nullptr;
+    ImVec2 pointed{};
+    float closest = 11.f * cU;
+    for (const Hideout& cave : Hideout::All())
+    {
+        const auto cAt = OnMap(cave.X, cave.Y, cave.Z, aWidth, aHeight);
+        const float cAlpha = cAt ? 0.9f * m_strength * GetRoom(cAt->x / cU, aWidth / cU) : 0.f;
+        if (cAlpha <= 0.01f)
+            continue;
+        const auto cMouth = [&](float aWide, float aHigh, uint32_t aColor) {
+            const ImU32 cInk = ToInk(aColor, cAlpha);
+            const float cFloor = cAt->y + 5.f * cU;
+            aList.AddCircleFilled(ImVec2(cAt->x, cFloor - aHigh + aWide), aWide, cInk, 16);
+            aList.AddRectFilled(ImVec2(cAt->x - aWide, cFloor - aHigh + aWide), ImVec2(cAt->x + aWide, cFloor), cInk);
+        };
+        cMouth(8.f * cU, 12.5f * cU, 0x14100C);
+        cMouth(6.8f * cU, 11.2f * cU, 0x8D8576);
+        cMouth(3.4f * cU, 6.5f * cU, 0x0B0A09);
+        if (const float cFar = std::hypot(cAt->x - cMouse.x, cAt->y - cMouse.y); cFar < closest)
+            closest = cFar, pPointed = &cave, pointed = *cAt;
+    }
+    if (!pPointed || m_isOnMark || m_pointing > 0.3f)
+        return;
+    const std::string cName = pPointed->cpName, cWhat = "a cave where soldiers can hide";
+    const float cHalf = std::max(cPen.Wide(16.f, cName), cPen.Wide(15.f, cWhat)) / 2.f + 14.f * cU, cTop = pointed.y + 12.f * cU;
+    cPen.Plate(pointed.x, cHalf, cTop, cTop + 40.f * cU, 0.85f);
+    cPen.Write(16.f, pointed.x, cTop + 16.f * cU, cName, ToInk(0xFFFFFF, 1.f), 0.5f);
+    cPen.Write(15.f, pointed.x, cTop + 34.f * cU, cWhat, ToInk(0xE4E1D8, 1.f), 0.5f);
+}
 
 // The places where an outpost can stand, at most two in each territory: a grey tower where nobody has built one or nobody is in it that they know
 // of, else in the color of who holds it, with a line around everything one sees from up there

@@ -26,10 +26,10 @@
 #include <mutex>
 #include <vector>
 
-// What a look at sixty of the game's swings said (30/12): in third person the shoulder goes 40 to 65 units with a blow, in first
-// person only 8 to 15, so the arm waves and nobody seems to stand behind it. And with one hand the blow counts at 0.37 s while the
-// blade is only seen to pass at 0.45 to 0.6 s. So here: the eyes and arms go with the blade, whatever animation plays, and what is
-// felt of a blow waits until the blade is really there.
+// With one hand the blow counts at 0.37 s while the blade is only seen to pass at 0.45 to 0.6 s, so what is felt of a blow waits until
+// the blade is really there.
+// 01/01/2027: "make weapons swing normally". Nothing here touches the player's own swing: their arms, their eyes and the speed of
+// their animation are the game's. What is shown of a blow is shown on whoever is struck
 namespace
 {
 using Clock = std::chrono::steady_clock;
@@ -591,7 +591,8 @@ TUpdateAnimation* TakeOver(const void* apObject, TUpdateAnimation* apHook) noexc
 
 void Freeze(uint32_t aWho, float aSeconds) noexcept
 {
-    if (aSeconds <= 0.f)
+    const PlayerCharacter* pOwn = PlayerCharacter::Get();
+    if (aSeconds <= 0.f || (pOwn && aWho == pOwn->formID)) // one's own swing is never stopped or hurried
         return;
     std::scoped_lock _(s_lock);
     auto it = std::find_if(s_stops.begin(), s_stops.end(), [&](const Stop& acStop) { return acStop.Who == aWho; });
@@ -631,12 +632,6 @@ std::optional<HitFeel::Touch> StruckAt(uint32_t aBy, uint32_t aWhom) noexcept
             return touch;
     }
     return std::nullopt;
-}
-
-bool IsSwinging(const Actor* apActor) noexcept
-{
-    const uint32_t cState = apActor->actorState.GetAttackState();
-    return cState >= 1 && cState <= 7;
 }
 
 // The blade in the eyes' own axes, or before the body in third person
@@ -762,9 +757,6 @@ void Show(const Blow& acBlow, PlayerCharacter* apPlayer, NiAVObject* apEyes, con
 
     if (cIsMine && !acBlow.IsShot && cIsFirst)
     {
-        // The blade meets something: the eyes are held back for a moment and go down with it
-        const Vec cGoes = s_blade > 1.f ? s_bladeWay / s_blade : Vec{0.f, 1.f, 0.f};
-        s_lean.Speed += Vec{0.35f - cGoes.z * 0.5f, 0.45f * cGoes.x, -0.55f * cGoes.x} * ((acBlow.IsBlocked ? -1.4f : 1.f) * force * kJolt);
         if (acBlow.IsPower || acBlow.IsKill || cWeight.Force > 1.2f)
             Thud(pAt, (acBlow.IsKill ? 0.55f : 0.35f) * std::min(1.f, force));
     }
@@ -1402,7 +1394,6 @@ void HitFeel::Draw() noexcept
 
     WatchBlade(pPlayer, pRoot, cDelta);
     const float cReal = KindOf(pPlayer) == kFist ? 300.f : 500.f; // slower is only on its way back for the swing
-    const bool cSwings = IsSwinging(pPlayer) && !SpecialAttackService::IsHeld();
 
     {
         std::scoped_lock _(s_lock);
@@ -1461,20 +1452,12 @@ void HitFeel::Draw() noexcept
     const uint32_t cDrawn = pPlayer->actorState.GetWeaponState();
     const bool cFistsUp = cDrawn >= 2 && cDrawn <= 4 && !pPlayer->actorState.IsKnockedDown() && LowOf(pPlayer->formID) < 0.3f && HasBareHands(pPlayer);
     s_fistsUp = std::clamp(s_fistsUp + (cFistsUp ? cDelta : -cDelta) * 6.f, 0.f, 1.f);
-    if (s_fistsUp > 0.f && wish.All > 0.f)
+    if (s_fistsUp > 0.f && wish.All > 0.f && !cIsFirst) // through one's own eyes the hands are the game's
         CloseFists(pPlayer->GetNiNode(), s_fistsUp, cIsFirst);
 
-    // The own eyes and arms. In their axes: x to the right, y ahead, z up
+    // The own eyes, for movements and for blows taken, never for one's own swing. In their axes: x to the right, y ahead, z up
     const float cEyesHow = wish.All * wish.Eyes * (cIsFirst ? 1.f : 0.45f);
     Vec lean{}, push{};
-    if (cSwings && s_blade > 60.f)
-    {
-        const float cHow = std::min(1.f, s_blade / 2250.f);
-        const Vec cGoes = s_bladeWay / s_blade;
-        // To the right with a blade that goes right, down with one that goes down, and a little over to that side
-        lean = Vec{cGoes.z * 2.6f, cGoes.x * 2.8f, -cGoes.x * 3.2f} * cHow;
-        push = Vec{cGoes.x * 1.5f, 2.6f, cGoes.z * 1.2f} * cHow;
-    }
     if (cNow < s_wanted.Until)
     {
         lean += s_wanted.Lean;
@@ -1494,11 +1477,8 @@ void HitFeel::Draw() noexcept
         NiNode* pArms = pPlayer->GetNiNode();
         if (!IsSame(PlacedOf(pArms), s_lastArms))
         {
-            // They go with the eyes, and further: from the shoulders, which are a bit under and behind them
-            const float cMore = 1.f + 1.7f * wish.Arms;
-            const Vec cShoulders = head.At + head.World * Vec{0.f, -6.f, -16.f};
+            // They go with the eyes and no further, so on the screen they stay where the game's animation has them
             MoveAll(pArms, About(cSpin), head.At, cBy);
-            MoveAll(pArms, About(cSpin * (cMore - 1.f)), cShoulders, cBy * (0.9f * wish.Arms));
             s_lastArms = PlacedOf(pArms);
         }
     }

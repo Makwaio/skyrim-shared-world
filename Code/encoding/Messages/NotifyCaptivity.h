@@ -28,7 +28,7 @@ struct NotifyCaptivity final : ServerMessage
 
     bool operator==(const NotifyCaptivity& acRhs) const noexcept
     {
-        return GetOpcode() == acRhs.GetOpcode() && Now == acRhs.Now && IsMine == acRhs.IsMine && Why == acRhs.Why && Law == acRhs.Law && Cell == acRhs.Cell && At == acRhs.At && Seconds == acRhs.Seconds && OreLeft == acRhs.OreLeft && Ransom == acRhs.Ransom && Gear == acRhs.Gear && IsChained == acRhs.IsChained && World == acRhs.World && Post == acRhs.Post && Reach == acRhs.Reach && Partner == acRhs.Partner;
+        return GetOpcode() == acRhs.GetOpcode() && Now == acRhs.Now && IsMine == acRhs.IsMine && Why == acRhs.Why && Law == acRhs.Law && Cell == acRhs.Cell && At == acRhs.At && Seconds == acRhs.Seconds && OreLeft == acRhs.OreLeft && Ransom == acRhs.Ransom && Gear == acRhs.Gear && IsChained == acRhs.IsChained && World == acRhs.World && Post == acRhs.Post && Reach == acRhs.Reach && Partner == acRhs.Partner && IsHall == acRhs.IsHall;
     }
 
     uint8_t Now{};
@@ -41,6 +41,7 @@ struct NotifyCaptivity final : ServerMessage
     uint32_t OreLeft{};
     uint32_t Ransom{};
     Inventory Gear{};
+    bool IsHall{}; // no barred jail there: a hall of a new city, and its way out is locked on them
     // Ankle chains, see Chains.h on the server
     bool IsChained{};
     GameId World{};                // at work under the sky in this world: At is there, and Cell is nothing

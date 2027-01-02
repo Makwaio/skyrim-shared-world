@@ -310,6 +310,7 @@ struct Wearer
     Place ToBody[kFixed];
     Cape Swing;
     std::vector<V> Lies, LiesFit;
+    std::vector<V> LiesHooded; // the points of the cloth in front in its wide form, for hoods
     std::vector<uint8_t> LiesHost;
     std::vector<Place> SwingStands, LiesStands; // of the bone each point hangs on, in the files
     std::shared_ptr<std::vector<Place>> SwingPlaces, LiesPlaces;
@@ -377,6 +378,7 @@ void LetGo(Wearer& aWearer) noexcept
     aWearer.SwingPlaces = aWearer.LiesPlaces = nullptr;
     aWearer.Swing.Rest.clear();
     aWearer.Lies.clear();
+    aWearer.LiesHooded.clear();
     aWearer.pFixed = nullptr;
     aWearer.IsPosed = false;
 }
@@ -400,6 +402,9 @@ bool Take(Wearer& aWearer, NiAVObject* apShape, const Skin& acSkin) noexcept
             return false;
     // The points of a model are counted from its own middle
     const Place cToFile = kBonesInFile[0].Stands * acSkin.pData[0].ToBone;
+    if (!cIsSwing && std::strstr(NameOf(apShape), ":Hooded") && aWearer.LiesHooded.empty())
+        for (int i = 0; i < points; ++i)
+            aWearer.LiesHooded.push_back(cToFile * (acSkin.pData[kFixed + i].ToBone.Back() * acSkin.pData[kFixed + i].Mid));
     auto& places = cIsSwing ? aWearer.SwingPlaces : aWearer.LiesPlaces;
     if (!places)
     {
@@ -701,6 +706,31 @@ void Look(Wearer& aWearer, Clock::time_point aNow) noexcept
     }
     if (aWearer.Shapes.empty())
         return;
+    // The red cloth behind the neck and the gold cloth in front have a second form, "...:Hooded", worn with a hood. The hoods
+    // are the game's temple hood: six bones, the head, the upper back, both collar bones and both upper arm twists.
+    const auto cHood = [](const Found& acFound) {
+        if (acFound.Its.Count != 6 || (Of<uint32_t>(acFound.pShape, kFlags) & kHidden))
+            return false;
+        int has = 0;
+        for (uint32_t i = 0; i < 6; ++i)
+            for (const char* cpBone : {"NPC Head ", "NPC Spine2 ", "UpperarmTwist1"})
+                if (acFound.Its.pBones[i] && std::strstr(NameOf(acFound.Its.pBones[i]), cpBone))
+                    ++has;
+        return has == 4;
+    };
+    const bool cIsHooded = std::any_of(s_clothes.begin(), s_clothes.end(), cHood);
+    for (const Found& cape : s_capes)
+    {
+        const std::string cName = NameOf(cape.pShape);
+        const bool cIsWide = cName.ends_with(":Hooded");
+        const std::string cOther = (cName.ends_with(":Mantle") ? cName.substr(0, cName.size() - 7) : cName) + ":Hooded";
+        if (!cIsWide && std::none_of(s_capes.begin(), s_capes.end(), [&](const Found& acFound) { return cOther == NameOf(acFound.pShape); }))
+            continue;
+        if (cIsWide == cIsHooded)
+            Of<uint32_t>(cape.pShape, kFlags) &= ~kHidden;
+        else
+            Of<uint32_t>(cape.pShape, kFlags) |= kHidden;
+    }
     if (aWearer.Swing.Columns == kColumns)
         for (const Found& found : s_clothes)
             if (!(Of<uint32_t>(found.pShape, kFlags) & kHidden) && IsTail(found.Its))
@@ -780,7 +810,7 @@ void Look(Wearer& aWearer, Clock::time_point aNow) noexcept
     ++s_running;
     aWearer.IsRunning = true;
     aWearer.PendingKey = clothes;
-    aWearer.Pending = std::async(std::launch::async, [raws, cape = aWearer.Swing, lies = aWearer.Lies, isOver = isOurs && cHasLies, isAsMade = isMade]() mutable -> FittingPtr {
+    aWearer.Pending = std::async(std::launch::async, [raws, cape = aWearer.Swing, lies = cIsHooded && !aWearer.LiesHooded.empty() ? aWearer.LiesHooded : aWearer.Lies, isOver = isOurs && cHasLies, isAsMade = isMade]() mutable -> FittingPtr {
         const auto cBegan = Clock::now();
         const Armor cArmor = Worked(*raws);
         auto fitting = std::make_shared<Fitting>();

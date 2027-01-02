@@ -704,6 +704,7 @@ void War::WatchBarracks(double aSeconds) noexcept
                 continue;
             AddTo(place, *cHolder, cMix, men);
             m_posts[cPost].Ready += men;
+            m_posts[cPost].Made += men;
             m_bursts.push_back({place, flag, *cHolder, pole.Raises, men});
             m_news.push_back(std::to_string(men) + " " + MenOf(*cHolder) + " come out of the rooms of a barracks in " + NameOf(place) + " to throw " + BattleSide::TheMen(pole.Raises) + " out");
         }
@@ -846,19 +847,24 @@ void War::Recruit(double aSeconds) noexcept
         {
             if (post.MoreFor != *cHolder)
                 post.More = 0;
-            post.MoreDue += aSeconds * m_rules.Trains * camp.Speed;
+            post.Pace = m_rules.Trains * camp.Speed;
+            post.MoreDue += aSeconds * post.Pace;
             for (; post.More && post.MoreDue >= cEvery; post.MoreDue -= cEvery)
             {
                 const uint32_t cOut = std::min(post.More, cStands);
                 AddTo(cPlace, *cHolder, post.MoreAre, cOut);
                 CountNew(cPlace, *cHolder, post.MoreAre, cOut);
                 post.Ready += cOut;
+                post.Made += cOut;
                 post.More -= cOut;
             }
             if (!post.More)
                 post.MoreDue = 0.;
         }
-        if (ReadyAt(cPlace) >= cMost || (cAttackers && !m_rules.Battles.IsOn) || IsPaused(cPlace))
+        const bool cEndless = m_played.count(*cHolder) != 0 && IsEndless(*cHolder) && IsRaiding(*cHolder);
+        // Out of a raid the infinite button makes only what waiting commanders still lack (Supply)
+        const bool cSupplies = !cEndless && m_owed.count(*cHolder) != 0;
+        if ((ReadyAt(cPlace) >= cMost && !cEndless) || (cAttackers && !m_rules.Battles.IsOn) || IsPaused(cPlace) || !TrainsByItself(*cHolder, cPlace))
         {
             post.Due = 0.;
             continue;
@@ -867,29 +873,45 @@ void War::Recruit(double aSeconds) noexcept
         const auto flags = FlagsAt(cPlace);
         const auto cShut = cAttackers ? static_cast<uint32_t>(std::count_if(flags.begin(), flags.empty() ? flags.end() : flags.end() - 1, [&](const Flagpole& acFlag) { return acFlag.Side != *cHolder || (acFlag.Raises != Flagpole::kNobody && acFlag.Up >= 0.5); })) : 0u;
         const uint32_t cOpen = cStands - std::min(cStands, cShut);
-        post.Due += aSeconds * m_rules.Trains * camp.Speed * (cIsFront(*cHolder, cPlace) ? kFrontPace : 1.);
+        post.Pace = m_rules.Trains * camp.Speed * (cIsFront(*cHolder, cPlace) ? kFrontPace : 1.);
+        post.Due += aSeconds * post.Pace;
         for (; post.Due >= cEvery; post.Due -= cEvery)
         {
             // In the middle of a fight only as long as they can be paid
-            for (uint32_t left = cOpen; left && ReadyAt(cPlace) < cMost; --left)
+            for (uint32_t left = cOpen; left && (!cSupplies || m_owed.count(*cHolder)) && (cEndless || ReadyAt(cPlace) < cMost); --left)
             {
-                const bool cIsQueued = QueueOf(*cHolder, cPlace) != nullptr; // somebody says who comes out here
+                const bool cIsQueued = !cSupplies && QueueOf(*cHolder, cPlace) != nullptr; // somebody says who comes out here
                 const int cQueued = cIsQueued ? NextInQueue(*cHolder, cPlace) : -1;
                 if (cIsQueued && cQueued < 0)
                     break;
-                if (m_treasury.IsOn() && !cIsQueued && !cAttackers && ReadyAt(cPlace) >= m_rules.Posts.Garrison && m_treasury.Of(*cHolder).Chest < m_treasury.PriceOf(*cHolder) * ((HomeGold(*cHolder) > 0. ? m_rules.Posts.TinyReserve : m_rules.Posts.Reserve) + 1.))
+                if (m_treasury.IsOn() && !cIsQueued && !cEndless && !cSupplies && !cAttackers && ReadyAt(cPlace) >= m_rules.Posts.Garrison && m_treasury.Of(*cHolder).Chest < m_treasury.PriceOf(*cHolder) * ((HomeGold(*cHolder) > 0. ? m_rules.Posts.TinyReserve : m_rules.Posts.Reserve) + 1.))
                     break; // the rest is for the walls
                 if (need && !cAttackers && m_treasury.IsOn() && SavesOf(*cHolder) > 0. && m_treasury.Of(*cHolder).Chest < SavesOf(*cHolder) + m_treasury.PriceOf(*cHolder))
                     break; // somebody at the War Table saves up for something
                 // Whoever fills every garrison first never marches: half of the gold is for those who gather
-                if (m_treasury.IsOn() && !cIsQueued && need == 1 && m_rules.Diplomacy && (cPlace >= m_cities.size() || backs[*cHolder] < BattleRoad::kPlaces) && cHasFront(*cHolder) && !cIsFront(*cHolder, cPlace) &&
+                if (m_treasury.IsOn() && !cIsQueued && !cEndless && !cSupplies && need == 1 && m_rules.Diplomacy && (cPlace >= m_cities.size() || backs[*cHolder] < BattleRoad::kPlaces) && cHasFront(*cHolder) && !cIsFront(*cHolder, cPlace) &&
                     m_treasury.Of(*cHolder).Chest < m_treasury.PriceOf(*cHolder) * kFrontGold && std::uniform_real_distribution<double>(0., 1.)(m_random) < 0.5)
                     break;
-                if (m_treasury.IsOn() && !cIsQueued && need == 3 && cHasFront(*cHolder) && (m_rules.Diplomacy || ReadyAt(cPlace) >= m_rules.Posts.Garrison) && m_treasury.Of(*cHolder).Chest < m_treasury.PriceOf(*cHolder) * kFrontGold)
+                if (m_treasury.IsOn() && !cIsQueued && !cEndless && !cSupplies && need == 3 && cHasFront(*cHolder) && (m_rules.Diplomacy || ReadyAt(cPlace) >= m_rules.Posts.Garrison) && m_treasury.Of(*cHolder).Chest < m_treasury.PriceOf(*cHolder) * kFrontGold)
                     break; // and this is for those who gather
-                const auto cMix = TrainsAt(*cHolder, cPlace);
+                auto cMix = TrainsAt(*cHolder, cPlace);
+                if (cEndless && !cIsQueued)
+                {
+                    // without end: any common sort this place can put out, each as likely as the next
+                    std::vector<size_t> sorts;
+                    for (size_t kind = 0; kind < cMix.size(); ++kind)
+                    {
+                        if (MayQueue(*cHolder, cPlace, kind) && WarBalance::kMost[*cHolder][kind] >= 100)
+                            sorts.push_back(kind);
+                    }
+                    if (!sorts.empty())
+                    {
+                        cMix = {};
+                        cMix[sorts[std::uniform_int_distribution<size_t>(0, sorts.size() - 1)(m_random)]] = 100;
+                    }
+                }
                 const bool cIsPaid = m_treasury.Buy(*cHolder, PriceFactor(*cHolder, cMix));
-                if (!cIsPaid && cIsQueued)
+                if (!cIsPaid && (cIsQueued || cSupplies))
                     break; // they wait for the gold
                 if (cIsQueued)
                     CountQueued(cPlace, cQueued);
@@ -898,6 +920,9 @@ void War::Recruit(double aSeconds) noexcept
                 AddTo(cPlace, *cHolder, cIsPaid ? cMix : HasRange(cPlace) ? WarMix::kPoor : BattleSide::Mix{100}, 1.);
                 CountNew(cPlace, *cHolder, cIsPaid ? cMix : HasRange(cPlace) ? WarMix::kPoor : BattleSide::Mix{100}, 1.);
                 post.Ready += 1.;
+                ++post.Made;
+                if (const auto it = m_owed.find(*cHolder); cSupplies && it != m_owed.end() && !--it->second)
+                    m_owed.erase(it);
             }
         }
     }
@@ -2388,7 +2413,8 @@ void War::Rest(double aSeconds) noexcept
         const bool cMeets = cGathers && army.Walk.GetWay() >= army.MeetsAt;
         if (cGathers)
             army.HasCamped = true; // that's their camp
-        const bool cWaits = army.Rests > 0. || cMeets || army.Lags || army.IsWorking;
+        army.Awaits = std::max(0., army.Awaits - aSeconds);
+        const bool cWaits = army.Rests > 0. || cMeets || army.Lags || army.IsWorking || army.Awaits > 0.;
         army.Walk.Halt(cWaits);
         if (army.Rests <= 0.)
             continue;
@@ -2601,28 +2627,14 @@ std::string War::TitleOf(uint8_t aSide) noexcept
     return side.Decides ? std::string("the Dragonborn") : std::string("the ") + WarRanks::Of(aSide, WarRanks::kLeader) + " of " + side.cpName;
 }
 
-BattleSide::Mix War::Rise(uint8_t aSide, const BattleSide::Mix& acMix, double aMen, bool aHasWon, size_t aWhere) noexcept
-{
-    if (m_rules.Rises <= 0. || aMen < 1.)
-        return acMix;
-    const WarMix::Men cWere = WarMix::Of(WarMix::IsEmpty(acMix) ? WarMix::Usual(aSide) : acMix, aMen);
-    const WarMix::Men cAre = WarMix::Raise(cWere, aHasWon ? m_rules.Rises : m_rules.Rises / 2.);
-    const auto cRose = static_cast<uint32_t>(std::floor(cAre[5] - cWere[5]));
-    if (!cRose)
-        return acMix;
-    if (aWhere < BattleRoad::kPlaces && cRose > 1)
-        m_news.push_back(std::to_string(cRose) + " " + MenOf(aSide) + " who fought at " + NameOf(aWhere) + " have risen to " + WarRanks::Of(aSide, WarRanks::kElite));
-    return WarMix::Parts(cAre);
-}
-
-void War::RiseAt(size_t aPlace) noexcept
+// A place that won and has no commander: one of its best takes over. Nobody rises in rank otherwise (2/1/2027)
+void War::FillCommand(size_t aPlace) noexcept
 {
     const auto cHolder = aPlace < BattleRoad::kPlaces ? HolderOf(aPlace) : std::nullopt;
     const double cMen = std::floor(ReadyAt(aPlace));
-    if (!cHolder || cMen < 1. || m_rules.Rises <= 0.)
+    if (!cHolder || cMen < 1.)
         return;
-    const BattleSide::Mix cAre = Rise(*cHolder, StockAt(aPlace), cMen, true, aPlace);
-    m_stock[aPlace] = {*cHolder, WarMix::Of(cAre, cMen)};
+    m_stock[aPlace] = {*cHolder, WarMix::Of(StockAt(aPlace), cMen)};
     if (const auto it = m_leaderless.find(aPlace); it != m_leaderless.end() && it->second)
     {
         const uint32_t cUp = std::min(it->second, static_cast<uint32_t>(std::floor(m_stock[aPlace].second[5])));
@@ -2848,7 +2860,8 @@ void War::SetOwner(size_t aCity, uint8_t aSide) noexcept
     Treasury::Till& till = m_treasury.At(TillOf(aCity));
     till.Gold = till.Since = 0.;
     m_captives.Fall(aCity, aSide, [&](uint8_t aWhose) { return aWhose == aSide || GetRelation(aWhose, aSide) == Relation::kAlly; }, [&](const Captives::Captive& acCaptive) { return HoursTo(aCity, acCaptive.Home); });
-    if (cHeSits)
+    // A player's side took it in a battle: its leader gets out with what's left of them, and has to be run down
+    if (cHeSits && !(m_flightMen && m_played.count(aSide) && LeaderFlees(cBefore, aSide, aCity, *m_flightMen)))
         HeadFalls(cBefore, aSide, aCity);
     // He is taken, or he gets away
     if (cRuled && !TakePrisoner(aCity, cBefore, *cRuled, aSide))
@@ -3745,7 +3758,7 @@ void War::SetClock(double aHour, double aTimeScale) noexcept
 
 bool War::IsHiding(const Army& acArmy) const noexcept
 {
-    return BattleSide::All()[acArmy.Side].IsNocturnal && acArmy.Is == State::kMarch && acArmy.Walk.IsOn() && DarkFor(m_clock, acArmy.Walk.GetRoad().GetLength() - acArmy.Walk.GetWay() < kCloseBy) <= 0.;
+    return HidesIn(acArmy) || (BattleSide::All()[acArmy.Side].IsNocturnal && acArmy.Is == State::kMarch && acArmy.Walk.IsOn() && DarkFor(m_clock, acArmy.Walk.GetRoad().GetLength() - acArmy.Walk.GetWay() < kCloseBy) <= 0.);
 }
 
 double War::TimeOf(const Army& acArmy) const noexcept
@@ -4689,7 +4702,6 @@ void War::EndField(Field& aField) noexcept
         army.Passed.insert(aField.Id);
         army.Passed.insert(all.begin(), all.end());
         const uint32_t cLeft = army.Left.value_or(army.Walk.GetAlive());
-        Dress(&army, Rise(army.Side, army.Mix, cLeft, cHasWon, BattleRoad::kPlaces));
         const bool cIsEnough = army.Why != Purpose::kAttack || !m_rules.Posts.IsOn || cLeft >= m_rules.Posts.GoesOn * army.Sent;
         if (cHasWon && army.Why != Purpose::kMeet && cLeft && cIsEnough)
         {
@@ -5000,7 +5012,7 @@ void War::Answer(Missive& aReport) noexcept
     else if (aReport.What == Missive::Ask::kReinforcements || aReport.What == Missive::Ask::kRescue)
         isYes = SendMore(aReport, 0, std::nullopt, "", why);
     else if (aReport.What == Missive::Ask::kCarriage)
-        m_carriageCalls.push_back({aReport.Side, aReport.X, aReport.Y, aReport.Near, aReport.Count, aReport.From, aReport.Army});
+        isYes = OrderCarriage({aReport.Side, aReport.X, aReport.Y, aReport.Near, aReport.Count, aReport.From, aReport.Army}, "", why);
     aReport.Is = isYes ? Missive::State::kGranted : Missive::State::kRefused;
     aReport.Seconds = 0.;
     aReport.Answer = isYes ? AnswerTo(aReport.What) : why;
@@ -5010,7 +5022,7 @@ void War::Answer(Missive& aReport) noexcept
         // He knows now, and thinks about it again soon when no men could go
         m_freeTries[aReport.From] = m_hours + (isYes ? 3. : 0.25);
     }
-    if (aReport.What == Missive::Ask::kCarriage)
+    if (isYes && aReport.What == Missive::Ask::kCarriage)
         m_news.push_back(TitleOf(aReport.Side) + " sends a prisoner carriage for " + std::to_string(aReport.Count) + " captives near " + NameOf(aReport.Near < BattleRoad::kPlaces ? aReport.Near : SeatOf(aReport.Side)));
     if (aReport.What == Missive::Ask::kRetreat || aReport.What == Missive::Ask::kReinforcements)
     {
@@ -5077,7 +5089,7 @@ bool War::Grant(uint32_t aReport, uint32_t aCount, std::optional<size_t> aFrom, 
     else if (it->What == Missive::Ask::kReinforcements || it->What == Missive::Ask::kRescue)
         isYes = SendMore(*it, aCount, aFrom, acPlayer, aWhyNot);
     else if (it->What == Missive::Ask::kCarriage)
-        m_carriageCalls.push_back({it->Side, it->X, it->Y, it->Near, aCount ? aCount : it->Count, it->From, it->Army});
+        isYes = OrderCarriage({it->Side, it->X, it->Y, it->Near, aCount ? aCount : it->Count, it->From, it->Army}, acPlayer, aWhyNot);
     if (!isYes)
         return false;
     if (!acPlayer.empty())
@@ -5427,6 +5439,11 @@ uint32_t War::RideAfter(uint32_t aArmy, Change aChange, const std::string& acPla
         m_carried[cRider].push_back(m_lastIssued);
         return m_lastIssued;
     }
+    if (!acPlayer.empty() && !m_batch) // one click on the War Table: as fast as any other, see WarPoints.cpp
+    {
+        RideTo(m_lastIssued, *pArmy);
+        return m_lastIssued;
+    }
     if (m_batch)
         m_batch->Riders["a" + std::to_string(aArmy)] = {m_lastIssued, std::string("the commander of the men on the way to ") + NameOf(pArmy->To), cSide};
     m_dispatches.push_back({m_lastIssued, cSide, from, pArmy->To, aArmy});
@@ -5449,6 +5466,8 @@ void War::Tell(uint32_t aOrder, const Change& acChange, bool aIsThere) noexcept
     const std::string cWhose = BattleSide::All()[issued.Cmd.Side].cpName;
     Army* pArmy = Find(acChange.Army);
     const std::string cGoal = NameOf(pArmy ? pArmy->To : issued.Cmd.Target);
+    if (!acChange.Orders.empty())
+        return TellOrders(aOrder, acChange, aIsThere);
     if (!aIsThere)
     {
         issued.Status = Status::kLost;
@@ -6033,6 +6052,10 @@ void War::Hand(uint32_t aOrder, size_t aTo, bool aIsThere) noexcept
         const Change cWhat = cChange->second;
         m_changes.erase(cChange);
         Tell(aOrder, cWhat, aIsThere);
+        const auto cTold = m_issued.find(aOrder);
+        const Army* const pArmy = aIsThere && cWhat.Orders.empty() && cTold != m_issued.end() && cTold->second.Status == Status::kDone ? Find(cWhat.Army) : nullptr;
+        if (pArmy) // and his men hear it from him
+            YellOrder(*pArmy, cWhat.Hours > 0. ? std::vector<std::string>{"stop"} : cWhat.IsHome ? std::vector<std::string>{"garrison"} : cWhat.IsWorks ? std::vector<std::string>{"move"} : std::vector<std::string>{"attack", "=" + std::to_string(pArmy->To)});
         return;
     }
     const auto it = m_issued.find(aOrder);
@@ -6055,6 +6078,8 @@ void War::Hand(uint32_t aOrder, size_t aTo, bool aIsThere) noexcept
         issued.Why = "the courier got there, but " + whyNot;
         return;
     }
+    if (const Army* const pSent = Find(m_issued[aOrder].Army)) // whoever sets out now
+        YellOrder(*pSent, {cCommand.What == Command::Kind::kAttack ? "attack" : "move", "=" + std::to_string(cCommand.Target)});
     if (cCommand.To.empty())
         m_news.push_back("a courier of " + cWhose + " is in " + NameOf(cTo) + ": " + Say(cCommand) + ". They go at once");
     else
@@ -6161,7 +6186,7 @@ bool War::SendSpies(uint8_t aSide, size_t aFrom, size_t aTarget, uint32_t aCount
         spy.Is = Spy::State::kTravels;
         spy.IsBack = false;
         spy.Way = 0.;
-        spy.Seconds = std::max(road.GetLength() - kSpyKeepsOff, road.GetLength() / 2.) / (std::max(m_rules.Road.Pace, 1.) * kSpyPace);
+        spy.Seconds = std::max(road.GetLength() - kSpyKeepsOff, road.GetLength() / 2.) / std::max(std::max(m_rules.Road.Pace, 1.) * kSpyPace, kRunsAt);
         ++sent;
     }
     if (!sent)
@@ -6508,6 +6533,7 @@ void War::WatchLeaders(double aSeconds) noexcept
             lead.To = cSeat;
             lead.Is = lead.IsHomeward || cSeat >= BattleRoad::kPlaces || lead.Start == cSeat || lead.Start >= BattleRoad::kPlaces || !BattleRoad::Of(lead.Start, cSeat) ? Seat::State::kSits : Seat::State::kTravels;
             lead.Asked = cArmy;
+            lead.FledFrom = 0;
         }
     }
     // Whoever watches a place where one sits sees him in time, what somebody is there for doesn't matter
@@ -6679,7 +6705,7 @@ void War::WatchSpies(double aSeconds) noexcept
         }
         else
         {
-            const double cSpeed = cPace * (spy.Is == Spy::State::kFound ? kSpyRuns : kSpyPace);
+            const double cSpeed = std::max(cPace * (spy.Is == Spy::State::kFound ? kSpyRuns : kSpyPace), kRunsAt);
             if (!spy.IsBack)
             {
                 spy.Way += cSpeed * aSeconds;
@@ -6810,6 +6836,12 @@ bool War::IsRung(size_t aPlace) const noexcept
 {
     const auto it = m_bells.find(aPlace);
     return it != m_bells.end() && HolderOf(aPlace) == it->second.Side;
+}
+
+bool War::IsCalledIn(size_t aPlace) const noexcept
+{
+    const auto it = m_bells.find(aPlace);
+    return IsRung(aPlace) && !it->second.FolkOut;
 }
 
 void War::WatchRoads() noexcept
@@ -7808,25 +7840,85 @@ War::Heads War::MenByKind(uint8_t aSide, uint8_t aPlace) const noexcept
     return men;
 }
 
+bool War::IsRaiding(uint8_t aSide) const noexcept
+{
+    if (IsUnderAttack(aSide))
+        return true;
+    return std::any_of(m_armies.begin(), m_armies.end(), [&](const Army& acArmy) { return acArmy.Why == Purpose::kAttack && (acArmy.Side == aSide || HolderOf(acArmy.To) == aSide); });
+}
+
+void War::SetEndless(uint8_t aSide, bool aIsOn, const std::string& acPlayer) noexcept
+{
+    if (aSide >= BattleSide::All().size())
+        return;
+    if (aIsOn)
+        m_endless.insert(aSide);
+    else
+        m_endless.erase(aSide);
+    if (!acPlayer.empty())
+        m_played.insert(aSide);
+}
+
+bool War::TrainsByItself(uint8_t aSide, size_t aPlace) const noexcept
+{
+    return !m_played.count(aSide) || (IsRaiding(aSide) && (IsEndless(aSide) || QueueOf(aSide, aPlace) != nullptr)) || (IsEndless(aSide) && m_owed.count(aSide));
+}
+
+War::Coming War::ComingAt(uint8_t aSide, uint8_t aPlace) const noexcept
+{
+    Coming coming;
+    if (aPlace >= BattleRoad::kPlaces || HolderOf(aPlace) != aSide)
+        return coming;
+    const double cPace = m_rules.Trains * m_camps[aSide].Speed, cEvery = std::max(m_rules.Posts.Every, 0.1);
+    for (size_t i = 0; i < m_posts.size(); ++i)
+    {
+        const Post& post = m_posts[i];
+        if (BattleMuster::All()[i].Hold != aPlace || !post.More || post.MoreFor != aSide)
+            continue;
+        const double cIn = cPace > 0. ? std::max(0., cEvery - post.MoreDue) / cPace : 0.;
+        if (!coming.Men || cIn < coming.Seconds)
+        {
+            coming.Seconds = cIn;
+            coming.Done = std::clamp(post.MoreDue / cEvery, 0., 1.);
+            coming.Kind = static_cast<uint8_t>(std::max_element(post.MoreAre.begin(), post.MoreAre.end()) - post.MoreAre.begin());
+        }
+        coming.Men += post.More;
+    }
+    return coming;
+}
+
+uint32_t War::MadeAt(size_t aPlace) const noexcept
+{
+    uint32_t made = 0;
+    for (size_t i = 0; i < m_posts.size(); ++i)
+        made += BattleMuster::All()[i].Hold == aPlace ? m_posts[i].Made : 0;
+    return made;
+}
+
 War::Next War::NextOf(uint8_t aSide, uint8_t aPlace) const noexcept
 {
     Next next;
-    if (!m_rules.Posts.IsOn || aPlace >= BattleRoad::kPlaces || HolderOf(aPlace) != aSide || IsPaused(aPlace))
+    if (!m_rules.Posts.IsOn || aPlace >= BattleRoad::kPlaces || HolderOf(aPlace) != aSide || IsPaused(aPlace) || !TrainsByItself(aSide, aPlace))
         return next;
     const double cPace = m_rules.Trains * m_camps[aSide].Speed, cEvery = std::max(m_rules.Posts.Every, 0.1);
     if (cPace <= 0. || (m_treasury.IsOn() && SavesOf(aSide) > 0. && m_treasury.Of(aSide).Chest < SavesOf(aSide) + m_treasury.PriceOf(aSide)) || (m_treasury.IsOn() && ReadyAt(aPlace) >= m_rules.Posts.Garrison && m_treasury.Of(aSide).Chest < m_treasury.PriceOf(aSide)))
         return next;
     for (size_t i = 0; i < m_posts.size(); ++i)
     {
-        if (BattleMuster::All()[i].Hold != aPlace || ReadyAt(aPlace) >= MostAt(i) || !OpenAt(i))
+        if (BattleMuster::All()[i].Hold != aPlace || (ReadyAt(aPlace) >= MostAt(i) && !(m_played.count(aSide) && IsEndless(aSide))) || !OpenAt(i))
             continue;
-        const double cIn = std::max(0., cEvery - m_posts[i].Due) / cPace;
-        next.seconds = next.seconds < 0. ? cIn : std::min(next.seconds, cIn);
+        const double cIn = std::max(0., cEvery - m_posts[i].Due) / (m_posts[i].Pace > 0. ? m_posts[i].Pace : cPace);
+        if (next.seconds < 0. || cIn < next.seconds)
+        {
+            next.seconds = cIn;
+            next.done = std::clamp(m_posts[i].Due / cEvery, 0., 1.);
+        }
     }
     const auto cMix = TrainsAt(aSide, aPlace);
     const auto cMost = static_cast<size_t>(std::max_element(cMix.begin(), cMix.end()) - cMix.begin());
     static constexpr BattleSide::Mix kOf{BattleSide::kShield, BattleSide::kSword, BattleSide::kGreatsword, BattleSide::kBow, BattleSide::kMage, BattleSide::kElite, BattleSide::kHealer, BattleSide::kSpecial, BattleSide::kOther};
     next.kind = kOf[cMost];
+    next.broke = m_treasury.IsOn() && m_treasury.Of(aSide).Chest < m_treasury.PriceOf(aSide);
     return next;
 }
 
@@ -7928,6 +8020,7 @@ void War::Tick(double aSeconds) noexcept
         CallForHelp();
     }
     CallOutGuards();
+    Supply();
     FeedHungry();
     WatchFollowers();
     WatchRallies(aSeconds);
@@ -7938,6 +8031,7 @@ void War::Tick(double aSeconds) noexcept
     WatchWorks(aSeconds);
     WatchMeetings(aSeconds);
     WatchCommands(aSeconds);
+    WatchAid(aSeconds);
     WatchBorders();
     WatchRaids();
     WatchGoals(aSeconds);
@@ -8093,6 +8187,9 @@ bool War::Arrive(Army& aArmy) noexcept
     const uint32_t cSoldiers = aArmy.Walk.GetAlive();
     if (aArmy.Is != State::kMarch || !cSoldiers || ClimbOf(aArmy))
         return false;
+    // Too late for the fight they were sent to: nobody lets them in, WatchAid sends them to a spot outside
+    if (aArmy.Own.Returns && aArmy.Why != Purpose::kAttack && aArmy.To == aArmy.Own.Place && !IsAttacked(aArmy.To))
+        return false;
     // They stay outside and work. When somebody attacks the place they go in like everybody who comes home
     if (!aArmy.Works.empty() && ((HolderOf(aArmy.To) == aArmy.Side && !IsThreatened(aArmy.To)) || ((aArmy.Works.front().Meet || aArmy.Works.front().IsTower()) && HolderOf(aArmy.To) != aArmy.Side)))
         return false;
@@ -8172,11 +8269,13 @@ bool War::Arrive(Army& aArmy) noexcept
         if (aArmy.Why == Purpose::kHelp && IsThreatened(aArmy.To))
         {
             m_news.push_back(std::to_string(cSoldiers) + " " + MenOf(aArmy.Side) + " have come to help " + NameOf(aArmy.To));
-            const auto it = std::find_if(city.Guests.begin(), city.Guests.end(), [&](const Guest& acGuest) { return acGuest.Side == aArmy.Side && acGuest.From == aArmy.From; });
+            // Back to where they came from, not to where the road begins that they were on
+            const size_t cFrom = aArmy.Own.Returns && aArmy.Start < BattleRoad::kPlaces && aArmy.Start != aArmy.To && HolderOf(aArmy.Start) == aArmy.Side ? aArmy.Start : aArmy.From;
+            const auto it = std::find_if(city.Guests.begin(), city.Guests.end(), [&](const Guest& acGuest) { return acGuest.Side == aArmy.Side && acGuest.From == cFrom; });
             if (it != city.Guests.end())
                 it->Count += cSoldiers;
             else
-                city.Guests.push_back({aArmy.Side, aArmy.From, cSoldiers});
+                city.Guests.push_back({aArmy.Side, cFrom, cSoldiers});
             Bond* pBond = aArmy.Side == city.Owner ? nullptr : &BondOf(aArmy.Side, city.Owner);
             if (pBond && m_hours - pBond->HelpedAt >= kAgain)
             {
@@ -8248,17 +8347,17 @@ void War::StormCamp(Army& aArmy) noexcept
         Wound(aArmy.Side, cLord, 0.35, false);
         Wound(cLord, aArmy.Side, 0.15, false);
         CountHeldOff(aArmy.Side, cLord, aArmy.To);
-        RiseAt(aArmy.To);
+        FillCommand(aArmy.To);
         if (m_rules.Rulers.IsOn)
         {
             m_camps[aArmy.Side].SoreUntil = m_hours + m_rules.Rulers.SoreFor;
-            Retreat(aArmy.Side, aArmy.To, aArmy.From, static_cast<uint32_t>(cAttackers * m_rules.Rulers.Flees), Rise(aArmy.Side, aArmy.Mix, cAttackers * m_rules.Rulers.Flees, false, BattleRoad::kPlaces));
+            Retreat(aArmy.Side, aArmy.To, aArmy.From, static_cast<uint32_t>(cAttackers * m_rules.Rulers.Flees), aArmy.Mix);
         }
         return;
     }
     aArmy.Is = State::kLost;
     Burn(aArmy.To, aArmy.Side);
-    GoHome(aArmy.Side, cEnds.AttackersLeft, BattleRoad::kPlaces, Rise(aArmy.Side, aArmy.Mix, cEnds.AttackersLeft, true, aArmy.To));
+    GoHome(aArmy.Side, cEnds.AttackersLeft, BattleRoad::kPlaces, aArmy.Mix);
 }
 
 void War::Burn(size_t aPlace, uint8_t aBy) noexcept
@@ -8916,6 +9015,7 @@ void War::CallForHelp() noexcept
 
 void War::Alarm(size_t aPlace) noexcept
 {
+    CallPosts(aPlace);
     const auto cOwner = HolderOf(aPlace);
     if (!cOwner || !m_rules.Posts.IsOn || BattleSide::All()[*cOwner].Decides)
         return;
@@ -9298,14 +9398,11 @@ void War::Conclude(size_t aCity, uint8_t aSide, bool aHasFallen, uint32_t aAttac
         const auto cAlong = std::find_if(attackers.begin(), attackers.end(), [&](uint8_t aOther) { return aOther != winner && attackers.count(winner); });
         Plunder(aCity, cBefore, winner, cAlong != attackers.end() ? std::optional(*cAlong) : std::nullopt);
         PayHelpers(aCity, winner, cCame, stormed);
+        m_flightMen = aDefendersLeft;
         SetOwner(aCity, winner);
+        m_flightMen.reset();
         TakeSlaves(aCity, winner, cBefore);
         city.Warned = -1.;
-        for (auto& [side, men] : kinds)
-        {
-            if (const double cLived = std::floor(cLeftOf(side)); cLived >= 1. && WarMix::Count(men) > 0.)
-                men = WarMix::Of(Rise(side, WarMix::Parts(men), cLived, true, aCity), WarMix::Count(men));
-        }
         if (const auto it = kinds.find(winner); it != kinds.end()) // who stays there are some of them
             m_stock[aCity] = {winner, it->second};
         // Whoever had it done by somebody else sends guards of their own
@@ -9367,7 +9464,7 @@ void War::Conclude(size_t aCity, uint8_t aSide, bool aHasFallen, uint32_t aAttac
         {
             m_camps[one.Side].SoreUntil = m_hours + m_rules.Rulers.SoreFor;
             const double cAlive = all > 0. ? aAttackersLeft * stormed[one.Side] / all : 0.;
-            Retreat(one.Side, aCity, one.To, Count(cWasLong ? cAlive * m_rules.Battles.GetsAway : cNobodySaw ? std::max(cAlive, std::floor(one.Came * m_rules.Rulers.Flees)) : cAlive), Rise(one.Side, one.Are, cAlive, false, BattleRoad::kPlaces));
+            Retreat(one.Side, aCity, one.To, Count(cWasLong ? cAlive * m_rules.Battles.GetsAway : cNobodySaw ? std::max(cAlive, std::floor(one.Came * m_rules.Rulers.Flees)) : cAlive), one.Are);
         }
     }
     // Two of three guards are down: whoever is locked up there and belongs to the attackers gets away
@@ -9385,7 +9482,7 @@ void War::Conclude(size_t aCity, uint8_t aSide, bool aHasFallen, uint32_t aAttac
             m_news.push_back(std::to_string(freed.size()) + " captives broke out of " + NameOf(aCity));
     }
     if (all > 0. && m_rules.Posts.IsOn)
-        RiseAt(aCity);
+        FillCommand(aCity);
     city.Guards *= cPart;
     for (Guest& guest : city.Guests)
         guest.Count = Count(guest.Count * cPart);
@@ -9593,6 +9690,11 @@ std::string War::Write() const noexcept
         if (!one.By.empty() && one.Order.Place < BattleRoad::kPlaces)
             cSquad(one.Side, one.Home, one.Men, one.Order, one.By);
     }
+    for (const LeftPost& one : m_leftPosts)
+    {
+        if (one.Again.Order.Place < BattleRoad::kPlaces)
+            cSquad(one.Again.Side, one.Again.Home, one.Again.Men, one.Again.Order, one.Again.By);
+    }
     for (const auto& [id, rally] : m_rallies)
     {
         if (rally.Is == Rally::State::kOff || rally.Target >= BattleRoad::kPlaces)
@@ -9628,6 +9730,8 @@ std::string War::Write() const noexcept
         text += std::string("saves ") + sides[side].cpKey + " " + Text(saving.Gold) + " " + Text(saving.Until) + "\n";
     for (const auto& [place, side] : m_paused)
         text += "paused " + WordOf(place) + " " + sides[side].cpKey + "\n";
+    for (const uint8_t cSide : m_endless)
+        text += std::string("endless ") + sides[cSide].cpKey + "\n";
     for (const auto& [place, side] : m_held)
         text += "held " + WordOf(place) + " " + sides[side].cpKey + "\n";
     for (const auto& [place, until] : m_heldUntil)
@@ -9679,6 +9783,7 @@ void War::Read(const std::string& acText) noexcept
     m_shadowsAsked.clear();
     m_houses.clear();
     m_leads.clear();
+    m_prisonHomes.clear();
     m_sightings.clear();
     m_levies.clear();
     m_wounds.clear();
@@ -9967,10 +10072,16 @@ void War::Read(const std::string& acText) noexcept
             m_ordered[word[3]] = {cSideOf(word[1]), Number(word[2])};
         else if (what == "headseen" && word.size() >= 5 && cIsSide(word[1]) && FindPlace(word[2]) < BattleRoad::kPlaces)
             m_headsSeen[{cSideOf(word[1]), word[4]}] = {FindPlace(word[2]), Number(word[3])};
+        else if (what == "prisonhome" && word.size() >= 3 && cIsSide(word[1]) && FindPlace(word[2]) < BattleRoad::kPlaces)
+            m_prisonHomes[cSideOf(word[1])] = FindPlace(word[2]);
+        else if (what == "leaderfled" && word.size() >= 3 && cIsSide(word[1]) && cIsSide(word[2]))
+            m_leads[cSideOf(word[1])].FledFrom = static_cast<uint8_t>(cSideOf(word[2]) + 1);
         else if (what == "commander" && word.size() >= 3 && cIsSide(word[1]))
             m_commands[word[2]] = cSideOf(word[1]);
         else if (what == "played" && cIsSide(word[1]))
             m_played.insert(cSideOf(word[1]), word.size() >= 3 ? Number(word[2]) : m_hours);
+        else if (what == "endless" && word.size() >= 2 && cIsSide(word[1]))
+            m_endless.insert(static_cast<uint8_t>(cSideOf(word[1])));
         else if (what == "saves" && word.size() >= 4 && cIsSide(word[1]))
             m_saves[cSideOf(word[1])] = {Number(word[2]), Number(word[3]), Number(word[3]) <= 0.};
         else if ((what == "paused" || what == "held") && word.size() >= 3 && cPlace < BattleRoad::kPlaces && cIsSide(word[2]))
@@ -9979,6 +10090,8 @@ void War::Read(const std::string& acText) noexcept
             (what == "aipaused" ? m_aiPaused : m_aiHeld)[cPlace] = cSideOf(word[2]);
         else if (what == "byhand" && word.size() >= 2 && cIsSide(word[1]))
             m_autoOff.insert(cSideOf(word[1]));
+        else if (what == "habits" && word.size() >= 3 && cIsSide(word[1]))
+            m_habitsOff[cSideOf(word[1])] = static_cast<uint8_t>(std::clamp(Number(word[2]), 0., 255.));
         else if (what == "resting" && word.size() >= 3 && cIsSide(word[1]))
             m_camps[cSideOf(word[1])].Rests = std::clamp(Number(word[2]), 0., kRests);
         else if (what == "trail" && word.size() >= 6)

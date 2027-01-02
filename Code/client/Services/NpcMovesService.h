@@ -8,6 +8,7 @@ struct TransportService;
 struct UpdateEvent;
 struct DisconnectedEvent;
 struct Actor;
+struct NiPoint3;
 
 /**
  * @brief People and enemies who dodge a blow, jump at whoever they fight, and take the bow from far away and the blade up close.
@@ -22,6 +23,8 @@ struct NpcMovesService
 
     TP_NOCOPYMOVE(NpcMovesService);
 
+    // A jump towards acTo, aFar along the ground: for whoever the game can't walk off a rock
+    bool HopOff(Actor* apActor, const NiPoint3& acTo, float aFar, float aHigh = 0.f) noexcept; // aHigh 0: as high as a player
     // Now, whatever the dice say. For tests
     void TestJump(uint32_t aFormId, bool aFlips) noexcept;
     void TestDodge(uint32_t aFormId, uint8_t aWay) noexcept;
@@ -66,6 +69,7 @@ private:
     Clock::time_point m_nextStep{};
     Clock::time_point m_nextHeal{};
     void HealTheIdle(uint32_t aPercent) noexcept;
+    std::unordered_map<uint32_t, Clock::time_point> m_hops; // by form, since when. They are told when they're down (HopOff)
     Clock::time_point m_nextJump{}; // for all of them, so that a big battle doesn't hop
     Clock::time_point m_nextFlip{};
 

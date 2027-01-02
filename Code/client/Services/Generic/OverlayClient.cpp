@@ -129,12 +129,15 @@ void OverlayClient::ProcessRevealPlayersMessage()
 
 void CloseWarTable() noexcept; // InputService.cpp
 void SetWarTyping(bool aIsOn) noexcept;
+void SetWarPointer(float aSpeed) noexcept;
 
 void OverlayClient::ProcessChatMessage(CefRefPtr<CefListValue> aEventArgs)
 {
     std::string contents = aEventArgs->GetString(1).ToString();
     if (contents == "!war typing 1" || contents == "!war typing 0") // only for the K key
         return SetWarTyping(contents.back() == '1');
+    if (contents.rfind("!war pointer ", 0) == 0) // only for the mouse of this player
+        return SetWarPointer(static_cast<float>(std::atof(contents.c_str() + 13)));
     // The War Table was closed by its own button. The server hears of it too
     if (contents == "!war shut")
         World::Get().GetRunner().Queue([]() { CloseWarTable(); });

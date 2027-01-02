@@ -64,7 +64,11 @@ constexpr JailDoor kJailDoors[] = {
     {2, -64012.f, 106969.f, -8158.f},  {3, -174222.f, 486.f, -3708.f},    {3, -174520.f, 1557.f, -3612.f},   {4, 172879.f, -100843.f, 11424.f},
     {4, 172880.f, -100534.f, 11496.f}, {5, -29493.f, -87831.f, -2980.f},  {6, -36905.f, 63138.f, -13802.f},  {7, 33024.f, 102838.f, -13136.f},
     {8, 109353.f, 101493.f, -9017.f},
+    // The four new cities: the door of the hall
+    {BattleRoad::kNewCities + 0, -14392.f, 42557.f, -7051.f}, {BattleRoad::kNewCities + 1, 110078.f, 86076.f, -5100.f},
+    {BattleRoad::kNewCities + 2, -845.f, -53491.f, 1486.f},   {BattleRoad::kNewCities + 3, -56689.f, -32110.f, -3600.f},
 };
+constexpr float kDrivesEmpty = 300.f;                   // a second, a carriage with nobody in it
 constexpr double kMarchWalks = 85.;                      // how far a guard gets in a second, for how long the march may take
 constexpr double kMarchLeast = 90., kMarchMost = 480.;   // seconds. A player's rope lasts 900
 constexpr double kMarchHidden = 60.;                     // the guard is indoors: nobody can walk that, they're brought
@@ -137,6 +141,11 @@ bool ShackleService::Untie(entt::entity aWho, entt::entity aBy) noexcept
     return m_shackles.Untie(World::ToInteger(aWho), m_world.valid(aBy) ? World::ToInteger(aBy) : 0);
 }
 
+bool ShackleService::Follow(entt::entity aWho, entt::entity aHolder) noexcept
+{
+    return m_shackles.Tell(World::ToInteger(aWho), World::ToInteger(aHolder), Shackles::How::kFollows);
+}
+
 bool ShackleService::Kneel(entt::entity aWho) noexcept
 {
     return m_shackles.Tell(World::ToInteger(aWho), 0, Shackles::How::kKneels);
@@ -189,7 +198,7 @@ bool ShackleService::MarchToJail(entt::entity aWho, size_t aCity, uint32_t aDays
 {
     const uint32_t cWho = World::ToInteger(aWho);
     const auto* pBond = m_shackles.Find(cWho);
-    if (!pBond || !pBond->By || pBond->Cart || aCity >= CaptiveGround::All().size())
+    if (!pBond || !pBond->By || pBond->Cart || !CaptiveGround::Has(aCity))
         return false;
     March march{};
     march.Guard = pBond->By;
@@ -300,6 +309,7 @@ void ShackleService::WatchMarches(double aSeconds) noexcept
             continue;
         }
         march.Since += aSeconds;
+        m_shackles.Keep(who);
         const glm::vec3 cGuard = GetPlace(march.Guard);
         const bool cIsThere = IsUnderTheSky(march.Guard) && std::hypot(cGuard.x - march.Door.x, cGuard.y - march.Door.y) < kAtDoor && std::abs(cGuard.z - march.Door.z) < 500.f;
         if (cIsThere || march.Since > march.Most)
@@ -386,6 +396,9 @@ void ShackleService::Tie(Player& aPlayer, uint32_t aMe, const RequestShackle& ac
         return;
     if (acMessage.Facts & (RequestShackle::kIsChild | RequestShackle::kIsNobody))
         return Say(aPlayer, "Not them.");
+    // A leader who gave up holds their hands out, from any side
+    if (m_world.ctx().at<BattleService>().TakeSurrender(acMessage.TargetId, aPlayer))
+        return;
     if (!(acMessage.Facts & RequestShackle::kIsPinned) && !Shackles::IsBehind(pMine->Position.x, pMine->Position.y, pMine->Position.z, pHis->Position.x, pHis->Position.y, pHis->Position.z, pHis->Rotation.z, kReach))
         return Say(aPlayer, "You have to stand behind them to tie their hands.");
     if (pHim->IsPlayer())
@@ -458,6 +471,22 @@ void ShackleService::OnRequest(const PacketEvent<RequestShackle>& acMessage) noe
         const auto* pOwner = m_world.valid(cWho) ? m_world.try_get<OwnerComponent>(cWho) : nullptr;
         if (pOwner && pOwner->GetOwner() == &player)
             m_shackles.IsIn(cMessage.TargetId);
+        break;
+    }
+    case RequestShackle::kSubdue: // only the game that runs the attacker knows it
+    {
+        const auto cWho = static_cast<entt::entity>(cMessage.TargetId);
+        const auto* pOwner = m_world.valid(cWho) ? m_world.try_get<OwnerComponent>(cWho) : nullptr;
+        if (pOwner && pOwner->GetOwner() == &player)
+            m_world.ctx().at<BattleService>().Subdue(cMessage.TargetId, cMessage.CartId);
+        break;
+    }
+    case RequestShackle::kYield:
+    {
+        const auto cWho = static_cast<entt::entity>(cMessage.TargetId);
+        const auto* pOwner = m_world.valid(cWho) ? m_world.try_get<OwnerComponent>(cWho) : nullptr;
+        if (pOwner && pOwner->GetOwner() == &player)
+            m_world.ctx().at<BattleService>().HeadYields(cMessage.TargetId);
         break;
     }
     case RequestShackle::kDown: // only the game that runs somebody knows it
@@ -799,6 +828,155 @@ uint32_t ShackleService::BoundBy(entt::entity aHolder) const noexcept
     return static_cast<uint32_t>(std::count_if(all.begin(), all.end(), [&](const Shackles::Bond& acBond) { return acBond.By == World::ToInteger(aHolder) && !acBond.Cart; }));
 }
 
+std::optional<uint32_t> ShackleService::SendCarriage(uint8_t aSide, size_t aCity, float aX, float aY) noexcept
+{
+    CartCall::Rules rules;
+    auto cSpot = CartCall::FindFrom(aCity, aX, aY, 3.f * rules.MostOff);
+    if (!cSpot) // no road of that city goes by there: one from wherever the side has a place
+        return SendCart(aSide, aX, aY);
+    rules.ComesWithin = 1e7; // it sets out in the city
+    rules.Waits = 420.;
+    Trip trip;
+    trip.IsWagon = true;
+    trip.Id = kOwnTrips + ++m_lastTrip;
+    trip.Side = aSide;
+    trip.Is = CartCall(*cSpot, rules);
+    spdlog::info("Shackles: carriage {} of side {} leaves {} for {:.0f} {:.0f}, {:.0f} up the road", trip.Id, aSide, War::NameOf(aCity), cSpot->X, cSpot->Y, cSpot->Way);
+    m_trips[trip.Id] = trip;
+    return trip.Id;
+}
+
+std::optional<glm::vec3> ShackleService::TripAt(uint32_t aId) const noexcept
+{
+    const auto it = m_carts.find(aId);
+    const auto cPose = it != m_carts.end() ? PoseOf(it->second.What) : std::nullopt;
+    return cPose ? std::optional(glm::vec3(cPose->X, cPose->Y, cPose->Z)) : std::nullopt;
+}
+
+bool ShackleService::Damage(uint32_t aId, double aPart) noexcept
+{
+    const auto cTrip = m_trips.find(aId);
+    const auto cShown = m_carts.find(aId);
+    if (cTrip == m_trips.end() || cShown == m_carts.end() || cTrip->second.IsBroken || aPart <= 0.)
+        return false;
+    cTrip->second.Health -= aPart;
+    if (cTrip->second.Health > 0.)
+        return false;
+    cTrip->second.IsBroken = true;
+    cShown->second.HasStopped = true;
+    cShown->second.What.Speed = 0.f;
+    // Whoever rode along free gets down
+    for (size_t seat = 0; seat < PrisonerCart::kPrisoners; ++seat)
+        cShown->second.Guests[seat] = 0;
+    m_nextSecond = {};
+    m_nextAll = {};
+    spdlog::info("Shackles: carriage {} is broken", aId);
+    return true;
+}
+
+std::optional<uint32_t> ShackleService::SendCarriageTo(uint8_t aSide, size_t aFrom, size_t aTo) noexcept
+{
+    const BattleRoad* pRoad = aFrom != aTo ? BattleRoad::Of(aFrom, aTo) : nullptr;
+    if (!pRoad)
+        return std::nullopt;
+    const auto cAt = pRoad->At(0.);
+    Trip trip;
+    trip.Id = kOwnTrips + ++m_lastTrip;
+    trip.Side = aSide;
+    trip.IsWagon = true;
+    trip.Dest = aTo;
+    trip.Is = CartCall(CartCall::Spot{aFrom, aTo, 0., 0.f, cAt.X, cAt.Y, cAt.Z}, CartCall::Rules{});
+    trip.Is.Turn(aFrom, aTo, 0., kDrivesEmpty);
+    spdlog::info("Shackles: carriage {} of side {} drives from {} to {}, {:.0f} units", trip.Id, aSide, War::NameOf(aFrom), War::NameOf(aTo), pRoad->GetLength());
+    m_trips[trip.Id] = trip;
+    return trip.Id;
+}
+
+bool ShackleService::Redirect(uint32_t aId, uint8_t aSide, size_t aTo) noexcept
+{
+    const auto it = m_trips.find(aId);
+    if (it == m_trips.end() || it->second.Side != aSide || it->second.IsBroken || !CaptiveGround::Has(aTo))
+        return false;
+    it->second.Dest = aTo;
+    // Still on its way to where it was called: first that, then the new city
+    return it->second.Is.Now == CartCall::Stage::kComes || TurnFor(it->second);
+}
+
+// Of all the roads that end in that city the one that goes by closest to where it is now, and of those the shortest way
+bool ShackleService::TurnFor(Trip& aTrip) noexcept
+{
+    const BattleRoad* pNow = BattleRoad::Of(aTrip.Is.GetFrom(), aTrip.Is.GetTo());
+    const auto cShown = m_carts.find(aTrip.Id);
+    if (!pNow || !CaptiveGround::Has(aTrip.Dest))
+        return false;
+    const auto cHere = pNow->At(cShown != m_carts.end() ? cShown->second.What.Way : aTrip.Is.Way);
+    // With people in it, at the pace the guards keep up with. A player who sits in it doesn't have to sit through an hour of that
+    const auto cAboard = InCart(aTrip.Id);
+    const bool cHasPlayer = std::any_of(cAboard.begin(), cAboard.end(), [&](entt::entity aWho) {
+        const auto* pCharacter = m_world.valid(aWho) ? m_world.try_get<CharacterComponent>(aWho) : nullptr;
+        return pCharacter && pCharacter->IsPlayer();
+    });
+    if (!aTrip.Is.Head(cHere.X, cHere.Y, aTrip.Dest, cAboard.empty() ? kDrivesEmpty : PrisonerCart::kWalks, cHasPlayer ? 600. : 1e9))
+        return false;
+    if (cShown != m_carts.end())
+    {
+        cShown->second.What.From = aTrip.Is.GetFrom();
+        cShown->second.What.To = aTrip.Is.GetTo();
+        cShown->second.What.Way = aTrip.Is.Way;
+    }
+    m_nextSecond = {};
+    m_nextAll = {};
+    return true;
+}
+
+void ShackleService::Seat(uint32_t aTrip, uint32_t aGuard, uint32_t aWho) noexcept
+{
+    const auto it = m_carts.find(aTrip);
+    const auto cGuard = static_cast<entt::entity>(aGuard);
+    const auto* pGuard = m_world.valid(cGuard) ? m_world.try_get<CharacterComponent>(cGuard) : nullptr;
+    if (it == m_carts.end() || !pGuard || pGuard->IsPlayer() || pGuard->IsDead())
+        return;
+    auto taken = TakenIn(it->second);
+    auto& guests = it->second.Guests;
+    if (std::find(guests.begin(), guests.end(), aGuard) == guests.end())
+    {
+        // The seat beside the prisoners. None left: he walks, and the march is from the cart as for a called guard
+        size_t seat = PrisonerCart::kPrisoners;
+        while (seat-- > 0 && taken[seat])
+            ;
+        if (seat >= PrisonerCart::kPrisoners)
+            return;
+        guests[seat] = aGuard;
+    }
+    std::erase_if(m_escorting, [&](const auto& acOne) { return acOne.second.Who == aWho; });
+    m_escorting.push_back({aTrip, {aGuard, aWho}});
+    m_nextSecond = {};
+}
+
+void ShackleService::SendToJail(entt::entity aWho, size_t aCity, uint32_t aDays) noexcept
+{
+    const uint32_t cWho = World::ToInteger(aWho);
+    if (!CaptiveGround::Has(aCity) || !m_shackles.Find(cWho))
+        return;
+    m_marches.erase(cWho);
+    m_arrests.erase(cWho);
+    m_loose.erase(cWho);
+    if (const uint32_t cCart = m_shackles.Find(cWho)->Cart)
+        m_shackles.Empty(cCart);
+    Jail(cWho, aCity, aDays);
+}
+
+void ShackleService::Loose(entt::entity aWho) noexcept
+{
+    const uint32_t cWho = World::ToInteger(aWho);
+    m_arrests.erase(cWho);
+    m_marches.erase(cWho);
+    m_gaveUp.erase(cWho);
+    std::erase_if(m_escorting, [&](const auto& acOne) { return acOne.second.Who == cWho; });
+    if (m_shackles.Find(cWho))
+        m_shackles.Untie(cWho, 0);
+}
+
 std::optional<uint32_t> ShackleService::SendCart(uint8_t aSide, float aX, float aY, double aDelay) noexcept
 {
     const War& war = m_world.ctx().at<BattleService>().GetWar();
@@ -866,6 +1044,8 @@ void ShackleService::WatchTrips(double aSeconds) noexcept
         const auto cBefore = trip.Is.Now;
         const double cStopped = trip.Is.In;
         trip.Is.Tick(aSeconds, hasSomebody && !isWaiting, cIsStopped);
+        if (trip.Is.Now == CartCall::Stage::kGoesHome && cBefore != CartCall::Stage::kGoesHome && trip.Dest < BattleRoad::kPlaces && trip.Is.GetTo() != trip.Dest)
+            TurnFor(trip);
         if (cIsStopped) // it stands there with nobody at the reins. In a while somebody has taken it away
             trip.Is.In = cStopped + aSeconds;
         if (trip.Is.IsGone() || (cIsStopped && trip.Is.In > 300.))
@@ -883,6 +1063,9 @@ void ShackleService::WatchTrips(double aSeconds) noexcept
         ShowCart(cart);
         if (trip.Is.Now == cBefore || trip.Is.Now != CartCall::Stage::kIsHome)
             continue;
+        // At the end of a road on the way to the city somebody chose: on from there
+        if (trip.Dest < BattleRoad::kPlaces && trip.Is.GetTo() != trip.Dest && TurnFor(trip))
+            continue;
         CartArrivedEvent event{id, trip.Is.GetTo(), trip.Side, {}};
         for (const auto cWho : InCart(id))
             event.People.push_back(cWho);
@@ -890,8 +1073,19 @@ void ShackleService::WatchTrips(double aSeconds) noexcept
     }
     for (const uint32_t cId : gone)
     {
+        const auto cTrip = m_trips.find(cId);
+        const size_t cHome = cTrip == m_trips.end() ? BattleRoad::kPlaces : cTrip->second.Is.Where.From;
+        if (cTrip != m_trips.end() && cTrip->second.IsWagon && !cTrip->second.IsBroken && cTrip->second.Is.Now == CartCall::Stage::kIsHome)
+            m_world.ctx().at<BattleService>().GetWar().CarriageHome(cTrip->second.Side, cTrip->second.Is.GetTo());
         m_trips.erase(cId);
         RemoveCart(cId);
+        for (const auto& [trip, escort] : m_escorting)
+        {
+            const auto cWho = static_cast<entt::entity>(escort.Who);
+            if (trip == cId && m_shackles.Find(escort.Who) && m_shackles.Find(escort.Who)->By == escort.Guard && MarchToJail(cWho, cHome))
+                spdlog::info("Shackles: {:X} goes on on foot, their carriage stays behind", escort.Who);
+        }
+        std::erase_if(m_escorting, [&](const auto& acOne) { return acOne.first == cId; });
     }
     for (CartArrivedEvent& event : arrived)
     {
@@ -904,11 +1098,30 @@ void ShackleService::WatchTrips(double aSeconds) noexcept
                 people.push_back(cWho);
                 continue;
             }
-            m_arrests.erase(World::ToInteger(cWho));
-            m_world.ctx().at<PrisonService>().LockUp(cWho, event.Side, event.Place);
+            const uint32_t cPlayer = World::ToInteger(cWho);
+            m_arrests.erase(cPlayer);
+            uint32_t guard = 0;
+            for (const auto& [trip, escort] : m_escorting)
+            {
+                if (trip == event.Id && escort.Who == cPlayer)
+                    guard = escort.Guard;
+            }
+            // Whoever arrested them rode along: both get off, and he walks them into the jail of that city
+            const auto* pBond = m_shackles.Find(cPlayer);
+            if (guard && pBond && pBond->By == guard && CaptiveGround::Has(event.Place))
+            {
+                if (const auto it = m_carts.find(event.Id); it != m_carts.end())
+                    std::replace(it->second.Guests.begin(), it->second.Guests.end(), guard, 0u);
+                m_shackles.Empty(event.Id);
+                if (MarchToJail(cWho, event.Place))
+                    continue;
+            }
+            m_world.ctx().at<PrisonService>().LockUp(cWho, event.Side, event.Place, CaptiveGround::Has(event.Place)); // that city's own jail house
         }
+        std::erase_if(m_escorting, [&](const auto& acOne) { return acOne.first == event.Id; });
+        const size_t cPlayers = event.People.size() - people.size();
         event.People = std::move(people);
-        spdlog::info("Shackles: cart {} is home in {}, with {} people", event.Id, War::NameOf(event.Place), event.People.size());
+        spdlog::info("Shackles: cart {} is home in {}, with {} people and {} players", event.Id, War::NameOf(event.Place), event.People.size(), cPlayers);
         m_world.GetDispatcher().trigger(event);
         m_world.ctx().at<BattleService>().Delivered(event.People, event.Side, event.Place);
     }
@@ -928,6 +1141,7 @@ void ShackleService::WatchArrests(double aSeconds) noexcept
             continue;
         }
         arrest.Since += aSeconds;
+        m_shackles.Keep(who); // an arrest is not a rope one works loose
         if (!pBond->Cart)
         {
             const Trip* pTrip = nullptr;
@@ -945,12 +1159,17 @@ void ShackleService::WatchArrests(double aSeconds) noexcept
             if (!pTrip && !std::exchange(arrest.HasCalled, true))
             {
                 const glm::vec3 cAt = GetPlace(who);
-                arrest.HasNoRoad = !IsUnderTheSky(who) || !SendCart(arrest.Side, cAt.x, cAt.y);
+                arrest.HasNoRoad = !IsUnderTheSky(who) || !m_world.ctx().at<BattleService>().CallCarriage(arrest.Side, cAt.x, cAt.y);
             }
             else if (pTrip && pTrip->Is.Now == CartCall::Stage::kWaits && nearest < kCartReach)
-                PutIn(static_cast<entt::entity>(who), pTrip->Id);
+            {
+                if (PutIn(static_cast<entt::entity>(who), pTrip->Id))
+                    Seat(pTrip->Id, arrest.By, who);
+            }
             else if (pTrip)
                 m_walks[arrest.By] = glm::vec3(pTrip->Is.Where.X, pTrip->Is.Where.Y, pTrip->Is.Where.Z);
+            if (pTrip && pTrip->Is.Now == CartCall::Stage::kComes) // it is coming: they wait for it, however long the road
+                arrest.Since -= aSeconds;
             // No road goes there, or something is in the way: they get there without anybody having to watch it
             if (arrest.Since > (arrest.HasNoRoad ? kNoCart : kWaitsForCart))
             {
@@ -1046,6 +1265,14 @@ void ShackleService::Tell(bool aIsAll) noexcept
             walk.Victim = it->second;
         bonds.Walks.push_back(walk);
     }
+    for (const auto& [guard, victim] : m_hunts)
+    {
+        NotifyShackles::Walk walk{};
+        walk.Who = guard;
+        walk.Victim = victim;
+        walk.At = GetPlace(victim);
+        bonds.Walks.push_back(walk);
+    }
     for (const auto& [who, at] : m_walks)
     {
         NotifyShackles::Walk walk{};
@@ -1057,7 +1284,8 @@ void ShackleService::Tell(bool aIsAll) noexcept
     {
         NotifyShackles::Place place{};
         place.Who = who;
-        const auto cBeds = CaptiveGround::All()[jailed.City].Beds;
+        const CaptiveGround* pJail = CaptiveGround::Of(jailed.City);
+        const auto cBeds = pJail ? pJail->Beds : std::span<const CaptiveGround::Spot>{};
         if (jailed.Out > 0.)
         {
             place.Where = cTamriel;
@@ -1066,7 +1294,7 @@ void ShackleService::Tell(bool aIsAll) noexcept
         else if (!cBeds.empty())
         {
             const auto& spot = cBeds[jailed.Bed % cBeds.size()];
-            place.Where = IdOf(kSkyrim, spot.CellId);
+            place.Where = IdOf(pJail->Plugin(), spot.CellId);
             place.At = glm::vec3(static_cast<float>(spot.At.X), static_cast<float>(spot.At.Y), static_cast<float>(spot.At.Z));
         }
         bonds.Places.push_back(place);

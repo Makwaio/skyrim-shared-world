@@ -10,6 +10,7 @@
 
 #include <Services/NpcShows.h>
 #include <Structs/Inventory.h>
+#include <Structs/MeleeTurns.h>
 
 struct World;
 struct TransportService;
@@ -56,7 +57,7 @@ struct NpcTalkService
     static void StopRiding(Actor* apRider) noexcept;
     // The same for whoever walks, see ShackleService: to the right of somebody and ahead of them, or to a place
     static void WalkBehind(Actor* apActor, Actor* apTarget, float aRight, float aAhead) noexcept;
-    static void SendWalking(Actor* apActor, Actor* apNear, float aX, float aY, float aZ) noexcept;
+    static void SendWalking(Actor* apActor, Actor* apNear, float aX, float aY, float aZ, bool aRuns = false) noexcept;
     static void WalkAlone(Actor* apActor) noexcept;
     static void Creep(Actor* apActor) noexcept; // down on their toes, unless they're fighting
     [[nodiscard]] static bool IsSomebody(const Actor* apActor) noexcept; // and no animal
@@ -64,6 +65,8 @@ struct NpcTalkService
     void TestWalk(uint32_t aFormId, uint32_t aTargetId, int aHow, float aSpeed) noexcept;
     // Busy with a player who has a weapon out: their round waits. And whoever waits for that player's last word, E says sorry
     [[nodiscard]] static bool IsWithSteel(uint32_t aFormId) noexcept;
+    [[nodiscard]] bool IsStandingStill(uint32_t aFormId) const noexcept; // can't get at anyone (NpcTurns.inl)
+    [[nodiscard]] static bool IsSteered(uint32_t aFormId) noexcept; // somebody walks them by hand right now: a talk, a plan, a lead
     [[nodiscard]] static bool HearsLastWord(uint32_t aFormId) noexcept;
     void OnLastWord(uint32_t aFormId) noexcept;
     // For tests: how somebody lies, sits or stands, after trying one way to get them up
@@ -98,6 +101,10 @@ struct NpcTalkService
     static void OnOwnLine(uint32_t aFormId, bool aIsPlayer, const char* acpText) noexcept;
     // Words that lie ready with the mod, VoiceCodec.h: a commander's orders. False: they're saying something else
     bool CallOut(Actor* apActor, const std::string& acText, std::string aVoice) noexcept;
+    // Kept for whoever was there, so that they know what is meant when it comes up (NpcThere.inl)
+    void Noted(Actor* apBy, const std::string& acText, Actor* apTo, bool aIsScripted) noexcept;
+    void NotedFor(const std::vector<Actor*>& acWho, const std::string& acWhat) noexcept;
+    void NotedFell(Actor* apDead) noexcept;
     // One of the movements by its name, in this game only
     void Perform(Actor* apActor, const std::string& acWhat) noexcept
     {
@@ -122,7 +129,7 @@ struct NpcTalkService
     };
     static void FreeHangs(bool aIsOn) noexcept;
     [[nodiscard]] std::vector<HangTold> TakeHangs() noexcept;
-    void HeardUpdate() noexcept;
+    void HeardUpdate(bool aIsNow = false) noexcept;
     // This player puts something into the hands of an NPC, in whatever menu
     void OnHanded(uint32_t aFormId, uint32_t aItemId, Inventory::Entry aItem) noexcept;
     // For tests: without an item only the menu
@@ -134,6 +141,33 @@ struct NpcTalkService
     // A blow of this player on somebody who had no part in their fight
     void ForgiveStray(Actor* apActor, int32_t aOwed, bool aGrumbles) noexcept;
     [[nodiscard]] bool IsFistfight(uint32_t aFormId) const noexcept;
+
+    // For the watcher (NpcWatchService), all of it in NpcWatch.inl
+    struct Errand
+    {
+        bool IsTalking{}; // with a player, or saying something
+        bool IsSteered{}; // somebody walks them by hand,
+        bool IsFreed{};   // and that is the help for those who hang on something (NpcHangs.inl)
+        bool IsOnDuty{};  // or what a guard or a patrol has to do with a player: a question, a weapon out, an enemy's uniform
+        uint8_t Rank{};   // whose word it is, WalkRules::Rank
+        bool IsAtPeace{}; // in a fistfight, hears a player out, or was talked out of a fight
+        bool MayDraw{};   // a player told them to have their weapon out
+        bool IsHiding{};  // in front of the town hall's door, or through it
+        bool HasFolkOrder{};
+        bool HasGoal{};   // of the order of their town's leader, and not there yet
+        std::string Where;
+    };
+    [[nodiscard]] Errand ErrandOf(Actor* apActor) const noexcept;
+    bool FreeNow(Actor* apActor) noexcept;      // a step aside and on, by the steps of NpcHangs.inl
+    bool GoesOn(Actor* apActor) noexcept;       // the order of their town's leader, once more
+    [[nodiscard]] static bool IsWatching() noexcept; // the server has it on
+    void EndErrand(Actor* apActor) noexcept;    // whatever walks them here: somebody of a higher rank has the say
+    // For their memory: what was put right, in a sentence to them. "You ..."
+    void Watched(uint32_t aFormId, const std::string& acWhat) noexcept;
+    // A greeting, a remark, a line of a scene: on any thread
+    static void OnAmbientLine(uint32_t aFormId, const char* acpText) noexcept;
+    // For tests, "@watch fake": 3 somebody of ours walks them as well, 8 a line from the helper
+    void TestWatch(Actor* apActor, int aRule) noexcept;
 
   protected:
     void OnHit(const HitEvent& acEvent) noexcept;
@@ -156,7 +190,39 @@ struct NpcTalkService
         std::string Voice; // as it came, VoiceCodec.h
         std::string Gesture{}; // instead of words: what the hands do before the next sentence
         uint32_t To{};         // server id of whom it is meant for
+        bool IsScripted{};     // a line of the game or of the war, not an answer
+        bool WasFighting{};    // when it came: then it's meant for a fight
     };
+
+    // One thing that was said or done, and who was there (NpcThere.inl)
+    struct Happened
+    {
+        Clock::time_point At{};
+        std::string By, ByName, To, ToName; // of words: who said them to whom, by the name over their head
+        std::string Said;
+        std::string What; // or a thing that happened, in a sentence of its own
+        std::vector<std::string> There, Told;
+        bool IsScripted{};
+    };
+    std::deque<Happened> m_happened;
+    void Keep(Happened&& aOne) noexcept;
+    void TellThere(Actor* apListener) noexcept;
+
+    // A fight with room in it (NpcTurns.inl): who was given an enemy when, and who is getting nowhere
+    struct Progress
+    {
+        uint32_t Target{};
+        float Best{};
+        Clock::time_point Since{};
+    };
+    std::map<uint32_t, Progress> m_progress;
+    std::map<uint32_t, Clock::time_point> m_switched;
+    std::map<uint32_t, uint32_t> m_sentTo; // whom each of them was sent for then
+    std::map<uint32_t, MeleeTurns::Stand> m_stands; // whether they get anywhere
+    std::set<uint32_t> m_held;                      // who is held still because they can't get at anyone
+    void ReleaseStanding() noexcept;
+    Clock::time_point m_nextApart{}, m_nextTurns{};
+    void TakeTurns() noexcept;
 
     // The mouth of someone who is speaking
     struct Mouth
@@ -338,11 +404,16 @@ struct NpcTalkService
 
     // An NPC who walks ahead of a player. The game that has the NPC moves it, the player's own game says when they're there.
     void Lead(Actor* apActor, Actor* apPlayer, uint32_t aPlaceId) noexcept;
+    void LeadTo(Actor* apActor, Actor* apPlayer, uint32_t aPlaceId, const NiPoint3& acTo) noexcept;
+    // A new word from a player ends an older "wait here"
+    static void EndsWaiting(Actor* apActor) noexcept;
+    // What they are doing this minute, for whoever answers in their name: nothing of it has a comma
+    [[nodiscard]] std::string NowOf(Actor* apActor) const noexcept;
     void UpdateLead() noexcept;
     struct Leading
     {
         uint32_t PlayerId{};
-        uint32_t PlaceId{};
+        uint32_t PlaceId{}; // 0: a spot anywhere on the map, To
         bool IsForMe{};
         bool IsQuiet{};
         bool IsWalking{};
@@ -351,6 +422,8 @@ struct NpcTalkService
         float X{}, Y{}; // where they were then
         bool UsesPath{}, HasPath{}; // the game's own path finding instead of keeping to the player
         int Tries{};
+        float ToX{}, ToY{}, ToZ{};
+        std::chrono::seconds Most{300}; // longer than this they don't lead: more for a far place
     };
     std::unordered_map<uint32_t, Leading> m_leading; // by form id
     Clock::time_point m_nextLead{};
@@ -606,6 +679,7 @@ struct NpcTalkService
         Clock::time_point NextTry{};
         float X{}, Y{}, Z{};
         float LastX{}, LastY{};
+        std::chrono::seconds Longest{}; // for the step they're on, when it goes somewhere
     };
     // Someone was paid to rob, stab or kill another NPC. The game of the player who paid has both of them meanwhile.
     enum class Deed
@@ -617,6 +691,23 @@ struct NpcTalkService
     Deed UpdateDeed(Actor* apActor, Plan& aPlan, const std::string& acVerb, Actor* apVictim) noexcept;
     void Report(uint32_t aFormId, const std::string& acText) noexcept;
     void UpdateReports() noexcept;
+    // Only for their memory (NpcWatch.inl): one after the other, and nothing of it is an answer
+    struct Note
+    {
+        uint32_t FormId{};
+        std::string Text;
+        bool IsSaid{};
+    };
+    std::deque<Note> m_notes;
+    std::map<std::pair<uint32_t, size_t>, Clock::time_point> m_saidAt; // who, and what: not the same again and again
+    Clock::time_point m_nextNote{};
+    std::set<uint32_t> m_toldToDraw;
+    void Said(Actor* apActor, const std::string& acText) noexcept;
+    void UpdateNotes() noexcept;
+    // This player's game couldn't let them do what they said yes to
+    void Refused(Actor* apActor, const Actor* apPlayer, const std::string& acAction, const char* acpWhy) noexcept;
+    [[nodiscard]] std::string DoingOf(Actor* apActor) const noexcept;
+    [[nodiscard]] const char* CantSay(Actor* apActor, const Speaker& acSpeaker, const Line& acLine) const noexcept; // nullptr: they can
     // Two NPCs with their fists, until one has enough
     void BrawlStart(Actor* apOne, Actor* apOther) noexcept;
     void BrawlUpdate() noexcept;
@@ -815,7 +906,12 @@ struct NpcTalkService
     };
     void UpdateShelter() noexcept;
     void UpdateFolk() noexcept; // NpcFolk.inl
+    void UpdateHall() noexcept; // NpcHall.inl
     [[nodiscard]] static bool HasFolkOrder(uint32_t aFormId) noexcept;
+    // One boss at a time. Under orders: a soldier of an army, somebody bound, or one a leader has a place for
+    [[nodiscard]] bool IsUnderOrders(Actor* apActor) const noexcept;
+    // Under orders, or already busy with a job of ours: nothing of daily life gives them a second one
+    [[nodiscard]] bool IsSpokenFor(Actor* apActor) const noexcept;
     void UpdateFolkSingles() noexcept;
     void FreeForgotten() noexcept;
 

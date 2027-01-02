@@ -33,6 +33,7 @@ constexpr uint32_t kHackers = 8, kShooters = 20;
 constexpr float kKnows = 16000.f;     // from a gate, a player is told how it stands
 constexpr float kSwings = 1200.f;     // a player's sword doesn't, an arrow goes further
 constexpr float kArrows = 9000.f;
+constexpr float kOfThePlace = 12000.f; // this close to its middle, a soldier belongs to the place (the bell)
 constexpr double kTellsAgain = 5.;
 constexpr double kStoneFlies = 4.;    // seconds, the games show it for so long
 constexpr float kStoneOnBarracks = 200.f, kStoneOnHouse = 600.f;
@@ -80,6 +81,35 @@ void BattleService::WatchGates() noexcept
         // A settlement the war doesn't know yet has no gates, and hidden ones don't count until they're raised
         const bool cIsKnown = cGates[i].Place < BattleRoad::kPlaces && (!cGates[i].Hides || gates.IsRaised(cGates[i].Place));
         gates.SetThere(i, cIsKnown && cIsOpen && IdOf(cGates[i].cpPlugin, cGates[i].FormId));
+    }
+
+    // The bell: the gates shut once most of the place's soldiers are behind the walls (1/1/2027), and stay shut while it is in force
+    for (const size_t cPlace : gates.Waiting())
+    {
+        const auto cHolder = m_war.HolderOf(cPlace);
+        if (!cHolder || !BattleGround::Has(cPlace))
+            continue;
+        const auto& cMiddle = BattleGround::Of(cPlace).Middle;
+        uint32_t all = 0, in = 0;
+        for (const Someone& one : m_everybody)
+        {
+            // Those a player leads stay with their player
+            if (!one.IsSoldier || one.IsDead || one.IsPlayer || one.IsConjured || one.IsLed || one.IsOfPlatoon || one.Side != *cHolder || one.World != IdOf(kSkyrim, kTamriel) ||
+                std::hypot(one.At.X - cMiddle.X, one.At.Y - cMiddle.Y) > kOfThePlace)
+                continue;
+            ++all;
+            in += CityGate::IsWalledIn(cPlace, one.At.X, one.At.Y);
+        }
+        if (all && in >= static_cast<uint32_t>(std::ceil(all * gates.GetRules().ShutsWhenIn - 1e-9)))
+        {
+            spdlog::info("Gates: {} of {} soldiers are in at place {}, the gates shut", in, all, cPlace);
+            gates.ShutNow(cPlace);
+        }
+    }
+    for (const size_t cPlace : gates.Manned())
+    {
+        if (m_war.IsRung(cPlace))
+            gates.Keep(cPlace);
     }
 
     std::set<size_t> watched;
@@ -308,9 +338,24 @@ void BattleService::TellGates() noexcept
             if (Flat(player.At, acBell.At) < kKnows && (cIsChimed || (cAll.GetRules().IsOn && cAll.At(acBell.Place).Rings > 0.)))
                 notify.Rung.push_back(acBell.Place);
         }
+        // A bell: the villagers into the town hall and the soldiers behind the walls, until the danger is over. Where the War Table
+        // has sent the villagers to another place, that stands
+        std::set<size_t> called;
+        for (size_t place = 0; place < BattleRoad::kPlaces && notify.Folk.size() < 180; ++place)
+        {
+            const auto cHolder = m_war.IsRung(place) ? m_war.HolderOf(place) : std::nullopt;
+            if (!cHolder)
+                continue;
+            notify.Folk.push_back(static_cast<uint8_t>(place)), notify.Folk.push_back(static_cast<uint8_t>(NotifyGates::kGarrison + (*cHolder & 0x1F)));
+            const auto cOrder = m_war.GetFolkOrders().find(static_cast<uint8_t>(place));
+            if (!m_war.IsCalledIn(place) || (cOrder != m_war.GetFolkOrders().end() && cOrder->second.Where < War::kFolkBack))
+                continue;
+            notify.Folk.push_back(static_cast<uint8_t>(place)), notify.Folk.push_back(NotifyGates::kFolkHall);
+            called.insert(place);
+        }
         for (const auto& [place, order] : m_war.GetFolkOrders())
         {
-            if (notify.Folk.size() < 200)
+            if (!called.count(place) && notify.Folk.size() < 200)
                 notify.Folk.push_back(place), notify.Folk.push_back(order.Where);
         }
         for (const auto& [number, man] : m_war.GetFolkMen())
@@ -322,12 +367,6 @@ void BattleService::TellGates() noexcept
             NotifyGates::Man one{};
             one.Number = number, one.Does = man.Does, one.X = man.X, one.Y = man.Y, one.Z = man.Z, one.After = man.After, one.Door = man.Door.c_str();
             notify.Men.push_back(std::move(one));
-        }
-        // While a bell rings its villagers go indoors, as at the town bell. What the War Table ordered goes before it
-        for (const CityGate::Bell& acBell : CityGate::Bells())
-        {
-            if (notify.Folk.size() < 200 && cAll.GetRules().IsOn && cAll.At(acBell.Place).Rings > 0. && !m_war.GetFolkOrders().count(acBell.Place))
-                notify.Folk.push_back(acBell.Place), notify.Folk.push_back(War::kFolkIn);
         }
         auto& told = m_gatesTold[player.Id];
         if (notify == told.Last && (Now() - told.At < kTellsAgain || (notify.Gates.empty() && notify.Rams.empty() && notify.Raised.empty() && notify.Rung.empty() && notify.Folk.empty() && notify.Men.empty())))
@@ -525,7 +564,21 @@ void BattleService::GateCommand(const std::string& acLine) noexcept
         }
         return;
     }
-    const size_t cPlace = War::FindPlace(words[0]);
+    // A place's name can be several words, "the Farm on the Open Grass": everything before the word that says what to do
+    static constexpr const char* s_verbs[] = {"shut", "open", "bell", "break", "hit", "mend", "ram", "raise", "camp", "stones"};
+    for (size_t i = 1; i < words.size(); ++i)
+    {
+        if (std::none_of(std::begin(s_verbs), std::end(s_verbs), [&](const char* acpVerb) { return words[i] == acpVerb; }))
+            continue;
+        for (size_t j = 1; j < i; ++j)
+            words[0] += " " + words[j];
+        words.erase(words.begin() + 1, words.begin() + static_cast<std::ptrdiff_t>(i));
+        break;
+    }
+    size_t place = War::FindPlace(words[0]);
+    if (words[0] == "town" && CityGate::Of(place).empty()) // "town" is also a camp, which has no gate
+        place = BattleRoad::kSeat;
+    const size_t cPlace = place;
     const auto cGates = CityGate::Of(cPlace);
     if (cGates.empty() || words.size() < 2)
     {

@@ -445,6 +445,25 @@ void BattleService::KeepFates() noexcept
         captives.Forget(key, Captives::Reason::kDied);
 }
 
+std::vector<WarTable::Wagon> BattleService::SeeWagons() noexcept
+{
+    std::vector<WarTable::Wagon> all;
+    for (const auto& [city, wagons] : m_war.GetWagons())
+    {
+        const BattleMuster* pNew = city >= BattleRoad::kNewCities ? BattleMuster::At(city) : nullptr;
+        const auto cMiddle = pNew ? std::optional(pNew->Middle) : city < BattleGround::All().size() ? std::optional(BattleGround::All()[city].Middle) : std::nullopt;
+        for (uint32_t i = 0; cMiddle && i < wagons.Ready; ++i)
+            all.push_back({"c" + std::to_string(city), wagons.Side, static_cast<double>(cMiddle->X), static_cast<double>(cMiddle->Y), city, 0, false});
+    }
+    const auto& shackles = m_world.ctx().at<ShackleService>();
+    for (const auto& [id, trip] : shackles.GetTrips())
+    {
+        if (const auto cAt = shackles.TripAt(id); cAt && trip.Is.Now != CartCall::Stage::kIsHome)
+            all.push_back({std::to_string(id), trip.Side, cAt->x, cAt->y, BattleRoad::kPlaces, static_cast<uint32_t>(shackles.InCart(id).size()), trip.IsBroken});
+    }
+    return all;
+}
+
 std::vector<WarTable::Carriage> BattleService::SeeCarriages() noexcept
 {
     std::vector<WarTable::Carriage> all;
@@ -631,7 +650,8 @@ void BattleService::ShowCaptives() noexcept
         const auto condemned = pCaptive ? m_condemned.find(pCaptive->Key) : m_condemned.end(); // on the way to the block, or in the line
         const bool cIsCondemned = condemned != m_condemned.end() && someone.World && Flat(someone.At, condemned->second.At) < 5000.f; // one who stands far off is brought anew
         const bool cBelongs = !cIsDouble && (cIsCondemned || (pSpot ? pSpot->CellId ? !someone.World && someone.Cell == IdOf(kSkyrim, pSpot->CellId) : someone.World && Flat(someone.At, pSpot->At) < kNobodyLooks : pCaptive && pCaptive->How == Captives::State::kFollows));
-        if (!someone.IsDead && !cBelongs && !m_yielded.count(someone.Tag.BaseId) && !m_headsTied.count(someone.Tag.BaseId) && (cIsDouble || !IsWatched(someone, someone.Fought ? kLedAway : kNobodyLooks)) && m_world.valid(static_cast<entt::entity>(someone.Id)))
+        const bool cIsSubdued = std::any_of(m_subdued.begin(), m_subdued.end(), [&](const auto& acOne) { return acOne.second.Number == someone.Tag.BaseId; });
+        if (!someone.IsDead && !cBelongs && !cIsSubdued && !m_yielded.count(someone.Tag.BaseId) && !m_headsTied.count(someone.Tag.BaseId) && (cIsDouble || !IsWatched(someone, someone.Fought ? kLedAway : kNobodyLooks)) && m_world.valid(static_cast<entt::entity>(someone.Id)))
             TakeAway(someone.Id);
         else if (pCaptive)
             ++bodies[pCaptive->City];
@@ -841,7 +861,7 @@ void BattleService::JudgePeople(Clash& aClash, bool aHasFallen) noexcept
     if (kept)
     {
         m_war.Tell(fmt::format("{} people of {} were tied up in the fight and are captives of {}", kept, ground.cpName, BattleSide::All()[cWinner].cpName));
-        const auto cCart = cart ? shackles.SendCart(cWinner, cart->X, cart->Y) : std::nullopt;
+        const bool cCart = cart && CallCarriage(cWinner, cart->X, cart->Y);
         spdlog::info("Battle: {} people of {} are captives of {}, {}", kept, ground.cpName, BattleSide::All()[cWinner].cpName, cCart ? "a cart comes for them" : "no cart can get there");
     }
     // Whoever was in the safe house: see War::TakeSlaves, the place's new side has had its pick there
@@ -1202,6 +1222,12 @@ void BattleService::Delivered(const std::vector<entt::entity>& acPeople, uint8_t
     auto& shackles = m_world.ctx().at<ShackleService>();
     for (const auto cWho : acPeople)
     {
+        // Somebody who attacked a player: into that city's jail for a day
+        if (m_riding.erase(World::ToInteger(cWho)))
+        {
+            shackles.SendToJail(cWho, aPlace, 1);
+            continue;
+        }
         const auto cId = static_cast<uint32_t>(cWho);
         if (HeadDelivered(cId))
             continue;

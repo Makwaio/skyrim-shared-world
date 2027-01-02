@@ -38,6 +38,9 @@ struct Gates
         double Rebuilds{600.}, Quiet{120.};   // seconds until a broken one stands again, and how long it has to be quiet before that
         double Grudge{600.};                  // so long they don't let anybody in who hit it
         double Rings{60.};                    // the bell
+        // At the bell the gates shut when this much of the garrison is in (1/1/2027), or after so many seconds whoever is left out
+        double ShutsWhenIn{0.9}, ComeIn{75.};
+        double AtOnce{20.}; // somebody closer than this many seconds: no waiting
         // A ram
         double Ram{1500.}, Blow{240.}, Every{4.};
         uint32_t Pushers{2}, Best{8};
@@ -89,6 +92,9 @@ struct Gates
         bool IsWarned{};       // the guards have done their part for this threat
         bool HasHouse{};       // a barracks of theirs still stands that a ram can go for, see SetHouse
         bool IsFight{};
+        bool Waits{};    // rung, the soldiers are still coming in
+        double Waited{}; // seconds of that
+        bool IsManned{}; // shut behind them
     };
 
     struct Ram
@@ -157,6 +163,10 @@ struct Gates
     bool Shut(size_t aPlace, Whose aBy) noexcept;
     bool Open(size_t aPlace) noexcept;
     void Ring(size_t aPlace) noexcept;
+    [[nodiscard]] std::vector<size_t> Waiting() const noexcept; // rung, and the gates still wait for the soldiers
+    [[nodiscard]] std::vector<size_t> Manned() const noexcept;  // shut behind them
+    void ShutNow(size_t aPlace) noexcept;                       // they are in
+    void Keep(size_t aPlace) noexcept;                          // the bell is still in force: the gates don't open by themselves
     // Somebody hits a shut gate, with what the game says that weapon does. What it really took off
     double Strike(size_t aGate, const std::string& acAccount, Hit aWith, double aDamage) noexcept;
     // So many soldiers hack at it for so long

@@ -21,6 +21,7 @@
 #include <Services/WorldDropsService.h>
 #include <Services/TransportService.h>
 #include <Services/NpcTalkService.h>
+#include <Services/NpcWatchService.h>
 #include <Services/ShackleService.h>
 #include <Services/NpcMovesService.h>
 #include <Services/SpecialAttackService.h>
@@ -684,6 +685,8 @@ void UpdateTestCommands() noexcept
             sscanf_s(line.c_str() + 6, "%x %x %d %f", &npc, &target, &how, &speed);
             World::Get().GetRunner().Queue([=]() { World::Get().ctx().at<NpcTalkService>().TestWalk(npc, target, how, speed); });
         }
+        else if (line.rfind("@watch ", 0) == 0) // @watch fake <rule, 1 to 10 or W1 to W10> <npc>; @watch state <npc>; @watch on|off
+            World::Get().GetRunner().Queue([what = line.substr(7)]() { World::Get().ctx().at<NpcWatchService>().Test(what); });
         else if (line.rfind("@body ", 0) == 0) // @body <npc> <look, revert, move, off, on, think or an animation event>
         {
             const auto cSpace = line.find(' ', 6);

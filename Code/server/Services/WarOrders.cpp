@@ -556,18 +556,30 @@ void War::SetStops(uint32_t aRoute, const std::vector<Route::Stop>& acStops, boo
         it->second.Stops = acStops, it->second.IsRound = aIsRound;
 }
 
+// On the way home they still do what a player tells them (01/01/2027: "highlighting and selecting them overrides what they were doing")
+bool War::TurnsBack(const SquadOut& acSquad, Route& aRoute, const std::string& acPlayer) const noexcept
+{
+    if (aRoute.Is != Route::State::kHome)
+        return true;
+    if (acPlayer.empty() || acSquad.Then || !acSquad.Count || !m_walks.count(acSquad.SquadOut::Order) || HolderOf(acSquad.Home) != acSquad.Side)
+        return false;
+    aRoute.Is = Route::State::kWalks;
+    ++aRoute.Version; // what they walk now is not it any more
+    return true;
+}
+
 bool War::ChangeSquad(uint32_t aId, const SquadOrder& acOrder, const std::string& acPlayer, std::string& aWhyNot) noexcept
 {
     aWhyNot.clear();
     const auto it = m_squads.find(aId);
-    if (it == m_squads.end() || it->second.Follower || it->second.Squad::Order.Does == Duty::kJoin || it->second.Musters)
+    if (it == m_squads.end() || it->second.Follower || it->second.Musters) // on their way to join somebody: a new order goes before that
     {
         aWhyNot = it == m_squads.end() ? "those men are home again" : "they run after a commander, he tells them what to do";
         return false;
     }
     SquadOut& squad = it->second;
     const auto cRoute = m_routes.find(squad.Route);
-    if (cRoute == m_routes.end() || cRoute->second.Is == Route::State::kHome)
+    if (cRoute == m_routes.end() || !TurnsBack(squad, cRoute->second, acPlayer))
     {
         aWhyNot = "they are on the way home";
         return false;
@@ -593,6 +605,7 @@ bool War::ChangeSquad(uint32_t aId, const SquadOrder& acOrder, const std::string
         cRoute->second.IsRound = plan.IsRound;
         cRoute->second.By = acPlayer;
         ++cRoute->second.Version;
+        squad.Then.reset(); // what they were going to do once home is off
         squad.Squad::Order = acOrder;
         squad.IsThere = false;
     }
@@ -802,12 +815,109 @@ bool War::JoinUp(uint32_t aId, uint32_t aArmy, const std::string& acPlayer, std:
     return true;
 }
 
+bool War::StormWithSquad(uint32_t aId, size_t aPlace, const std::string& acPlayer, std::string& aWhyNot, bool aIsHelp) noexcept
+{
+    aWhyNot.clear();
+    const auto cNo = [&](std::string aWhy) {
+        aWhyNot = std::move(aWhy);
+        return false;
+    };
+    const auto it = m_squads.find(aId);
+    if (it == m_squads.end() || m_takenOver.count(aId))
+        return cNo("those men are gone");
+    SquadOut& squad = it->second;
+    if (squad.Follower || squad.Squad::Order.Does == Duty::kJoin || squad.Musters)
+        return cNo("they run after a commander, he tells them what to do");
+    const auto cRoute = m_routes.find(squad.Route);
+    if (cRoute == m_routes.end() || !TurnsBack(squad, cRoute->second, acPlayer))
+        return cNo("they are on the way home");
+    if (!m_walks.count(squad.SquadOut::Order) || !squad.Count)
+        return cNo("they haven't set out yet");
+    const City* pTown = TownAt(aPlace);
+    if (aIsHelp ? !MayAid(squad.Side, aPlace) : !pTown || !IsAttackable(aPlace) || pTown->Owner == squad.Side)
+        return cNo(aIsHelp ? "it isn't yours or your friends'" : "nobody can take that place");
+    const uint8_t cSide = squad.Side, cOwner = pTown ? pTown->Owner : cSide;
+    if (!aIsHelp && GetRelation(cSide, cOwner) == Relation::kAlly)
+        return cNo("it belongs to your allies");
+    if (!aIsHelp && HasSworn(cSide, cOwner))
+        return cNo(std::string("your side has sworn peace with ") + BattleSide::All()[cOwner].cpName);
+
+    WarMix::Men each{};
+    std::copy(squad.Men.begin(), squad.Men.end(), each.begin());
+    const BattleSide::Mix cMix = WarMix::Count(each) > 0. ? WarMix::Parts(each) : WarMix::Usual(cSide);
+    const uint32_t cMen = squad.Count;
+    Army* pArmy = nullptr;
+    for (Army& army : m_armies) // the groups picked with them go in the same one
+    {
+        const auto cHead = aIsHelp && army.Walk.IsOn() ? army.Walk.Head() : std::nullopt;
+        if (aIsHelp ? cHead && army.Side == cSide && army.Is == State::kMarch && army.Own.Returns && army.Own.Place == aPlace && army.Waits <= 0. && std::hypot(cHead->X - squad.X, cHead->Y - squad.Y) < 2500.
+                    : army.Side == cSide && army.To == aPlace && army.Why == Purpose::kAttack && army.IsFriend && !army.IsByHand && !army.Musters && army.Is <= State::kSiege && army.Walk.IsOn())
+        {
+            pArmy = &army;
+            break;
+        }
+    }
+    if (pArmy)
+        AddMen(*pArmy, cMen, cMix);
+    else
+    {
+        // Over the road to it that comes closest to where they stand, the one from home if it is about as close
+        size_t from = BattleRoad::kPlaces;
+        double way = 0.;
+        float best = 1e30f;
+        for (size_t place = 0; place < BattleRoad::kPlaces; ++place)
+        {
+            const BattleRoad* pRoad = place != aPlace ? BattleRoad::Of(place, aPlace) : nullptr;
+            if (!pRoad)
+                continue;
+            float off = 0.f;
+            const double cWay = pRoad->Find(static_cast<float>(squad.X), static_cast<float>(squad.Y), 0., pRoad->GetLength(), &off);
+            off += place == squad.Home ? 0.f : 1500.f;
+            if (off < best)
+                best = off, way = cWay, from = place;
+        }
+        pArmy = from < BattleRoad::kPlaces ? Send(cSide, aIsHelp ? Purpose::kHelp : Purpose::kAttack, from, aPlace, cMen, true, way) : nullptr;
+        if (!pArmy)
+            return cNo("no road leads there");
+        Dress(pArmy, cMix);
+        if (aIsHelp)
+        {
+            pArmy->Start = squad.Home;
+            pArmy->IsMet = true;
+            StartAid(*pArmy, aPlace);
+        }
+    }
+    if (!acPlayer.empty())
+        pArmy->Told.insert(acPlayer);
+    if (!aIsHelp)
+        BondOf(cSide, cOwner).TruceUntil = m_hours;
+    if (!acPlayer.empty())
+        m_played.insert(cSide);
+    m_takenOver.insert(aId);
+    if (const auto again = m_squads.find(aId); again != m_squads.end())
+    {
+        again->second.Then.reset();
+        again->second.Squad::Order.With = 0;
+        again->second.By = acPlayer;
+    }
+    if (!acPlayer.empty())
+        m_news.push_back(acPlayer + " sends " + std::to_string(cMen) + " " + BattleSide::All()[cSide].cpMen + (aIsHelp ? " to help " : " to take ") + NameOf(aPlace));
+    return true;
+}
+
 uint32_t War::GroupJoins(uint32_t aSquad, float aX, float aY, uint32_t aMen) noexcept
 {
     constexpr float kReach = 1600.f;
     const auto it = m_squads.find(aSquad);
     if (it == m_squads.end() || !aMen)
         return 0;
+    if (m_takenOver.count(aSquad)) // wherever these walk, they are with the army already (StormWithSquad)
+    {
+        it->second.Count -= std::min(it->second.Count, aMen);
+        if (const auto cWalk = m_walks.find(it->second.SquadOut::Order); cWalk != m_walks.end())
+            cWalk->second.Back += aMen; // they are not lost
+        return aMen;
+    }
     SquadOut& squad = it->second;
     SquadOrder& order = squad.Squad::Order;
     if (order.Does != Duty::kWait || !order.With)
@@ -1069,6 +1179,50 @@ uint32_t War::FeedMen(uint8_t aSide, uint32_t aArmy, uint32_t aCount, size_t aFr
         }
     }
     return sent;
+}
+
+void War::Supply() noexcept
+{
+    m_owed.clear();
+    std::erase_if(m_supplied, [&](const auto& acOne) { return acOne.second < m_asks.Now - 120.; });
+    std::vector<std::pair<uint32_t, uint32_t>> lacking; // commander's army, and how many more he needs
+    for (const Army& army : m_armies)
+    {
+        if (army.Is != State::kMarch || !army.Wants || !m_played.count(army.Side) || !IsEndless(army.Side))
+            continue;
+        uint32_t coming = 0;
+        for (const Feed& feed : FeedsOf(army.Id)) // running to him already, or a courier has their orders
+            coming += feed.Men;
+        if (const uint32_t cLacks = std::min(army.Wants - std::min(army.Wants, coming), FeedRoom(army.Id)))
+            lacking.emplace_back(army.Id, cLacks);
+    }
+    std::map<uint8_t, double> spare; // who stands ready in a side's barracks, not counted twice
+    for (const auto& [id, lacks] : lacking)
+    {
+        const Army* pLead = Find(id);
+        if (!pLead)
+            continue;
+        const uint8_t cSide = pLead->Side;
+        const size_t cTo = pLead->To;
+        auto [it, isNew] = spare.try_emplace(cSide, 0.);
+        for (size_t place = 0; isNew && place < BattleRoad::kPlaces; ++place)
+        {
+            if (place != cTo && HolderOf(place) == cSide && BattleRoad::Of(place, cTo))
+                it->second += std::floor(WhoCanGo(cSide, place));
+        }
+        const auto cReady = static_cast<uint32_t>(std::max(0., std::min<double>(it->second, lacks)));
+        it->second -= cReady;
+        if (cReady < lacks)
+            m_owed[cSide] += lacks - cReady;
+        // A handful at a time, so that not every single man gets his own courier
+        if (cReady >= std::min(lacks, 5u) && m_asks.Now >= m_supplied[id])
+        {
+            std::vector<uint32_t> orders;
+            std::string why;
+            FeedMen(cSide, id, cReady, BattleRoad::kPlaces, {}, orders, why);
+            m_supplied[id] = m_asks.Now + 15.;
+        }
+    }
 }
 
 void War::FeedHungry() noexcept

@@ -44,8 +44,10 @@ struct NotifyBattle final : ServerMessage
         };
         int32_t Height{}, Turn{}; // of all of them, and the way they look in thousandths
         TiltedPhoques::Vector<Place> Rows{};
+        uint32_t Lurks{}; // the one of them who crouches at his place, by his number on the server. 0: nobody
+        bool Runs{};      // scouts and couriers: they run, they don't walk
 
-        bool operator==(const Army& acRhs) const noexcept { return Height == acRhs.Height && Turn == acRhs.Turn && Rows == acRhs.Rows && Halts == acRhs.Halts && Via == acRhs.Via && Side == acRhs.Side && Which == acRhs.Which && From == acRhs.From && To == acRhs.To && Count == acRhs.Count && Members == acRhs.Members; }
+        bool operator==(const Army& acRhs) const noexcept { return Height == acRhs.Height && Turn == acRhs.Turn && Rows == acRhs.Rows && Lurks == acRhs.Lurks && Runs == acRhs.Runs && Halts == acRhs.Halts && Via == acRhs.Via && Side == acRhs.Side && Which == acRhs.Which && From == acRhs.From && To == acRhs.To && Count == acRhs.Count && Members == acRhs.Members; }
     };
     struct Volunteer // one of the people who fights for the city, with their own weapon or this one
     {
@@ -77,6 +79,14 @@ struct NotifyBattle final : ServerMessage
         TiltedPhoques::String Name{};
 
         bool operator==(const Titled& acRhs) const noexcept { return Id == acRhs.Id && Name == acRhs.Name; }
+    };
+
+    struct Numbered // a soldier close by: the number his name and nature are made of (SoldierNames)
+    {
+        uint32_t Id{}; // of his body, on the server
+        uint32_t No{};
+
+        bool operator==(const Numbered& acRhs) const noexcept { return Id == acRhs.Id && No == acRhs.No; }
     };
 
     struct Conjured // somebody who got up again, or a creature that somebody called
@@ -114,6 +124,7 @@ struct NotifyBattle final : ServerMessage
         static constexpr uint8_t kServes = 0x40, kStruck = 0x20; // with the side: this player serves it, or has struck its men and meant it
         static constexpr uint8_t kCommands = kServes | kStruck; // both: this player commands for that side, its enemies want them alive
         static constexpr uint8_t kHelps = 0x80; // with the side: this one is in a fight with a player whom that side helps
+        static constexpr uint8_t kFlees = 0x10; // alone with their own side: a leader who lost their city and is on the way home
         static constexpr uint8_t kGuest = kServes | kStruck | kHelps; // all three: a guest in a platoon of that side, its men and its friends' leave him be
         uint32_t Who{};
         uint8_t Side{};
@@ -284,7 +295,7 @@ struct NotifyBattle final : ServerMessage
     {
         return GetOpcode() == acRhs.GetOpcode() && State == acRhs.State && City == acRhs.City && Side == acRhs.Side && AreWeAttacking == acRhs.AreWeAttacking && IsHost == acRhs.IsHost && CityWorld == acRhs.CityWorld && Attackers == acRhs.Attackers && AttackersLeft == acRhs.AttackersLeft && Defenders == acRhs.Defenders &&
                DefendersLeft == acRhs.DefendersLeft && Seconds == acRhs.Seconds && Gold == acRhs.Gold && People == acRhs.People && CanChildrenDie == acRhs.CanChildrenDie && From == acRhs.From && Hold == acRhs.Hold && Owners == acRhs.Owners && Contested == acRhs.Contested && Threats == acRhs.Threats &&
-               Relations == acRhs.Relations && CityWorth == acRhs.CityWorth && SideWorth == acRhs.SideWorth && Treasury == acRhs.Treasury && Feelings == acRhs.Feelings && Names == acRhs.Names && Standings == acRhs.Standings && Flags == acRhs.Flags && Poles == acRhs.Poles && Sworn == acRhs.Sworn && Carriers == acRhs.Carriers && Captains == acRhs.Captains && Leaders == acRhs.Leaders && Away == acRhs.Away && Wishes == acRhs.Wishes && Trails == acRhs.Trails && Calls == acRhs.Calls && Goals == acRhs.Goals && Fights == acRhs.Fights && Armies == acRhs.Armies && Volunteers == acRhs.Volunteers && Captives == acRhs.Captives && Conjures == acRhs.Conjures && Casts == acRhs.Casts && Commands == acRhs.Commands && Checks == acRhs.Checks && Hunts == acRhs.Hunts && Titles == acRhs.Titles && AttackersMind == acRhs.AttackersMind && DefendersMind == acRhs.DefendersMind;
+               Relations == acRhs.Relations && CityWorth == acRhs.CityWorth && SideWorth == acRhs.SideWorth && Treasury == acRhs.Treasury && Feelings == acRhs.Feelings && Names == acRhs.Names && Standings == acRhs.Standings && Flags == acRhs.Flags && Poles == acRhs.Poles && Sworn == acRhs.Sworn && Carriers == acRhs.Carriers && Captains == acRhs.Captains && Leaders == acRhs.Leaders && Away == acRhs.Away && Wishes == acRhs.Wishes && Trails == acRhs.Trails && Calls == acRhs.Calls && Goals == acRhs.Goals && Fights == acRhs.Fights && Armies == acRhs.Armies && Volunteers == acRhs.Volunteers && Captives == acRhs.Captives && Conjures == acRhs.Conjures && Casts == acRhs.Casts && Commands == acRhs.Commands && Checks == acRhs.Checks && Hunts == acRhs.Hunts && Titles == acRhs.Titles && Soldiers == acRhs.Soldiers && AttackersMind == acRhs.AttackersMind && DefendersMind == acRhs.DefendersMind;
     }
 
     uint8_t State{}; // Battle::State. The next ones are only about a battle
@@ -314,6 +325,7 @@ struct NotifyBattle final : ServerMessage
     TiltedPhoques::Vector<Check> Checks{};      // the same, and the next ones
     TiltedPhoques::Vector<Hunted> Hunts{};
     TiltedPhoques::Vector<Titled> Titles{};
+    TiltedPhoques::Vector<Numbered> Soldiers{};
 
     TiltedPhoques::Vector<uint8_t> Owners{}; // of each city, in the order of BattleGround::All. A later version can have more
     uint16_t Contested{};                    // a bit for every city somebody fights for right now, as far as this player can know

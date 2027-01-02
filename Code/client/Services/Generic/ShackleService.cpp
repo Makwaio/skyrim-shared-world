@@ -9,7 +9,11 @@
 #include <Events/ActivateEvent.h>
 #include <Services/OverlayService.h>
 #include <Services/ShackleService.h>
+#include <Services/BattleService.h>
 #include <Services/BrawlService.h>
+#include <Services/CartSeats.h>
+#include <Camera/PlayerCamera.h>
+#include <fstream>
 #include <Events/BoundUnderEvent.h>
 #include <Events/BoundUpEvent.h>
 #include <Services/WorldActorsService.h>
@@ -81,10 +85,14 @@ struct Place
     float Right, Ahead, Up, Turn;
 };
 Place s_places[PrisonerCart::kSeats] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+CartSeats::Hop s_hop;
+static_assert(CartSeats::kPlaces == PrisonerCart::kSeats);
 const char* const kSitting[PrisonerCart::kSeats] = {"IdleCartPrisonerAIdle", "IdleCartPrisonerBIdle", "IdleCartPrisonerCIdle", "IdleCartPrisonerDIdle", "IdleCartPrisonerFloorIdle", "IdleCartDriverIdle"};
 
 std::mutex s_lock;
 std::set<uint32_t> s_seated, s_bound; // form ids
+uint32_t s_ledBy{};                   // server id of the last of the game's people who had this player on the rope
+std::chrono::steady_clock::time_point s_ledAt{};
 
 template <class TReturn, class TType, class... TArgs> TReturn Ask(const char* acpType, const char* acpName, TReturn aDefault, const TType* apThis, TArgs... aArgs) noexcept
 {
@@ -225,6 +233,8 @@ ShackleService::ShackleService(World& aWorld, entt::dispatcher& aDispatcher, Tra
     m_activateConnection = aDispatcher.sink<ActivateEvent>().connect<&ShackleService::OnActivate>(this);
     m_boundUnderConnection = aDispatcher.sink<BoundUnderEvent>().connect<&ShackleService::OnBoundUnder>(this);
     m_boundUpConnection = aDispatcher.sink<BoundUpEvent>().connect<&ShackleService::OnBoundUp>(this);
+    if (std::ifstream file(std::filesystem::path(TiltedPhoques::GetPath()) / "cartseats.txt"); file)
+        CartSeats::Read(file, s_places, s_hop);
 }
 
 bool ShackleService::IsSeated(const Actor* apActor) noexcept
@@ -382,7 +392,7 @@ void ShackleService::OnKey(bool aIsHeld) noexcept
     if (!cId)
         return;
 
-    if (Beside(pActor, pPlayer) < 1.75f)
+    if (Beside(pActor, pPlayer) < 1.75f && !BattleService::HasGivenUp(pActor->formID))
         return Utils::ShowHudMessage("Stand behind them to tie their hands.");
     const uint8_t facts = FactsOf(pActor);
     Send(RequestShackle::kBind, cId, 0, 0, facts);
@@ -591,8 +601,15 @@ void ShackleService::OnNotify(const NotifyShackles& acMessage) noexcept
         people.emplace(bond.Who, person);
     }
     for (auto& [id, person] : m_people) // no longer
-        Free(person);
+    {
+        // A loading screen, into a jail for one: their body isn't there now. Done as soon as it is, nobody stays bound for it
+        if (person.Shown != kFree && !IsHere(Cast<Actor>(TESForm::GetById(person.FormId))))
+            m_toFree.push_back(person);
+        else
+            Free(person);
+    }
     m_people = std::move(people);
+    std::erase_if(m_toFree, [&](const Person& acOne) { return m_people.count(acOne.What.Who) != 0; });
     m_links = acMessage.Links;
     m_places = acMessage.Places;
     m_irons = acMessage.Irons;
@@ -640,6 +657,13 @@ void ShackleService::OnNotify(const NotifyShackles& acMessage) noexcept
     };
     for (const auto& [id, person] : m_people)
     {
+        // Who has this player on the rope: the jail wants to know who brought them in
+        if (person.What.By && person.FormId == 0x14)
+        {
+            Actor* pBy = Utils::GetByServerId<Actor>(person.What.By);
+            if (pBy && !(pBy->GetExtension() && pBy->GetExtension()->IsPlayer()))
+                s_ledBy = person.What.By, s_ledAt = Clock::now();
+        }
         if (person.What.How == kRides && !person.What.IsLent)
             cSits(id, person.What.Cart, person.What.Seat);
     }
@@ -665,6 +689,8 @@ void ShackleService::OnDisconnected(const DisconnectedEvent&) noexcept
     for (auto& [id, person] : m_people)
         Free(person);
     m_people.clear();
+    m_toFree.clear();
+    s_ledBy = 0;
     for (auto& [id, cart] : m_carts)
         TakeAway(cart);
     m_carts.clear();
@@ -681,6 +707,31 @@ void ShackleService::OnDisconnected(const DisconnectedEvent&) noexcept
 }
 
 // ---- Bound people ----------------------------------------------------------------------------------------------------------
+
+uint32_t ShackleService::LedInBy() noexcept
+{
+    return s_ledBy && Clock::now() - s_ledAt < 120s ? s_ledBy : 0;
+}
+
+void ShackleService::CutMeLoose() noexcept
+{
+    PlayerCharacter* pPlayer = PlayerCharacter::Get();
+    if (!IsHere(pPlayer))
+        return;
+    // Whatever was last shown on them, also what a loading screen swallowed
+    Play(pPlayer, "OffsetStop");
+    Call<Actor, bool>("Actor", "SetRestrained", pPlayer, false);
+    if (TESForm* pCuffs = kCuffs ? TESForm::GetById(kCuffs) : nullptr)
+        Call<TESObjectREFR, TESForm*, int32_t, bool, TESObjectREFR*>("ObjectReference", "RemoveItem", pPlayer, pCuffs, 5, true, nullptr);
+    std::erase_if(m_toFree, [&](const Person& acOne) { return acOne.FormId == pPlayer->formID; });
+    for (auto& [id, person] : m_people)
+    {
+        if (person.FormId == pPlayer->formID)
+            person.Shown = kFree;
+    }
+    std::scoped_lock _(s_lock);
+    s_bound.erase(pPlayer->formID);
+}
 
 void ShackleService::Free(Person& aPerson) noexcept
 {
@@ -988,10 +1039,48 @@ void ShackleService::KeepSeats(Clock::time_point aNow) noexcept
         const Place& cPlace = s_places[seat.Place];
         const auto cAlong = [&](int aRow) { return pTurned[aRow * 3] * cPlace.Right + pTurned[aRow * 3 + 1] * cPlace.Ahead + pTurned[aRow * 3 + 2] * cPlace.Up; };
         PrisonerCart::Pose pose{pAt[0] + cAlong(0), pAt[1] + cAlong(1), pAt[2] + cAlong(2), 0.f, std::atan2(pTurned[1], pTurned[4]) + cPlace.Turn};
-        SetPlace(pActor, pose);
         seated.insert(pActor->formID);
         if (cIsNew)
+        {
             Call<Actor, bool>("Actor", "SetDontMove", pActor, true);
+            // From one's own eyes the ride shows nothing but the planks: seen from behind while they sit
+            if (auto* pCamera = PlayerCamera::Get(); pActor == PlayerCharacter::Get() && pCamera && pCamera->currentState && pCamera->currentState->id == TESCameraState::kFirstPerson)
+            {
+                pCamera->ForceThirdPerson();
+                m_isViewTurned = true;
+            }
+            const float cFar = std::hypot(pose.X - pActor->position.x, pose.Y - pActor->position.y);
+            seat.HopAt = {};
+            if (CartSeats::Hops(s_hop, cFar, pose.Z - pActor->position.z))
+            {
+                seat.HopAt = aNow;
+                seat.FromX = pActor->position.x;
+                seat.FromY = pActor->position.y;
+                seat.FromZ = pActor->position.z;
+                seat.FromTurn = pActor->rotation.z;
+                Play(pActor, s_hop.Start.c_str());
+            }
+        }
+        if (seat.HopAt != Clock::time_point{})
+        {
+            // Up onto it, to where it is by now: it may be rolling already
+            const float cShare = std::chrono::duration<float>(aNow - seat.HopAt).count() / std::max(s_hop.Seconds, 0.1f);
+            if (cShare < 1.f)
+            {
+                const float cDone = CartSeats::Along(cShare);
+                PrisonerCart::Pose on{seat.FromX + (pose.X - seat.FromX) * cDone, seat.FromY + (pose.Y - seat.FromY) * cDone,
+                                      seat.FromZ + (pose.Z - seat.FromZ) * cDone + CartSeats::Lift(cShare, s_hop.Height), 0.f,
+                                      seat.FromTurn + std::remainder(pose.Turn - seat.FromTurn, 2.f * kPi) * cDone};
+                SetPlace(pActor, on);
+                continue;
+            }
+            seat.HopAt = {};
+            seat.NextPose = aNow + 300ms; // first back on their feet, then down
+            SetPlace(pActor, pose);
+            Play(pActor, s_hop.End.c_str());
+            continue;
+        }
+        SetPlace(pActor, pose);
         if (cIsNew || aNow >= seat.NextPose)
         {
             seat.NextPose = aNow + kPoseAgain;
@@ -1004,6 +1093,8 @@ void ShackleService::KeepSeats(Clock::time_point aNow) noexcept
 
 void ShackleService::GetsOff(const Seat& acSeat) noexcept
 {
+    if (acSeat.FormId == 0x14 && std::exchange(m_isViewTurned, false))
+        PlayerCamera::Get()->ForceFirstPerson();
     Actor* pActor = Cast<Actor>(TESForm::GetById(acSeat.FormId));
     if (!pActor || !IsHere(pActor))
         return;
@@ -1156,7 +1247,10 @@ void ShackleService::KeepChains(Clock::time_point aNow) noexcept
         if (cFlat < 24.f || cFlat > kLongest || Distance(pOne, pPlayer) > kSeesChain)
             continue;
         drawn.insert(id | kLead);
-        LayChain(m_chains[id | kLead], pOne->position, pTo->position, cIsFirst ? kHand : kWaist, aNow, kWaist);
+        const bool cIsInIrons = std::any_of(m_links.begin(), m_links.end(), [cId = id](const auto& acLink) { return acLink.Who == cId; });
+        Chain& lead = m_chains[id | kLead];
+        lead.IsRope = !cIsInIrons && RopeId() != 0;
+        LayChain(lead, pOne->position, pTo->position, cIsFirst ? kHand : kWaist, aNow, kWaist);
     }
     for (auto it = m_chains.begin(); it != m_chains.end();)
     {
@@ -1171,13 +1265,23 @@ void ShackleService::KeepChains(Clock::time_point aNow) noexcept
     }
 }
 
+// TogetherChains.esp 0x803: a piece as the chain's (32 long along +Y), made of rope. Not in the mod yet: then the chain stands in
+uint32_t ShackleService::RopeId() const noexcept
+{
+    if (!m_piece)
+        return 0;
+    const uint32_t cPiece = m_world.GetModSystem().GetGameId(m_piece);
+    const uint32_t cRope = cPiece ? cPiece - (cPiece & 0xFFF) + 0x803 : 0;
+    return cRope && TESForm::GetById(cRope) ? cRope : 0;
+}
+
 void ShackleService::LayChain(Chain& aChain, const NiPoint3& acFrom, const NiPoint3& acTo, float aEndHeight, Clock::time_point aNow, float aStartHeight) noexcept
 {
     if (aNow < aChain.NextMove)
         return;
     aChain.NextMove = aNow + kMoveEvery;
     PlayerCharacter* pPlayer = PlayerCharacter::Get();
-    const uint32_t cPieceId = m_world.GetModSystem().GetGameId(m_piece);
+    const uint32_t cPieceId = aChain.IsRope ? RopeId() : m_world.GetModSystem().GetGameId(m_piece);
     TESForm* pBase = cPieceId ? TESForm::GetById(cPieceId) : nullptr;
     if (!pBase)
         return;
@@ -1515,6 +1619,12 @@ void ShackleService::OnUpdate(const UpdateEvent&) noexcept
         return;
     WatchKey();
     const auto cNow = Clock::now();
+    std::erase_if(m_toFree, [&](Person& aOne) {
+        if (!IsHere(Cast<Actor>(TESForm::GetById(aOne.FormId))))
+            return false;
+        Free(aOne);
+        return true;
+    });
     const double cSeconds = m_last == Clock::time_point{} ? 0. : std::min(std::chrono::duration<double>(cNow - m_last).count(), 0.5);
     m_last = cNow;
     for (auto& [id, cart] : m_carts)
@@ -1545,7 +1655,14 @@ void ShackleService::OnUpdate(const UpdateEvent&) noexcept
         else
         {
             float toX = at.X, toY = at.Y;
-            if (m_world.ctx().at<WorldActorsService>().GetSpawnTag(pActor->formID).ModId == NotifySpawnEnemies::kThiefTag)
+            const bool cIsThief = m_world.ctx().at<WorldActorsService>().GetSpawnTag(pActor->formID).ModId == NotifySpawnEnemies::kThiefTag;
+            if (const auto cHunted = !cIsThief ? m_marks.find(id) : m_marks.end(); cHunted != m_marks.end())
+            {
+                if (Actor* pHunted = Utils::GetByServerId<Actor>(cHunted->second); IsHere(pHunted) && pActor->GetCombatTarget() != pHunted)
+                    pActor->StartCombatEx(pHunted);
+                continue;
+            }
+            if (cIsThief)
             {
 #if __has_include(<Services/TakedownService.h>)
                 // A guard who doesn't see them coming is taken down, and whoever is in that gets no other orders
@@ -1590,10 +1707,36 @@ void ShackleService::OnUpdate(const UpdateEvent&) noexcept
             person.SayAgain = {};
             person.NextPose = {}; // the movement stood them up into their guard
         }
+        // 1/1/2027: "guards pull the player off a horse first, bind hands and lead by rope"
+        if (person.Shown == kFree && Ask<bool, Actor>("Actor", "IsOnMount", false, pActor))
+        {
+            if (IsMine(pActor) && cNow - person.PulledAt > 4s)
+            {
+                Ask<bool, Actor>("Actor", "Dismount", false, pActor);
+                person.PulledAt = cNow;
+                person.IsPulled = true;
+                if (pActor == pPlayer)
+                    Utils::ShowHudMessage("You're pulled off your horse.");
+            }
+            person.HeldUntil = std::max(person.HeldUntil, cNow + 1500ms);
+            continue;
+        }
+        if (std::exchange(person.IsPulled, false) && IsMine(pActor))
+        {
+            Play(pActor, "staggerStart");
+            person.HeldUntil = std::max(person.HeldUntil, cNow + 1200ms);
+            continue;
+        }
         if (person.IsToTie)
             ShowTying(person, pActor, cNow);
         if (cNow < person.HeldUntil)
             continue; // nothing poses or walks them while the rope goes on
+        // This player is down: no pose and no rope pulls at them, or they never get up again. Put on anew once they're back
+        if (pActor == pPlayer && (pPlayer->actorState.IsBleedingOut() || pPlayer->GetActorValue(ActorValueInfo::kHealth) <= 0.f))
+        {
+            person.Shown = kFree;
+            continue;
+        }
         Pose(person, pActor, cNow);
         if (pActor == pPlayer)
             HoldMe(person);

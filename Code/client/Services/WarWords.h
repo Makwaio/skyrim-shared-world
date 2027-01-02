@@ -8,7 +8,7 @@
 // Data\Sound\together\war\<voice>\<word>_<number>.tgv, VoiceCodec.h
 namespace WarWords
 {
-enum Word : uint8_t { kJoin, kShare, kHunt, kTakeFirst, kTakeNext, kTakeLast, kHold, kBack, kBarracks, kGate, kFormUp, kMoveOut, kCharge, kWait, kMarch, kSpare, kNoMercy, kAlive, kBell, kWon, kLost, kYes, kHalt, kPass, kCaught, kBreak, kRam, kGap, kRanks, kBreach, kRegain, kLookout, kAlarm, kWords };
+enum Word : uint8_t { kJoin, kShare, kHunt, kTakeFirst, kTakeNext, kTakeLast, kHold, kBack, kBarracks, kGate, kFormUp, kMoveOut, kCharge, kWait, kMarch, kSpare, kNoMercy, kAlive, kBell, kWon, kLost, kYes, kHalt, kPass, kCaught, kBreak, kRam, kGap, kRanks, kBreach, kRegain, kLookout, kAlarm, kOrderAttack, kOrderMove, kOrderGuard, kOrderHide, kOrderHelp, kOrderHome, kOrderStop, kWords };
 
 struct Call
 {
@@ -49,6 +49,14 @@ constexpr Call kCalls[] = {
     {"regain", {"This place was ours! Today we take it back!", "They drove us out of here. Now it's their turn!"}},
     {"lookout", {"Enemies on the road! Many of them!", "I see them! A whole band, coming this way!"}},
     {"alarm", {"Soldiers! They're coming over our border!", "They're on our land, a whole army of them! Do something!"}},
+    // A courier brought orders from the War Table (orders70). Until these are recorded they call out "moveout" and "wait" instead
+    {"orderattack", {"Orders are here! We attack, all of you, with me!", "You heard the courier! To arms, we take that place!"}},
+    {"ordermove", {"New orders, men! Follow me!", "The courier is here! Get up, we march!"}},
+    {"orderguard", {"New orders! We stand guard there. Move!", "We hold that ground from now on! Follow me!"}},
+    {"orderhide", {"Into the cave with you! We jump them from there!", "Quick, and no noise! We lie in wait for them!"}},
+    {"orderhelp", {"Our people need us! Run, all of you!", "They're under attack! We go and help them, now!"}},
+    {"orderhome", {"We're called back! Home, men!", "Orders are to go back to the barracks! Move!"}},
+    {"orderstop", {"Halt! Orders are to wait here!", "Stop, all of you! We stay right here!"}},
 };
 static_assert(std::size(kCalls) == kWords);
 

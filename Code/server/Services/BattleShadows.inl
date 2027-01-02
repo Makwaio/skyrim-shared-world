@@ -17,6 +17,7 @@ constexpr double kEnemyLooks = 0.07, kNeutralLooks = 0.045; // that one of them 
 constexpr double kSpyStands = 0.3;                          // that he turns on a thief instead of running
 constexpr double kChased = 25.;                             // seconds that he runs on after nobody is there any more
 constexpr float kFallsBack = 900.f;                         // so far behind where he should be: that waits for him
+constexpr double kLead = 1100.;                             // he runs for a spot so far ahead of that, so that he never stops at it
 constexpr uint32_t kSpyMark = 0x20000000, kHunterMark = 0x40000000; // of their tags
 
 double Luck() noexcept
@@ -36,6 +37,7 @@ void BattleService::KeepShadows() noexcept
         uint8_t Side{};
         bool IsThief{}, IsWatching{}, IsHiding{}, IsBack{};
         Battle::Spot At, Goes; // on the map, and where he heads for
+        Battle::Spot Runs{};   // and when he's on his way: the spot ahead that he runs for
         float Away{1e9f};      // from the closest player
     };
     const auto cNearest = [&](const Battle::Spot& acAt) {
@@ -59,6 +61,8 @@ void BattleService::KeepShadows() noexcept
             continue;
         Mover one{kSpyMark | spy.Id, spy.Id, spy.Side, false, cWatches, false, spy.IsBack, cSpot(*cAt), cSpot(*cAt)};
         one.Away = cNearest(one.At);
+        const auto cAhead = cWatches ? std::nullopt : m_war.ShadowAt(spy.Start, spy.Place, spy.Way, !spy.IsScout && spy.IsBack ? kLead : -kLead);
+        one.Runs = cAhead ? cSpot(*cAhead) : one.Goes;
         // Where he watches from he isn't there all of a sudden: a bit further down the road when somebody stands right at that spot
         for (double before = 1700.; cWatches && !m_shadows.count(one.Key) && one.Away < kShadowFrom && before < 5000.; before += 400.)
         {
@@ -77,6 +81,8 @@ void BattleService::KeepShadows() noexcept
         const bool cHides = thief.Hides > 0.;
         Mover one{kHunterMark | thief.Id, thief.Id, thief.Side, true, false, cHides, thief.Goes.IsBack, cSpot(*cAt), cSpot(cHides && cBehind ? *cBehind : *cAt)};
         one.Away = cNearest(one.At);
+        const auto cAhead = cHides ? std::nullopt : m_war.ShadowAt(thief.Goes.Start, thief.Goes.Place, thief.Way + kLead, 0.);
+        one.Runs = cAhead ? cSpot(*cAhead) : one.Goes;
         movers.push_back(one);
     }
 
@@ -173,6 +179,8 @@ void BattleService::KeepShadows() noexcept
         if (!pBody)
         {
             m_war.HoldShadow(mover.Id, mover.IsThief, true); // on the map he waits for his body
+            if (m_players.empty())
+                continue; // the last one left: nobody to bring him in (a server crash on 1/1)
             if (Now() - shadow.Asked < kShadowComes)
                 continue;
             if (++shadow.Tries > 2) // no game could: the numbers go on without
@@ -181,6 +189,8 @@ void BattleService::KeepShadows() noexcept
                 shadow.IsGivenUp = true;
                 continue;
             }
+            if (m_players.empty()) // the last player left while he waits
+                continue;
             const auto pHost = std::min_element(m_players.begin(), m_players.end(), [&](const Watcher& acA, const Watcher& acB) {
                 return (acA.World == cTamriel ? Flat(acA.At, mover.At) : 1e9f) < (acB.World == cTamriel ? Flat(acB.At, mover.At) : 1e9f);
             });
@@ -189,7 +199,10 @@ void BattleService::KeepShadows() noexcept
             spdlog::info("Shadow: {} {} of {} comes at {:.0f} {:.0f}, {:.0f} from {}", mover.IsThief ? "thief" : "spy", mover.Id, BattleSide::All()[mover.Side].cpName, mover.At.X, mover.At.Y, mover.Away, pHost->Name);
             continue;
         }
-        m_war.HoldShadow(mover.Id, mover.IsThief, Flat(pBody->At, mover.At) > kFallsBack);
+        if (!mover.IsWatching && !mover.IsHiding)
+            m_war.FollowShadow(mover.Id, mover.IsThief, pBody->At.X, pBody->At.Y);
+        // Only one who is behind is waited for, not one who runs ahead
+        m_war.HoldShadow(mover.Id, mover.IsThief, Flat(pBody->At, mover.At) > kFallsBack && Flat(pBody->At, mover.Runs) > Flat(mover.At, mover.Runs));
         (mover.IsThief ? thieves : spies).push_back({&mover, pBody, &shadow});
     }
     // Whoever is gone from the war: home, or called back
@@ -342,7 +355,7 @@ void BattleService::KeepShadows() noexcept
         {
             if (Now() - shadow.Fled > kChased)
                 shadow.Fled = 0.;
-            cTell(spy.pBody->Id, spy.pIs->IsWatching ? One::kHides : One::kWalks, 0, &spy.pIs->Goes, 1);
+            cTell(spy.pBody->Id, spy.pIs->IsWatching ? One::kHides : One::kWalks, 0, spy.pIs->IsWatching ? &spy.pIs->Goes : &spy.pIs->Runs, 1);
         }
     }
     for (const Rider& rider : riders)
@@ -371,7 +384,7 @@ void BattleService::KeepShadows() noexcept
         const Someone* pPrey = thief.pShadow->Prey ? cById(thief.pShadow->Prey) : nullptr;
         if (!pPrey)
         {
-            cTell(thief.pBody->Id, thief.pIs->IsHiding ? One::kHides : One::kWalks, 0, &thief.pIs->Goes);
+            cTell(thief.pBody->Id, thief.pIs->IsHiding ? One::kHides : One::kWalks, 0, thief.pIs->IsHiding ? &thief.pIs->Goes : &thief.pIs->Runs);
             continue;
         }
         const auto spy = std::find_if(spies.begin(), spies.end(), [&](const Seen& acOne) { return acOne.pBody == pPrey; });
@@ -400,4 +413,44 @@ void BattleService::KeepShadows() noexcept
         if (player.pPlayer)
             player.pPlayer->Send(notify);
     }
+}
+
+void BattleService::LogGaits() noexcept
+{
+    if (Now() < m_nextGaits)
+        return;
+    m_nextGaits = Now() + 5.;
+    std::map<uint32_t, std::pair<Battle::Spot, double>> seen;
+    for (const Someone& one : m_everybody)
+    {
+        const char* cpWho = nullptr;
+        if (one.IsDead)
+            continue;
+        if (one.Tag.ModId == NotifySpawnEnemies::kThiefTag)
+        {
+            const uint32_t cId = one.Tag.BaseId & ~(kSpyMark | kHunterMark);
+            if (one.Tag.BaseId & kHunterMark)
+            {
+                for (const War::Thief& thief : m_war.GetThieves())
+                    cpWho = thief.Id == cId && thief.Hides <= 0. ? "thief" : cpWho;
+            }
+            else if (one.Tag.BaseId & kSpyMark)
+            {
+                for (const War::Spy& spy : m_war.GetSpies())
+                    cpWho = spy.Id == cId && spy.Is != War::Spy::State::kWatches ? "spy" : cpWho;
+            }
+        }
+        else if (one.IsSoldier && IsPatrol(one.Tag))
+        {
+            const Patrols::Patrol* pPatrol = m_patrols.Find(ArmyIdOf(one.Tag));
+            if (pPatrol && pPatrol->Walk.IsOn() && pPatrol->Waits <= 0.)
+                cpWho = pPatrol->IsScout ? "scout" : pPatrol->Brings || Patrols::IsCourier(*pPatrol) ? "courier" : nullptr;
+        }
+        if (!cpWho)
+            continue;
+        if (const auto it = m_gaits.find(one.Id); it != m_gaits.end() && Now() - it->second.second < 7.)
+            spdlog::info("Gait: {} {:X} {:.0f} a second at {:.0f} {:.0f}", cpWho, one.Id, Flat(one.At, it->second.first) / (Now() - it->second.second), one.At.X, one.At.Y);
+        seen[one.Id] = {one.At, Now()};
+    }
+    m_gaits.swap(seen);
 }

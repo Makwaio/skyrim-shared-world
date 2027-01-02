@@ -60,6 +60,11 @@ struct BattleRoad
     // {kSpur, twice its number, and one more: down} between a place and itself
     static constexpr uint8_t kSpur = 239;
     [[nodiscard]] static const BattleRoad* Spur(uint32_t aLookout, bool aIsDown) noexcept;
+    // On foot from the road to the mouth of a cave (Structs/Hideouts.h), or back out. Along knows it as
+    // {kCave, the cave, 1: out, and where on the road they left it: x, y and z in four bytes each} between a place and itself
+    static constexpr uint8_t kCave = 238;
+    [[nodiscard]] static const BattleRoad* Cave(uint32_t aCave, const Place& acFoot, bool aIsOut) noexcept;
+    [[nodiscard]] static std::vector<uint8_t> CaveVia(uint32_t aCave, const Place& acFoot, bool aIsOut) noexcept;
     struct Watch // where men stand who watch the road from a place towards another
     {
         uint8_t Place{}, Past{};
@@ -68,6 +73,10 @@ struct BattleRoad
     [[nodiscard]] static std::span<const Watch> Watches(size_t aPlace) noexcept;
     static constexpr size_t kRounds = 128, kMostRounds = 128;
     static_assert(kPlaces <= kRounds && kRounds + kMostRounds <= 256, "NotifyBattle::Army sends them as one byte");
+
+    // For one person on foot, from any spot of the map to any other, over the same roads: where to walk by, from aFrom to aTo. Empty
+    // when one of the two is nowhere near a road. Only for the worlds that lie on Skyrim's map (Tamriel and its cities)
+    [[nodiscard]] static std::vector<Place> Way(const Place& acFrom, const Place& acTo) noexcept;
 
     [[nodiscard]] double GetLength() const noexcept { return m_ways.back(); }
     // Around the gathering place once, 0 on every other road. Behind the way out of the door it goes around twice, so whoever is in the

@@ -2,6 +2,7 @@
 
 #include <Events/PacketEvent.h>
 #include <Services/CartCall.h>
+#include <Structs/BattleRoad.h>
 #include <Services/Shackles.h>
 #include <Structs/GameId.h>
 
@@ -80,10 +81,15 @@ struct ShackleService
     // A guard who has arrested somebody walks them to the jail of that city (0 to 8, the order of BattleGround::All). False: nobody
     // holds them, or no such city. JailedEvent when they're in: a player is locked up as ever, an NPC lies on a bed for aDays game days
     bool MarchToJail(entt::entity aWho, size_t aCity, uint32_t aDays = 1) noexcept;
+    // Somebody bound whom nobody walks anywhere is put into that city's jail for so many game days, as at the end of a march
+    void SendToJail(entt::entity aWho, size_t aCity, uint32_t aDays) noexcept;
+    // Everything that holds a player is cut: their sentence is over, or somebody let them go
+    void Loose(entt::entity aWho) noexcept;
     // A prisoner is walked to their work and back: aGuard leads them on the rope to aTo. Over when IsEscorted says no
     bool Escort(entt::entity aWho, entt::entity aGuard, uint8_t aSide, const glm::vec3& aTo) noexcept;
     [[nodiscard]] bool IsEscorted(entt::entity aWho) const noexcept;
     [[nodiscard]] static glm::vec3 DoorOf(size_t aCity, const glm::vec3& aNear) noexcept; // of that city's jail
+    bool Follow(entt::entity aWho, entt::entity aHolder) noexcept; // bound, and comes along with who has the rope
     // Somebody who goes to jail goes on foot: this guard ties their hands and walks them to the closest one. False: it can't be done here
     bool LeadOff(entt::entity aWho, entt::entity aGuard, uint32_t aDays = 1) noexcept;
     // How many are bound around whoever holds the rope and in no cart yet
@@ -96,9 +102,25 @@ struct ShackleService
         uint8_t Side{};
         CartCall Is;
         uint32_t Seats{PrisonerCart::kPrisoners};
+        double Health{1.};  // of the carriage, enemies around it take it down
+        bool IsBroken{};    // it stands where it is
+        bool IsWagon{};     // the war's carriage: where it ends up it stays, to be sent again
+        size_t Dest{BattleRoad::kPlaces}; // the city whose jail house somebody chose for it
     };
+    // A carriage that waited in aFrom drives to the jail house of aTo
+    std::optional<uint32_t> SendCarriageTo(uint8_t aSide, size_t aFrom, size_t aTo) noexcept;
+    // One on the road gets another city. Whoever is in it goes there
+    bool Redirect(uint32_t aId, uint8_t aSide, size_t aTo) noexcept;
+    // Where that cart stands or drives
+    [[nodiscard]] std::optional<glm::vec3> TripAt(uint32_t aId) const noexcept;
+    // So much of it is gone. True when that was the end of it
+    bool Damage(uint32_t aId, double aPart) noexcept;
+    // Who fights whom although nobody has ordered it: a carriage's guards go for those who got off it
+    void SetHunts(std::map<uint32_t, uint32_t> aHunts) noexcept { m_hunts = std::move(aHunts); }
     // aDelay in seconds: the bird has to get there first. The number of the cart, or nothing when the side has no place or no road goes there
     std::optional<uint32_t> SendCart(uint8_t aSide, float aX, float aY, double aDelay = 0.) noexcept;
+    // A carriage that was made in aCity: it drives the whole road from there. aLength: how far, in units
+    std::optional<uint32_t> SendCarriage(uint8_t aSide, size_t aCity, float aX, float aY) noexcept;
     void SendHome(uint32_t aId) noexcept; // doesn't wait any longer
     [[nodiscard]] const std::map<uint32_t, Trip>& GetTrips() const noexcept { return m_trips; }
 
@@ -125,6 +147,7 @@ struct ShackleService
   private:
     std::map<uint32_t, glm::vec3> m_thiefWalks;
     std::map<uint32_t, uint32_t> m_thiefMarks;
+    std::map<uint32_t, uint32_t> m_hunts; // by the guard
     using Clock = std::chrono::steady_clock;
 
     struct Shown
@@ -170,6 +193,13 @@ struct ShackleService
         double Since{};
         bool HasCalled{}, HasNoRoad{};
     };
+    struct Rider // the one who arrested a player rides home with them and takes them in
+    {
+        uint32_t Guard{}, Who{};
+    };
+    std::vector<std::pair<uint32_t, Rider>> m_escorting; // by trip
+    void Seat(uint32_t aTrip, uint32_t aGuard, uint32_t aWho) noexcept;
+    bool TurnFor(Trip& aTrip) noexcept; // onto a road to Dest from where it is
     std::map<uint32_t, Trip> m_trips;
     std::map<uint32_t, Taken> m_arrests;      // by the player
     std::map<uint32_t, glm::vec3> m_walks;     // whoever leads one of them, and where to

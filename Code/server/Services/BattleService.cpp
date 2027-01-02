@@ -1,4 +1,5 @@
 #include <Services/BattleService.h>
+#include <Structs/SoldierNames.h>
 #include <Services/SquadService.h>
 #include <Messages/NotifyNpcTalk.h>
 #include <numeric>
@@ -37,6 +38,7 @@ void InstallCrashNote(); // Code/server/CrashNote.cpp
 #include <Messages/RequestBattle.h>
 #include <Messages/NotifyChatMessageBroadcast.h>
 #include <Services/RealPeople.h>
+#include <Services/ShackleService.h>
 #include <Messages/TeleportCommandResponse.h>
 #include "CaptiveGround.h"
 #include <ChatMessageTypes.h>
@@ -99,7 +101,6 @@ Console::Setting uMarchersAtOnce{"Battles:uMarchersAtOnce", "How many of an army
 Console::Setting uSiege{"Battles:uSiege", "How many seconds they fight for a city when no player is there", 480u};
 Console::Setting uPatrols{"Battles:uPatrols", "How many patrols a large city has on the roads around it. The smaller ones have fewer", 3u};
 Console::Setting bWarCouriers{"Battles:bWarCouriers", "What a ruler or the war table orders gets to the men by courier, and they go when he is there. Off: they go at once", true};
-Console::Setting uSoldiersRise{"Battles:uSoldiersRise", "Of a hundred ordinary soldiers who won a battle so many rise to the best of their side", 12u};
 Console::Setting bWarGathering{"Battles:bWarGathering", "Before an attack the men of a leader who plans meet at one place and their commanders hold a council", true};
 Console::Setting bFogOfWar{"Battles:bFogOfWar", "What enemies and neutral sides do is only known through spies, thieves, outposts and what your own men and allies see. Off: the maps show everything", true};
 Console::Setting bBarracksBySize{"Battles:bBarracksBySize", "A place keeps only as many soldiers as fit its size", true};
@@ -108,7 +109,7 @@ Console::Setting bRaiseDead{"Battles:bRaiseDead", "Some mages get the dead of a 
 Console::Setting uPlayerCosts{"Battles:uPlayerRansom", "Gold that a leader pays for a player of theirs who is held by an enemy", 1000u};
 Console::Setting bWarCouncil{"Battles:bWarCouncil", "Rulers send scouts and wait for a good chance before they attack, send a few men for the gold of an enemy's farms, and a part of a beaten army comes home", false};
 Console::Setting bEnemyColors{"Battles:bEnemyColors", "Guards and soldiers mind a player who wears the uniform of a side theirs is at war with, and go for them when they keep it on", true};
-Console::Setting bFoesTalk{"Battles:bFoesTalk", "Soldiers of an enemy side leave a player be whose weapon is away and who has fewer than four with him, unless their place is under siege or expects an attack. Off: they always go for him", true};
+Console::Setting bFoesTalk{"Battles:bFoesTalk", "Soldiers of an enemy side leave a player be whose weapon is away and who has fewer than four with him, unless their place is under siege or expects an attack, or they are at war and on that side's land. Off: they always go for him", true};
 Console::Setting bNewsTravels{"Battles:bNewsTravels", "A city only hears of an army when one of the patrol that saw it gets there. He can be stopped on the way. Off: at once", true};
 Console::Setting uPatrolMen{"Battles:uPatrolMen", "And how many soldiers walk in one of them", 4u};
 Console::Setting uGoldForEach{"Battles:uGoldForEach", "Gold for every person who was saved, for each player who was there", 100u};
@@ -122,6 +123,8 @@ constexpr double kRaidersLeave = 100.; // until the field is cleared and the gar
 constexpr float kMeetsArmy = 15000.f, kLosesArmy = 18000.f; // whoever is that close to one of them has some in their game
 constexpr float kFindsGold = 6000.f;                        // from the place where the guards of the taxes fell
 constexpr float kSeesArmy = 6000.f;                         // and knows of it from here on
+constexpr double kLurksBack = 250.;                         // the commander of those in a cave, so far before its mouth
+constexpr float kLurksAside = 200.f;                        // and beside the path
 constexpr float kPersonSees = 4000.f;
 constexpr double kFromTheWalls = 120.;                   // seconds before they're there somebody sees them from the city
 constexpr double kLastBit = 8000.;                       // of the road tells from which side they come
@@ -534,7 +537,6 @@ void BattleService::ReadRules() noexcept
     rules.PlayerRansom = std::clamp(uPlayerCosts.value_as<uint32_t>(), 0u, 1000000u);
     rules.OrdersRide = bWarCouriers;
     rules.Councils = bWarGathering;
-    rules.Rises = std::clamp(uSoldiersRise.value_as<uint32_t>(), 0u, 100u) / 100.;
     rules.Posts.BySize = bBarracksBySize;
     rules.Prison.IsOn = bCaptives;
     rules.Prison.AreLed = bCaptivesLed;
@@ -567,7 +569,8 @@ void BattleService::ReadRules() noexcept
         // The numbers of npc-ideas-chatgpt/next/war-barracks.md
         rules.Posts.IsOn = true;
         rules.Battles.IsOn = bFoughtOut;
-        rules.Posts.Every = std::clamp(fBarracksEvery.as_float(), 0.5f, 3600.f);
+        // "Troops gotta spawn out at 1/4th the time". Quartered here and not in the setting: a saved file would keep its 20
+        rules.Posts.Every = std::clamp(fBarracksEvery.as_float(), 0.5f, 3600.f) / 4.f;
         std::istringstream each(sBarracks.c_str());
         for (uint32_t* pCount : {&rules.Posts.City, &rules.Posts.Town, &rules.Posts.Home})
         {
@@ -1033,6 +1036,7 @@ void BattleService::OnUpdate(const UpdateEvent&) noexcept
         m_table.SetCaptains(SeeCaptains());
         m_table.SetWalkers(SeeWalkers());
         m_table.SetCarriages(SeeCarriages());
+        m_table.SetWagons(SeeWagons());
         SetTableBlocks();
         for (const Watcher& player : m_players)
         {
@@ -1052,7 +1056,11 @@ void BattleService::OnUpdate(const UpdateEvent&) noexcept
     }
     KeepCaptives();
     WatchHeads();
+    WatchRivals();
+    WatchSubdued();
+    WatchCarriages();
     KeepShadows();
+    LogGaits();
     WatchRepairs();
     WatchSmash();
     WatchOutposts();
@@ -1131,6 +1139,7 @@ void BattleService::OnDeath(const PacketEvent<RequestDeathStateChange>& acMessag
     if (cWho.IsSoldier)
     {
         CreditKill(cWho, acMessage.Packet.KillerId);
+        RivalFell(cWho, acMessage.Packet.KillerId);
         return FallsOut(cWho);
     }
     const auto cLeads = HeadOf(cWho.Id);
@@ -1427,11 +1436,13 @@ void BattleService::ChooseEscorts() noexcept
                 escort = it != patrols.end() ? std::optional(it->Id) : wait != crowds.end() ? std::optional(wait->Id) : std::nullopt;
                 continue;
             }
-            const auto cIsHere = [&](const War::Army& acArmy, float aReach) { return !cIsBusy && acArmy.IsFriend == (column == Army::kFriends) && acArmy.Is == War::State::kMarch && acArmy.Waits <= 0. && !acArmy.Walk.AreHiding() && acArmy.Walk.IsNear(player.At, aReach); };
+            const auto cIsHere = [&](const War::Army& acArmy, float aReach) { return !cIsBusy && acArmy.IsFriend == (column == Army::kFriends) && acArmy.Is == War::State::kMarch && acArmy.Waits <= 0. && (!acArmy.Walk.AreHiding() || acArmy.Walk.IsIn()) && acArmy.Walk.IsNear(player.At, aReach); };
             if (const War::Army* pArmy = escort ? m_war.Find(*escort) : nullptr; pArmy && cIsHere(*pArmy, kLosesArmy))
                 continue;
             const auto& armies = m_war.GetArmies();
-            const auto it = std::find_if(armies.begin(), armies.end(), [&](const War::Army& acArmy) { return cIsHere(acArmy, kMeetsArmy); });
+            auto it = std::find_if(armies.begin(), armies.end(), [&](const War::Army& acArmy) { return !acArmy.Walk.IsIn() && cIsHere(acArmy, kMeetsArmy); });
+            if (it == armies.end()) // those in a cave after everybody who walks
+                it = std::find_if(armies.begin(), armies.end(), [&](const War::Army& acArmy) { return cIsHere(acArmy, kMeetsArmy); });
             escort = it == armies.end() ? std::nullopt : std::optional(it->Id);
             if (escort)
                 spdlog::info("War: player {:X} is close to {} {} on the way to {}, {:.0f} % of it behind them", player.Id, it->Walk.GetAlive(), BattleSide::All()[it->Side].cpMen, War::NameOf(it->To), 100. * it->Walk.GetWay() / it->Walk.GetRoad().GetLength());
@@ -1450,7 +1461,7 @@ void BattleService::ChooseMore(Watcher& aPlayer, bool aIsBusy) noexcept
         if constexpr (requires { acOne.Stands; })
             away = acOne.Waits > 0. && !acOne.Stands ? kNever : away;
         if constexpr (requires { acOne.Is; })
-            away = acOne.Is != War::State::kMarch || acOne.Waits > 0. || acOne.Walk.AreHiding() ? kNever : away;
+            away = acOne.Is != War::State::kMarch || acOne.Waits > 0. || (acOne.Walk.AreHiding() && !acOne.Walk.IsIn()) ? kNever : away;
         return aIsBusy ? kNever : away;
     };
     const auto cAway = [&](uint32_t aId) {
@@ -1690,6 +1701,7 @@ void BattleService::WalkCrowds() noexcept
 
 void BattleService::WalkArmy(War::Army& aArmy) noexcept
 {
+    constexpr float kAmbushAt = 2500.f; // units, from their cave's spot on the road
     const GameId cTamriel = IdOf(kSkyrim, kTamriel);
     March::View view = LookAt(aArmy.Id, aArmy.IsFriend, aArmy.IsFriend);
     if (!aArmy.Walk.CountBodies() && m_musters.WalksFor(aArmy)) // whoever looks sees those who came out of the barracks
@@ -1716,6 +1728,29 @@ void BattleService::WalkArmy(War::Army& aArmy) noexcept
             continue;
         if (const std::string cKey = KeyOf(someone.Form); !cKey.empty() && aArmy.SeenBy.insert(cKey).second)
             AddFact("sees", fmt::format("{}\t{}", aArmy.Id, cKey));
+    }
+    if (m_war.Ambushes(aArmy)) // a player of an enemy comes by: they jump out at them too
+    {
+        for (const Watcher& watcher : m_players)
+        {
+            const float cReach = aArmy.Own.Out > 0. ? kAmbushAt * 2.f : kAmbushAt;
+            if (watcher.World != cTamriel || (!aArmy.Walk.IsNear(watcher.At, cReach) && !War::IsByCaveFoot(aArmy, watcher.At.X, watcher.At.Y, cReach)))
+                continue;
+            // The server's log says who set them off, or why somebody who passed did not
+            const int cHis = m_table.SideOf(watcher.Account);
+            if (cHis >= 0 && m_war.MayAmbush(aArmy.Side, static_cast<uint8_t>(cHis)))
+            {
+                if (aArmy.Own.Out <= 0.)
+                    spdlog::info("Ambush: army {} jumps out at {}", aArmy.Id, watcher.Name);
+                m_war.Spring(aArmy);
+            }
+            else
+            {
+                static std::set<std::pair<uint32_t, uint32_t>> s_passed;
+                if (s_passed.emplace(aArmy.Id, watcher.Id).second)
+                    spdlog::info("Ambush: army {} lets {} walk by, {}", aArmy.Id, watcher.Name, cHis < 0 ? "who has chosen no side" : "who is no enemy of theirs");
+            }
+        }
     }
     aArmy.Walk.Hide(m_war.IsHiding(aArmy));
     Bring(aArmy.Walk.Tick(Now(), cView), aArmy.Id, aArmy.Side, m_war.GetTreasury().IsOn() ? aArmy.Gear : uint8_t{}, aArmy.IsFriend ? BattleSide::kFriend : BattleSide::kRaider, aArmy.Why != War::Purpose::kAttack);
@@ -3029,6 +3064,7 @@ void BattleService::Tell() noexcept
     WatchStandings();
     TickGuests();
     WatchVoiced();
+    ForgetNumbers();
     for (const Watcher& player : m_players)
     {
         NotifyBattle notify{};
@@ -3043,6 +3079,12 @@ void BattleService::Tell() noexcept
             {
                 const uint32_t cNumber = CalledNumberOf(player.Account, someone); // whoever they have called shows it
                 notify.Titles.push_back({someone.Id, (cNumber ? fmt::format("{}. {}", cNumber, m_war.OfficerName(cCommander)) : std::string(m_war.OfficerName(cCommander))).c_str()});
+            }
+            else if (notify.Soldiers.size() < 250 && someone.IsSoldier && !someone.IsDead && !someone.IsPlayer && !someone.IsConjured && someone.Side < SoldierNames::kSides && someone.Kind != BattleSide::kLord &&
+                     someone.Tag.ModId != NotifySpawnEnemies::kCaptiveTag && someone.World == player.World && Flat(someone.At, player.At) < kAround)
+            {
+                if (const auto cNumber = NumberOfSoldier(someone))
+                    notify.Soldiers.push_back({someone.Id, *cNumber});
             }
             if (someone.IsConjured && !someone.IsDead && someone.World == player.World && Flat(someone.At, player.At) < kAround && notify.Conjures.size() < 60)
                 notify.Conjures.push_back({someone.Id, IsDefender(someone.Tag), someone.Base == WarBalance::kSummoned[0] ? uint8_t{NotifyBattle::Conjured::kAtronach} : someone.Base == WarBalance::kSummoned[1] ? uint8_t{NotifyBattle::Conjured::kGhost} : uint8_t{NotifyBattle::Conjured::kRaised}});
@@ -3089,10 +3131,30 @@ void BattleService::Tell() noexcept
                 {
                     notify.Armies.back().From = notify.Armies.back().To;
                     notify.Armies.back().Via = {BattleRoad::kSpur, static_cast<uint8_t>((pArmy->Spur - 1) * 2 + (pArmy->IsDown ? 1 : 0))};
+                    if (pArmy->Spur == War::kInCave)
+                    {
+                        const std::vector<uint8_t> cVia = BattleRoad::CaveVia(pArmy->Cave, pArmy->CaveFoot, pArmy->IsDown);
+                        notify.Armies.back().Via = {cVia.begin(), cVia.end()};
+                    }
                 }
             }
             if (pArmy && pArmy->Is == War::State::kMarch && !m_patrols.Find(*escort))
                 TellRows(notify.Armies.back(), *escort);
+            // Their commander stays outside of the cave, crouched by its mouth, and looks down to the road
+            if (pArmy && pArmy->Is == War::State::kMarch && pArmy->Walk.IsIn() && pArmy->Walk.GetLookout() && War::ClimbOf(*pArmy))
+            {
+                const BattleRoad& path = pArmy->Walk.GetRoad();
+                const double cWay = std::max(path.GetLength() - kLurksBack, 0.);
+                const auto cAt = path.At(cWay), cMouth = path.At(path.GetLength());
+                const float cX = cMouth.X - cAt.X, cY = cMouth.Y - cAt.Y, cLength = std::max(std::hypot(cX, cY), 1.f);
+                const float cSpotX = cAt.X + cY / cLength * kLurksAside, cSpotY = cAt.Y - cX / cLength * kLurksAside;
+                NotifyBattle::Army& told = notify.Armies.back();
+                told.Halts = true;
+                told.Lurks = pArmy->Walk.GetLookout();
+                told.Height = static_cast<int32_t>(cAt.Z);
+                told.Turn = static_cast<int32_t>(std::lround(std::atan2(pArmy->CaveFoot.X - cSpotX, pArmy->CaveFoot.Y - cSpotY) * 1000.f));
+                told.Rows = {{told.Lurks, static_cast<int32_t>(cSpotX), static_cast<int32_t>(cSpotY)}};
+            }
             if (const Patrols::Patrol* pPatrol = escort ? m_patrols.Find(*escort) : nullptr; pPatrol && pPatrol->Walk.IsOn() && pPatrol->Spur)
                 notify.Armies.push_back({pPatrol->Side, column, static_cast<uint8_t>(pPatrol->City), static_cast<uint8_t>(pPatrol->City), pPatrol->Walk.GetAlive(), {}, pPatrol->Walk.IsHalting(), {BattleRoad::kSpur, static_cast<uint8_t>((pPatrol->Spur - 1) * 2 + (pPatrol->IsDown ? 1 : 0))}});
             else if (pPatrol && pPatrol->Walk.IsOn())
@@ -3101,6 +3163,9 @@ void BattleService::Tell() noexcept
                 notify.Armies.push_back({pCrowd->Side, column, static_cast<uint8_t>(pCrowd->GetFrom()), static_cast<uint8_t>(pCrowd->GetTo()), pCrowd->Walk.GetAlive(), {}, false, {pCrowd->Via.begin(), pCrowd->Via.end()}});
             else if (column < NotifyBattle::Army::kMore || !pArmy || pArmy->Is != War::State::kMarch)
                 continue;
+            // Scouts and couriers run (2/1/2027)
+            if (const Patrols::Patrol* pRuns = escort ? m_patrols.Find(*escort) : nullptr; pRuns && pRuns->Walk.IsOn())
+                notify.Armies.back().Runs = pRuns->IsScout || pRuns->Brings || Patrols::IsCourier(*pRuns);
             for (const Someone& someone : m_everybody)
             {
                 if (someone.IsSoldier && !someone.IsDead && IsMarcher(someone.Tag) && ArmyIdOf(someone.Tag) == *escort)
@@ -4193,10 +4258,14 @@ void BattleService::Table(Player* apPlayer, const std::string& acAccount, const 
         return; // the war isn't there yet
     if (acLine.starts_with("struck ")) // so does this, see BattleNeutral.inl
         return Struck(apPlayer, acLine.substr(7));
+    if (acLine.starts_with("rival ")) // and this, see BattleRivals.inl
+        return RivalFights(apPlayer, acLine.substr(6));
     if (acLine.starts_with("guest ")) // into a commander's platoon and out of it, see BattleGuest.inl
         return Guesting(apPlayer, acAccount, acLine.substr(6));
     if (acLine.starts_with("aid ")) // the game says it by itself, see BattleHelp.inl
         return Aid(apPlayer, acLine.substr(4));
+    if (acLine.starts_with("hitby ")) // so does this
+        return HitBy(apPlayer, acLine.substr(6));
     if (acLine.starts_with("call ")) // yes, no and help, to commanders who ask and can be asked
         return AnswerCall(apPlayer, acAccount, acLine.substr(5));
     (void)m_table.TakeSaid();
@@ -4259,9 +4328,12 @@ void BattleService::Load() noexcept
     m_war.Read(text);
     m_patrols.Read(text);
     LoadGates(); // the armies are there now
+    m_rivals.Clear();
     std::istringstream lines(text);
     for (std::string line; std::getline(lines, line);)
     {
+        if (m_rivals.Read(line))
+            continue;
         std::istringstream fields(line);
         std::string word, city, open;
         fields >> word >> city >> open;
@@ -4287,6 +4359,10 @@ void BattleService::Save() noexcept
         if (isOpen)
             text += fmt::format("open {}\n", BattleGround::Of(city).cpName);
     }
+    text += m_rivals.Write([&](uint32_t aOfficer) {
+        const auto cOfficer = m_war.FindOfficer(aOfficer);
+        return cOfficer ? cOfficer->Name : std::string{};
+    });
     if (!WorldFiles::Write(m_world.GetWorldStoreService().WorldDir() / "battles.txt", text)) // blocked by a program that reads it
         SaveIn(5.);
     SaveGates();
@@ -4647,6 +4723,8 @@ void BattleService::Command(const std::string& acLine) noexcept
 }
 
 #include "BattlePlatoon.inl"
+#include "BattleSouls.inl"
+#include "BattleRivals.inl"
 #include "BattleSleepers.inl"
 #include "BattleByHand.inl"
 #include "BattleServe.inl"
@@ -4657,6 +4735,7 @@ void BattleService::Command(const std::string& acLine) noexcept
 #include "BattleRep.inl"
 #include "BattleGoals.inl"
 #include "BattleHeads.inl"
+#include "BattleCarriages.inl"
 #include "BattleShadows.inl"
 #include "BattleOutposts.inl"
 #include "BattleRows.inl"

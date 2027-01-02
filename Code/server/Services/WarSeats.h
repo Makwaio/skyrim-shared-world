@@ -66,7 +66,7 @@ struct WarSeats
     // What one has to be for a word of "!war <word> ..". aDetail: what is asked in a letter or of a courier
     [[nodiscard]] static Role Needs(const std::string& acWord, const std::string& acDetail) noexcept
     {
-        static const std::set<std::string> kAll{"rally", "rule", "typing", "join", "leave", "sign", "bird", "map", "platoon", "board", "open", "shut", "captives", "market", "prisoner", "sway", "depose", "wish"};
+        static const std::set<std::string> kAll{"home", "rally", "rule", "typing", "join", "leave", "sign", "bird", "map", "platoon", "board", "open", "shut", "captives", "market", "prisoner", "sway", "depose", "wish"};
         static const std::set<std::string> kLead{"tribute", "answer", "sendgold", "paytax", "relation", "askjoin", "treaty", "worldwar", "vote", "name", "stepdown", "keep"};
         if (kAll.contains(acWord))
             return Role::kCommander;

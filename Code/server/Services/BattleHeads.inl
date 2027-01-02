@@ -2,6 +2,7 @@
 // of whoever has them. Their own men cut the rope when they get there first. WarLeaders.cpp has the rules, and what happens where nobody
 // looks (31/12/2026 11:06)
 #include <Services/ShackleService.h>
+#include <Structs/LeaderWords.h>
 
 namespace
 {
@@ -13,6 +14,10 @@ constexpr float kHeadPlace = 9000.f;   // a player this close to a place is ther
 constexpr double kHeadDown = 6.;       // seconds that somebody is down after the blow
 constexpr double kHeadWaits = 900.;    // for a cart. Then they went on foot
 constexpr float kPlayerWeak = 0.12f;   // of their health
+constexpr double kYields = 300.;       // seconds that a leader who gave up waits to be bound, then they're up again
+constexpr double kYieldsToMen = 30.;   // with no player of the enemy around, their soldiers do it
+constexpr double kLedWaits = 3600.;    // a player has this long to bring them in
+constexpr float kHandsIn = 900.f;      // so close to the door of the jail the guards take them over
 constexpr uint32_t kHealthValue = 24;
 } // namespace
 
@@ -25,6 +30,71 @@ std::optional<uint8_t> BattleService::HeadOf(uint32_t aId) const noexcept
             return static_cast<uint8_t>(i);
     }
     return std::nullopt;
+}
+
+void BattleService::HeadYields(uint32_t aId) noexcept
+{
+    const auto cSide = HeadOf(aId);
+    if (!cSide || m_surrendered.count(aId) || m_surrendered.size() >= 32)
+        return;
+    m_surrendered[aId] = Now();
+    m_war.Tell(fmt::format("{} is on their knees: \"{}\"", BattleLeader::All()[*cSide].cpName, LeaderWords::Of(*cSide).Yields[aId % LeaderWords::kYields]));
+}
+
+// A player binds one who gave up: theirs, to be brought to the home city of their side
+bool BattleService::TakeSurrender(uint32_t aId, Player& aPlayer) noexcept
+{
+    const auto cSide = HeadOf(aId);
+    const auto body = std::find_if(m_everybody.begin(), m_everybody.end(), [&](const Someone& acOne) { return acOne.Id == aId; });
+    if (!m_surrendered.count(aId) || !cSide || body == m_everybody.end() || body->IsDead)
+        return false;
+    int mine = -1;
+    for (const Watcher& player : m_players)
+    {
+        if (player.pPlayer == &aPlayer)
+            mine = m_table.SideOf(player.Account);
+    }
+    const auto cMe = aPlayer.GetCharacter();
+    if (!cMe || mine < 0 || mine >= static_cast<int>(BattleSide::All().size()) || mine == *cSide || m_war.GetRelation(static_cast<uint8_t>(mine), *cSide) != War::Relation::kEnemy)
+        return false; // as anybody else is bound
+    const auto cMine = static_cast<uint8_t>(mine);
+    auto& shackles = m_world.ctx().at<ShackleService>();
+    const auto cWho = static_cast<entt::entity>(aId);
+    const Someone cHead = *body;
+    if (shackles.HolderOf(cWho) || !shackles.Bind(cWho, *cMe, cMine))
+        return true;
+    std::string why;
+    if (!m_war.SeizeHead(*cSide, cMine, m_war.SeatOf(cMine), why))
+    {
+        shackles.Untie(cWho);
+        m_war.Tell(fmt::format("{} can't be taken: {}", BattleLeader::All()[*cSide].cpName, why));
+        return true;
+    }
+    HeadTied tied{};
+    tied.Side = *cSide;
+    tied.By = cMine;
+    tied.Id = aId;
+    tied.Since = Now();
+    tied.IsLed = true;
+    tied.Key = m_war.LeaderHeld(*cSide) ? m_war.LeaderHeld(*cSide)->Key : std::string();
+    shackles.Follow(cWho, *cMe);
+    uint32_t number = 0;
+    if (cHead.IsSoldier)
+    {
+        FallsOut(cHead);
+        const std::string cKey = m_war.GetCaptives().NewKey();
+        number = static_cast<uint32_t>(std::strtoul(cKey.c_str() + 7, nullptr, 10));
+        if (auto* pCharacter = m_world.try_get<CharacterComponent>(cWho))
+            pCharacter->SpawnTag = GameId(NotifySpawnEnemies::kCaptiveTag, number);
+    }
+    m_headsTied[number ? number : aId | 0x80000000u] = tied;
+    m_surrendered.erase(aId);
+    m_headsDown.erase(aId);
+    const size_t cHome = m_war.HomeCityOf(cMine);
+    if (cHome < BattleRoad::kPlaces)
+        m_war.Tell(fmt::format("Bring {} to the jail at {}", BattleLeader::All()[*cSide].cpName, War::NameOf(cHome)));
+    SaveIn(1.);
+    return true;
 }
 
 // A game says a soldier's blow would have killed them
@@ -117,6 +187,25 @@ void BattleService::WatchHeads() noexcept
         m_headsDown.erase(cId);
     }
 
+    // ---- Leaders who gave up: a player of the enemy binds them. With none around, their soldiers do
+    for (auto it = m_surrendered.begin(); it != m_surrendered.end();)
+    {
+        const auto body = cBodyOf(it->first);
+        const auto cSide = HeadOf(it->first);
+        if (!cSide || body == m_everybody.end() || body->IsDead || shackles.HolderOf(static_cast<entt::entity>(it->first)) || Now() - it->second > kYields)
+        {
+            it = m_surrendered.erase(it);
+            continue;
+        }
+        const bool cPlayerNear = std::any_of(m_players.begin(), m_players.end(), [&](const Watcher& acPlayer) {
+            const int cSworn = m_table.SideOf(acPlayer.Account);
+            return cSworn >= 0 && acPlayer.World == body->World && Flat(acPlayer.Here, body->At) < 4000.f && m_war.GetRelation(static_cast<uint8_t>(cSworn), *cSide) == War::Relation::kEnemy;
+        });
+        if (!cPlayerNear && Now() - it->second > kYieldsToMen)
+            m_headsDown[it->first] = Now();
+        ++it;
+    }
+
     // ---- Leaders who are down
     std::vector<uint32_t> down;
     for (const auto& [id, when] : m_headsDown)
@@ -160,7 +249,7 @@ void BattleService::WatchHeads() noexcept
             if (auto* pCharacter = m_world.try_get<CharacterComponent>(cWho))
                 pCharacter->SpawnTag = GameId(NotifySpawnEnemies::kCaptiveTag, number);
         }
-        const auto cCart = cHead.World == IdOf(kSkyrim, kTamriel) ? shackles.SendCart(*cBy, cHead.At.X, cHead.At.Y) : std::nullopt;
+        const bool cCart = cHead.World == IdOf(kSkyrim, kTamriel) && CallCarriage(*cBy, cHead.At.X, cHead.At.Y);
         m_headsTied[number ? number : cId | 0x80000000u] = tied;
         m_headsDown.erase(cId);
         spdlog::info("War: {:X}, the leader of {}, has his hands bound by {}, {}", cId, BattleSide::All()[*cSide].cpName, BattleSide::All()[*cBy].cpName, cCart ? "a cart comes for him" : "no cart can get there");
@@ -182,7 +271,7 @@ void BattleService::WatchHeads() noexcept
                 m_war.GetCaptives().Forget(tied.Key, Captives::Reason::kDied);
             return true;
         }
-        if (!cIsOurs || Now() - tied.Since > kHeadWaits)
+        if (!cIsOurs || Now() - tied.Since > (tied.IsLed ? kLedWaits : kHeadWaits))
         {
             shackles.Untie(cWho);
             if (body->Tag.ModId == NotifySpawnEnemies::kCaptiveTag && !IsWatched(*body, 1500.f))
@@ -197,7 +286,33 @@ void BattleService::WatchHeads() noexcept
             SaveIn(1.);
             return true;
         }
+        // Brought to the jail door of the home city, by whoever: the guards there take them
+        if (tied.IsLed && body->World == IdOf(kSkyrim, kTamriel))
+        {
+            const size_t cHome = m_war.HomeCityOf(tied.By);
+            if (cHome < CaptiveGround::All().size())
+            {
+                const glm::vec3 cAt(body->At.X, body->At.Y, body->At.Z);
+                const glm::vec3 cDoor = ShackleService::DoorOf(cHome, cAt);
+                if (std::hypot(cDoor.x - cAt.x, cDoor.y - cAt.y) < kHandsIn && std::abs(cDoor.z - cAt.z) < 600.f)
+                {
+                    if (!m_war.MoveHeld(tied.Side, cHome))
+                        return false;
+                    m_war.Tell(fmt::format("{} is in the jail at {}", BattleLeader::All()[tied.Side].cpName, War::NameOf(cHome)));
+                    shackles.Untie(cWho);
+                    if (!(number & 0x80000000u))
+                        TakeAway(tied.Id);
+                    SaveIn(1.);
+                    return true;
+                }
+            }
+        }
         bool hasFriend = false, hasGuard = false;
+        for (const Watcher& player : m_players) // a player of those who hold them guards them too
+        {
+            const int cSworn = m_table.SideOf(player.Account);
+            hasGuard = hasGuard || (cSworn == tied.By && player.World == body->World && Flat(player.Here, body->At) < kHeadGuards);
+        }
         for (const Someone& other : m_everybody)
         {
             if (!other.IsSoldier || other.IsDead || other.IsConjured || other.Side >= BattleSide::All().size() || other.World != body->World)
@@ -214,7 +329,7 @@ void BattleService::WatchHeads() noexcept
         }
         for (const auto& [id, trip] : shackles.GetTrips())
         {
-            if (trip.Side == tied.By && trip.Is.Now == CartCall::Stage::kWaits && shackles.PutIn(cWho, id, kHeadCart))
+            if (!tied.IsLed && trip.Side == tied.By && trip.Is.Now == CartCall::Stage::kWaits && shackles.PutIn(cWho, id, kHeadCart)) // one a player leads stays with them
                 break;
         }
         return false;
@@ -239,6 +354,15 @@ bool BattleService::HeadDelivered(uint32_t aId) noexcept
 // Whom the games let their soldiers go for: leaders where somebody was sent for him, or came by him. And players who command
 void BattleService::TellHeads(NotifyBattle& aNotify, const Watcher& acPlayer) noexcept
 {
+    for (size_t i = 0; i < m_leadersAt.size() && aNotify.Hunts.size() < 60; ++i)
+    {
+        const auto cSide = static_cast<uint8_t>(i);
+        if (!m_war.FleeingFrom(cSide) || !HeadOf(m_leadersAt[i].Body))
+            continue;
+        const auto body = std::find_if(m_everybody.begin(), m_everybody.end(), [&](const Someone& acOne) { return acOne.Id == m_leadersAt[i].Body; });
+        if (body != m_everybody.end() && body->World == acPlayer.World && Flat(body->At, acPlayer.Here) < kAround)
+            aNotify.Hunts.push_back({body->Id, static_cast<uint8_t>(cSide | NotifyBattle::Hunted::kFlees)});
+    }
     for (size_t i = 0; i < m_leadersAt.size(); ++i)
     {
         const auto cSide = static_cast<uint8_t>(i);
@@ -248,7 +372,7 @@ void BattleService::TellHeads(NotifyBattle& aNotify, const Watcher& acPlayer) no
         const auto cCity = CityOf(*body);
         for (uint8_t side = 0; side < BattleSide::All().size() && aNotify.Hunts.size() < 60; ++side)
         {
-            if (side != cSide && m_war.GetRelation(side, cSide) == War::Relation::kEnemy && m_war.SeeksHead(side, cCity ? *cCity : BattleRoad::kPlaces))
+            if (side != cSide && m_war.GetRelation(side, cSide) == War::Relation::kEnemy && (m_war.FleeingFrom(cSide) == side || m_war.SeeksHead(side, cCity ? *cCity : BattleRoad::kPlaces)))
                 aNotify.Hunts.push_back({body->Id, side});
         }
     }

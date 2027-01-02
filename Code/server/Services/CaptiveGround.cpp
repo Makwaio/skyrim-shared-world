@@ -98,9 +98,30 @@ constexpr CaptiveGround kGrounds[] = {
     {"the barracks", kDawnstarWork, kDawnstarBeds},
     {"the Chill", kWinterholdWork, kWinterholdBeds},
 };
+// The four new cities (1/1/2027). Their mods have no barred jail that anybody here knows of: a prisoner is held in the hall people
+// flee into (BattleGround's Inside), and the way out is locked on them. A room with bars in one of these mods goes in its line here
+constexpr Spot kBromjunaarHall[] = {{0x12D6, {31, -108, -2}, 0}};
+constexpr Spot kValdnholdHall[] = {{0x9E11C, {800, -128, 0}, 0}};
+constexpr Spot kStonecrestHall[] = {{0x28F8, {1146, -363, 0}, 0}};
+constexpr Spot kGranitehillHall[] = {{0x626A, {-1280, -346, 512}, 0}};
+constexpr CaptiveGround kNewCities[] = { // in the order of BattleRoad::kNewCities
+    {"the Arch-Mage's palace", {}, kBromjunaarHall, "Labyrinthian - City of Bromjunaar.esp"},
+    {"the Thane's hall", {}, kValdnholdHall, "ThanedomValdnhold.esp"},
+    {"Bormir Manor", {}, kStonecrestHall, "Stonecrest.esp"},
+    {"the mayor's house", {}, kGranitehillHall, "aaaGraniteHill.esp"},
+};
 } // namespace
 
 std::span<const CaptiveGround> CaptiveGround::All() noexcept
 {
     return kGrounds;
+}
+
+const CaptiveGround* CaptiveGround::Of(size_t aPlace) noexcept
+{
+    if (aPlace < All().size())
+        return &All()[aPlace];
+    if (aPlace >= BattleRoad::kNewCities && aPlace - BattleRoad::kNewCities < std::size(kNewCities))
+        return &kNewCities[aPlace - BattleRoad::kNewCities];
+    return nullptr;
 }

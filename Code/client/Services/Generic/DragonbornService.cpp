@@ -827,9 +827,12 @@ void DragonbornService::BringIn(Actor* apActor, const NotifyDragonborn& acMessag
     }
 
     auto* pMarker = Cast<TESObjectREFR>(TESForm::GetById(m_world.GetModSystem().GetGameId(acMessage.Marker)));
+    m_markerId = pMarker ? pMarker->formID : 0;
     if (pMarker && (cIsNew || acMessage.HasJump || glm::distance(m_goal, static_cast<const glm::vec3&>(acMessage.Goal)) > kGoalMoved))
     {
-        m_goal = acMessage.Goal;
+        m_goal = m_shows = acMessage.Goal;
+        m_road = {};
+        m_nextStretch = {};
         pMarker->MoveTo(pCell, ToPoint(m_goal));
         Call<Actor>("Actor", "EvaluatePackage", apActor);
     }
@@ -1534,6 +1537,8 @@ void DragonbornService::OnUpdate(const UpdateEvent& acEvent) noexcept
         else
             Fly(pActor, cDelta);
     }
+    if (cIsMine && !m_flight.IsOn)
+        WalkFar(pActor);
     Rush(pActor, cDelta, cIsMine);
     CountSwings(pActor);
     if (cIsMine)
@@ -1561,6 +1566,32 @@ void DragonbornService::OnUpdate(const UpdateEvent& acEvent) noexcept
         if (cIsMine)
             SpareTheFallen(pActor);
     }
+}
+
+// The game finds its way to what's loaded around him, no further. So a far goal is handed to him a stretch at a time (WorldWays.h)
+void DragonbornService::WalkFar(Actor* apActor) noexcept
+{
+    const auto cNow = Clock::now();
+    if (cNow < m_nextStretch || !m_markerId)
+        return;
+    m_nextStretch = cNow + 2s;
+    const TESWorldSpace* pWorld = apActor->parentCell ? apActor->parentCell->worldspace : nullptr;
+    auto* pMarker = Cast<TESObjectREFR>(TESForm::GetById(m_markerId));
+    TESObjectCELL* pCell = PlayerCharacter::Get()->parentCell;
+    if (!pMarker || !pCell || !pWorld || pWorld->formID != 0x3C || apActor->IsInCombat() || m_thing || PlayerCharacter::Get()->GetWorldSpace() != pWorld)
+        return;
+    const NavPath::Point cGoal{m_goal.x, m_goal.y, m_goal.z};
+    NavPath::Point aim = cGoal;
+    if (!m_road.Aim({apActor->position.x, apActor->position.y, apActor->position.z}, cGoal, aim))
+        aim = cGoal; // close by, or no way: the goal itself
+    const glm::vec3 cShows{aim.X, aim.Y, aim.Z};
+    // Moved when he's nearly at it, or when the way has turned a good bit
+    const float cLeft = std::hypot(m_shows.x - apActor->position.x, m_shows.y - apActor->position.y);
+    if (glm::distance(cShows, m_shows) < (cLeft < 900.f ? 100.f : 1800.f))
+        return;
+    m_shows = cShows;
+    pMarker->MoveTo(pCell, ToPoint(m_shows));
+    Call<Actor>("Actor", "EvaluatePackage", apActor);
 }
 
 // Restrained, out cold, or a state the game doesn't even have: he can't take a step in those, and nothing of his own puts him into one for longer

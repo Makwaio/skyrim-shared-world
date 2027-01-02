@@ -219,6 +219,7 @@ void BattleService::WatchOutposts() noexcept
             m_war.HackOutpost(sight.Id, sight.HacksFor, sight.Hacks, cPassed);
     }
     TellBreaches();
+    TellYells();
     for (const Watcher& player : m_players)
         TellOutposts(player);
     std::erase_if(m_outpostsTold, [&](const auto& acOne) { return std::none_of(m_players.begin(), m_players.end(), [&](const Watcher& acPlayer) { return acPlayer.Id == acOne.first; }); });
@@ -328,6 +329,43 @@ void BattleService::TellBreaches() noexcept
                     m_shouts.emplace_back(other.Id, shout);
             }
         }
+    }
+}
+
+// A courier brought orders: every commander of theirs yells them to his men, one after the other, and somebody answers. For whoever is
+// close enough to hear it (1/1/2027 13:34). What comes after the "!" is a word of WarWords.h in the client, and where they go
+void BattleService::TellYells() noexcept
+{
+    constexpr float kHearsYell = 4500.f;
+    constexpr size_t kMostYell = 2; // of each army: no more than eight fit in a message
+    for (const War::Yell& yell : m_war.TakeYells())
+    {
+        std::vector<const Someone*> who;
+        const Someone* pMan = nullptr;
+        for (const Someone& someone : m_everybody)
+        {
+            if (!someone.IsSoldier || someone.IsDead || someone.IsPlayer || someone.IsConjured || !IsMarcher(someone.Tag) || IsPatrol(someone.Tag) || (ArmyIdOf(someone.Tag) != yell.Army && (!yell.Was || ArmyIdOf(someone.Tag) != yell.Was)))
+                continue;
+            if (!BattleSide::IsCaptain(someone.Kind) && someone.Kind != BattleSide::kLord)
+                pMan = pMan ? pMan : &someone;
+            else if (who.size() < kMostYell)
+                who.push_back(&someone);
+        }
+        if (who.empty() && pMan) // their commander isn't here: whoever goes first
+            who.push_back(pMan);
+        for (const Someone* pWho : who)
+        {
+            NotifyOutposts::Shout shout{};
+            shout.Who = pWho->Id;
+            shout.Says = ("!" + yell.Word + " " + yell.More).c_str();
+            for (const Watcher& player : m_players)
+            {
+                if (player.pPlayer && player.World == pWho->World && Flat(player.Here, pWho->At) < kHearsYell)
+                    m_shouts.emplace_back(player.Id, shout);
+            }
+        }
+        if (!who.empty())
+            spdlog::info("War: {} commanders of army {} yell: {} {}", who.size(), yell.Army, yell.Word, yell.More);
     }
 }
 

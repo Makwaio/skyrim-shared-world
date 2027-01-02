@@ -71,7 +71,9 @@ struct NotifyNpcsAway final : ServerMessage
         kCarriesDead = 16, // the dead in town are carried to one place
         kGestures = 32, // the hands and the head take part in a talk, and a player can talk over somebody
         kLeavesWithWords = 128, // whoever goes along with a player says so before they leave
-        kOddThings = 64 // people notice what's wrong with somebody close by, and it's written down
+        kOddThings = 64, // people notice what's wrong with somebody close by, and it's written down
+        kMeleeTurns = 256, // room between bodies in a fight, everybody has an enemy, at most eight on one
+        kWatcher = 1024 // what looks wrong with somebody is put right, and the helper hears what they said and did outside of a talk (NpcWatchService)
     };
 
     NotifyNpcsAway()

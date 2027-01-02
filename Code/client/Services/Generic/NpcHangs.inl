@@ -325,7 +325,8 @@ void NpcTalkService::UpdateHangs() noexcept
     for (const auto& [formId, feet] : s_feet)
     {
         if (!cHangs(formId, kHangsFor) || s_hangs.count(formId) || s_steered.count(formId) || m_working.count(formId) || m_smoking.count(formId) || m_gestures.count(formId) || m_bodyWays.count(formId) || m_plans.count(formId) || CityFloorService::IsWaiting(formId) ||
-            BattleService::IsFighting(formId) || BattleService::IsLedOut(formId))
+            BattleService::IsFighting(formId) || BattleService::IsLedOut(formId) ||
+            m_held.count(formId))
             continue;
         const auto cRest = s_hangRests.find(formId);
         if (cRest != s_hangRests.end() && cNow < cRest->second)

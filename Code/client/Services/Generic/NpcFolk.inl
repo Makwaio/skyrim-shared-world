@@ -56,6 +56,14 @@ struct FolkFollower
     uint32_t Id{}, After{};
     float Right{}, Ahead{};
 };
+struct Hiding // on the way into the town hall, at the bell (NpcHall.inl)
+{
+    uint8_t Place{};
+    float X{}, Y{};
+    std::chrono::steady_clock::time_point Moved{}, Next{};
+    int Stood{};
+};
+std::unordered_map<uint32_t, Hiding> s_hiding; // by form id
 std::vector<FolkFollower> s_followers; // steered several times a second: the steering forgets whoever it wasn't told about for 0.4 s
 
 // Behind a counter, on a bench, leaning somewhere: the game lets them finish that first, which took Olfrid 40 s and Belethor for ever (31/12)
@@ -190,7 +198,7 @@ void SetFolkRight() noexcept
 
 bool NpcTalkService::HasFolkOrder(uint32_t aFormId) noexcept
 {
-    return s_folk.count(aFormId) != 0 || s_singles.count(aFormId) != 0;
+    return s_folk.count(aFormId) != 0 || s_singles.count(aFormId) != 0 || s_hiding.count(aFormId) != 0;
 }
 
 int NpcTalkService::FolkNumber(uint32_t aFormId) noexcept
@@ -217,6 +225,7 @@ int NpcTalkService::FolkPlace(int aNumber) noexcept
 // Single villagers: to a spot, into a house, behind somebody. Those of a whole place are in UpdateFolk
 void NpcTalkService::UpdateFolkSingles() noexcept
 {
+    const Speaks cWhoSays(WalkRules::kFolk);
     using Man = NotifyGates::Man;
     const auto cNow = Clock::now();
     s_followers.clear();
@@ -481,6 +490,7 @@ void NpcTalkService::FreeForgotten() noexcept
 
 void NpcTalkService::UpdateFolk() noexcept
 {
+    const Speaks cWhoSays(WalkRules::kFolk);
     static Clock::time_point s_next{};
     static bool s_isRight = false; // the roles are what this game thinks they are
     const auto cNow = Clock::now();

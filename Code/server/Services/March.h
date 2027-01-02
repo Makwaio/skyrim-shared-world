@@ -112,6 +112,12 @@ struct March
     [[nodiscard]] std::vector<Lead> Unseen() const noexcept;
     // Everybody walks on along that road from the place closest to where they are
     void Turn(const BattleRoad& acRoad, double aUpTo = 0.) noexcept; // onto the part of it before aUpTo, 0: anywhere
+    // Up a path to a cave: group by group they walk to its mouth and go in. Only their commander stays outside, by the mouth
+    void Enter(const BattleRoad& acPath) noexcept;
+    // Out of there and down: they file out of the mouth, also while somebody looks
+    void Emerge(const BattleRoad& acPath) noexcept;
+    [[nodiscard]] bool IsIn() const noexcept;                              // all of them are in the cave
+    [[nodiscard]] uint32_t GetLookout() const noexcept { return m_lookout; } // the body of whoever stays outside, 0: none right now
     // Not more than so many go on
     void Keep(uint32_t aCount) noexcept;
     // Those with a body take that road now, together with an army that has them as a number. When nobody looks they're gone
@@ -146,7 +152,7 @@ struct March
     void LoseLord() noexcept;
     // They keep under cover: nobody walks on, and whoever has a body is gone as soon as nobody is close
     void Hide(bool aAreHiding) noexcept { m_areHiding = aAreHiding; }
-    [[nodiscard]] bool AreHiding() const noexcept { return m_areHiding && !CountBodies(); }
+    [[nodiscard]] bool AreHiding() const noexcept { return m_areHiding && CountBodies() <= (m_lookout ? 1u : 0u); }
     // They stay where they are, for everybody to see
     void Halt(bool aIsHalting) noexcept { m_isHalting = aIsHalting; }
     [[nodiscard]] bool IsHalting() const noexcept { return m_isHalting; }
@@ -200,6 +206,7 @@ struct March
         uint32_t Away{};                   // so many of those are commanded by themselves
         bool Rides{};                      // archers on horses
         bool Shoots{};                     // he practices at the archery range
+        bool IsIn{};                       // inside the cave they walked up to
     };
     struct Seen // how a place is for the players
     {
@@ -224,6 +231,10 @@ struct March
     [[nodiscard]] float Nearest(size_t aGroup, const View& acView) const noexcept;
     void Count(double aNow, const View& acView) noexcept;
     void Walk(double aNow, double aTime, const View& acView, Step& aStep) noexcept;
+    void OffThePath() noexcept; // whatever they did at a cave is over
+    [[nodiscard]] size_t LookoutGroup() const noexcept;
+    void WalkIn(double aNow, const View& acView, Step& aStep) noexcept;
+    void KeepLookout(double aNow, const View& acView, Step& aStep) noexcept;
     void GiveBodies(double aNow, const View& acView, Step& aStep) noexcept;
     bool MakeRoom(const Player& acPlayer, float aBeyond, double aNow, const View& acView, Step& aStep) noexcept;
     void TakeDoubles(const View& acView, Step& aStep) noexcept;
@@ -243,6 +254,9 @@ struct March
     uint32_t m_seed{};
     bool m_areMounted{}; // some of them ride
     bool m_areHiding{}, m_areLeaving{}, m_isHalting{}, m_areIndoors{};
+    bool m_goesIn{}, m_comesOut{};
+    uint32_t m_lookout{};
+    size_t m_short{static_cast<size_t>(-1)}; // the group whose commander is out already
     std::vector<Battle::Spot> m_doors, m_stands, m_inside, m_range;
     uint32_t m_guards{};
     uint32_t m_waiting{}, m_fallen{}, m_nextDoor{};

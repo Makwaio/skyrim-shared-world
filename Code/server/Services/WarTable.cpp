@@ -19,6 +19,7 @@
 #include <Structs/WarBalance.h>
 #endif
 #include <Structs/BattleRoad.h>
+#include "WarTablePlaces.inl"
 #include <Structs/PlaceSize.h>
 #include <Structs/BattleSide.h>
 #include <Structs/BattleLeader.h>
@@ -463,6 +464,11 @@ template <class W>
 std::string WorksOf(W& aWar, size_t aPlace, bool aIsMine)
 {
     std::string out;
+    if constexpr (requires { aWar.IsRung(aPlace); })
+    {
+        if (aIsMine && aWar.IsRung(aPlace))
+            out += ",\"bell\":1"; // the garrison bell is in force
+    }
     if constexpr (kHasGates<W>)
     {
         if (const auto cGate = aWar.GateOf(aPlace))
@@ -2923,7 +2929,9 @@ static std::vector<War::WorkSpot> SpotsOf(const std::string& acText) noexcept
 static std::string MeetJson(const War& acWar, const War::Army& acArmy)
 {
     const War::WorkSpot& spot = acArmy.Works.front();
-    const auto cAt = acWar.SpotOf(spot);
+    const War::Meeting* pMeeting = acWar.MeetingAt(spot);
+    const Hideout* pCave = pMeeting ? Hideout::Get(pMeeting->Cave) : nullptr;
+    const auto cAt = pCave ? std::optional(std::pair<double, double>(pCave->X, pCave->Y)) : acWar.SpotOf(spot);
     return ",\"meet\":" + std::to_string(spot.Meet) + (cAt ? ",\"goes\":[" + std::to_string(static_cast<long>(cAt->first)) + "," + std::to_string(static_cast<long>(cAt->second)) + "]" : std::string());
 }
 
@@ -2958,12 +2966,80 @@ void WarTable::Squads(War& aWar, const std::string& acAccount, const std::vector
             Say(cSide, "Refused", "They stay where they are: " + why + ".");
         return;
     }
-    if (cWhat == "move" || cWhat == "amove" || cWhat == "stop" || cWhat == "guard") // men without a commander: to that spot, and wait
+    if (cWhat == "post") // "squad post <id> guard|patrol <x> <y> [<x> <y>]": anywhere on the map, one of them takes the lead
+    {
+        const auto cAll = aWar.SquadsOf(cSide);
+        War::Stand stand{cWord(3) == "patrol" ? War::Stand::Kind::kPatrol : War::Stand::Kind::kGuard, std::atof(cWord(4).c_str()), std::atof(cWord(5).c_str()), std::atof(cWord(6).c_str()), std::atof(cWord(7).c_str())};
+        if (std::any_of(cAll.begin(), cAll.end(), [&](const War::Squad& acOne) { return acOne.Id == cNumber(2) && acOne.Side == cSide; }) && !aWar.LeadSquad(cNumber(2), stand))
+            Say(cSide, "Refused", "They stay where they are: they haven't set out yet, or are on the way home.");
+        return;
+    }
+    if (cWhat == "round") // "squad round <id> loop|back <x> <y> <x> <y> ..": a patrol along all of these, one of them takes the lead
+    {
+        std::vector<double> at;
+        for (size_t i = 4; !cWord(i).empty() && at.size() < 2 * War::kMostRound; ++i)
+            at.push_back(std::atof(cWord(i).c_str()));
+        const auto cAll = aWar.SquadsOf(cSide);
+        if (at.size() < 4 || std::none_of(cAll.begin(), cAll.end(), [&](const War::Squad& acOne) { return acOne.Id == cNumber(2) && acOne.Side == cSide; }))
+            return;
+        std::string line = "patrol";
+        for (size_t i = 0; i + 1 < at.size(); i += 2)
+            line += " " + std::to_string(std::lround(at[i])) + " " + std::to_string(std::lround(at[i + 1]));
+        line += cWord(3) == "loop" ? " loop" : " back";
+        if (!aWar.LeadSquad(cNumber(2), War::Stand{War::Stand::Kind::kPatrol, at[0], at[1], at[2], at[3]}, line))
+            Say(cSide, "Refused", "They stay where they are: they haven't set out yet, or are on the way home.");
+        return;
+    }
+    if (cWhat == "check") // "squad check <id> <x> <y>": they put up a checkpoint on the road of yours closest to there
     {
         const auto cAll = aWar.SquadsOf(cSide);
         const auto it = std::find_if(cAll.begin(), cAll.end(), [&](const War::Squad& acOne) { return acOne.Id == cNumber(2) && acOne.Side == cSide; });
         if (it == cAll.end())
             return;
+        const double cX = std::atof(cWord(3).c_str()), cY = std::atof(cWord(4).c_str());
+        std::optional<War::CheckSpot> best;
+        for (size_t place = 0; place < BattleRoad::kPlaces; ++place)
+        {
+            if (!Owns(aWar, cSide, place))
+                continue;
+            for (const auto& spot : aWar.CheckSpotsOf(place))
+            {
+                if (!best || std::hypot(spot.X - cX, spot.Y - cY) < std::hypot(best->X - cX, best->Y - cY))
+                    best = spot;
+            }
+        }
+        if (!best)
+        {
+            Say(cSide, "Refused", "There is no road of yours to hold.");
+            return;
+        }
+        War::SquadOrder order{};
+        order.Does = War::Duty::kCheckpoint, order.Place = best->Place, order.Past = best->Past, order.X = best->X, order.Y = best->Y;
+        if (!aWar.ChangeSquad(it->Id, order, acAccount, why))
+            Say(cSide, "Refused", "They stay where they are: " + why + ".");
+        return;
+    }
+    if (cWhat == "move" || cWhat == "amove" || cWhat == "stop" || cWhat == "guard" || cWhat == "help") // men without a commander: to that spot, and wait
+    {
+        const auto cAll = aWar.SquadsOf(cSide);
+        const auto it = std::find_if(cAll.begin(), cAll.end(), [&](const War::Squad& acOne) { return acOne.Id == cNumber(2) && acOne.Side == cSide; });
+        if (it == cAll.end())
+            return;
+        if (cWhat == "amove") // the right button on an enemy's town: they take it, not only stand there (1/1)
+        {
+            const double cX = std::atof(cWord(3).c_str()), cY = std::atof(cWord(4).c_str());
+            for (const auto& spot : kScreenPlaces)
+            {
+                if (std::abs(spot.X - cX) > 2. || std::abs(spot.Y - cY) > 2.)
+                    continue;
+                const size_t cTo = PlaceOf(spot.Key);
+                if (cTo == kNowhere || !aWar.TownAt(cTo) || aWar.TownAt(cTo)->Owner == cSide)
+                    break;
+                if (!aWar.StormWithSquad(it->Id, cTo, acAccount, why))
+                    Say(cSide, "Refused", "They don't attack: " + why + ".");
+                return;
+            }
+        }
         War::SquadOrder order{};
         order.Does = War::Duty::kWait;
         order.Place = it->Home;
@@ -2971,6 +3047,12 @@ void WarTable::Squads(War& aWar, const std::string& acAccount, const std::vector
         order.X = std::atof(cWord(3).c_str()), order.Y = std::atof(cWord(4).c_str());
         if (cWhat == "stop")
             order.X = it->X, order.Y = it->Y;
+        if (cWhat == "help") // in there while somebody attacks it, outside of it after that
+        {
+            if (const size_t cPlace = PlaceOf(cWord(3)); cPlace == kNowhere || !aWar.StormWithSquad(it->Id, cPlace, acAccount, why, true))
+                Say(cSide, "Refused", "They stay where they are: " + (why.empty() ? std::string("nobody knows that place") : why) + ".");
+            return;
+        }
         if (cWhat == "guard") // a place's own rounds, or beside a tower
         {
             const size_t cGuards = cWord(3).starts_with('@') ? static_cast<size_t>(kNowhere) : PlaceOf(cWord(3));
@@ -3027,8 +3109,12 @@ void WarTable::Squads(War& aWar, const std::string& acAccount, const std::vector
     const double x = std::atof(cWord(5).c_str()), y = std::atof(cWord(6).c_str());
     if (cJob == "patrol")
         order.Does = War::Duty::kPatrol;
-    else if (cJob == "wait")
+    else if (cJob == "wait") // "wait <x> <y> [for]": for a place of ours or a friend's, they fight there while somebody attacks it
+    {
         order.Does = War::Duty::kWait, order.X = x, order.Y = y;
+        if (const size_t cFor = cWord(7).empty() ? kNowhere : PlaceOf(cWord(7)); cFor < kNowhere && cFor != cFrom && aWar.MayAid(cSide, cFor))
+            order.Aids = static_cast<uint8_t>(cFor);
+    }
     else if (cJob == "outpost") // they put one up there and keep watch in it, or go into one that stands there
     {
         order.Does = War::Duty::kWait, order.X = x, order.Y = y, order.Builds = true;
@@ -3190,9 +3276,37 @@ std::string WarTable::MoreOf(War& aWar, uint8_t aSide, const std::string& acAcco
             armies += (armies.empty() ? "" : ",") + std::to_string(cArmy);
         meets += std::string(meets.empty() ? "" : ",") + "{\"id\":" + std::to_string(meeting.Id) + ",\"x\":" + std::to_string(static_cast<long>(meeting.X)) + ",\"y\":" + std::to_string(static_cast<long>(meeting.Y)) + ",\"from\":" + KeysOf(meeting.From) + ",\"here\":" + std::to_string(meeting.Here) + ",\"coming\":" + std::to_string(meeting.Coming) + ",\"armies\":[" + armies + "]}";
     }
-    out += ",\"meets\":[" + meets + "],\"moves\":1,\"cmds\":1,\"points\":1,\"cancel\":1,\"queue\":1,\"autoq\":1";
+    { // how many of each sort the side has, wherever they are, for the top left (1/1: "all different types of military")
+        std::array<uint32_t, WarMix::kKinds> sorts{};
+        std::array<uint32_t, 2> engines{};
+        for (size_t place = 0; place < BattleRoad::kPlaces; ++place)
+        {
+            const auto cHere = aWar.MenByKind(aSide, static_cast<uint8_t>(place));
+            for (size_t i = 0; i < cHere.size() && i < sorts.size(); ++i)
+                sorts[i] += cHere[i];
+        }
+        for (const War::Squad& squad : aWar.SquadsOf(aSide))
+        {
+            for (size_t i = 0; squad.Side == aSide && i < sorts.size(); ++i)
+                sorts[i] += squad.Men[i];
+        }
+        for (const War::Army& army : aWar.GetArmies())
+        {
+            if (army.Side != aSide)
+                continue;
+            const uint32_t cMen = army.Left.value_or(army.Walk.GetAlive());
+            for (size_t i = 0; i < army.Mix.size() && i < sorts.size(); ++i)
+                sorts[i] += (cMen * army.Mix[i] + 50) / 100;
+            engines[0] += army.Engines[0], engines[1] += army.Engines[1];
+        }
+        out += ",\"bytype\":[";
+        for (size_t i = 0; i < sorts.size(); ++i)
+            out += (i ? "," : "") + std::to_string(sorts[i]);
+        out += "],\"engines2\":[" + std::to_string(engines[0]) + "," + std::to_string(engines[1]) + "],\"endless\":" + (aWar.IsEndless(aSide) ? "1" : "0");
+    }
+    out += ",\"meets\":[" + meets + "],\"moves\":1,\"cmds\":1,\"points\":1,\"cancel\":1,\"queue\":1,\"autoq\":1,\"aid\":1,\"caves\":1,\"stands\":1" + std::string(aWar.DoOrdersRide() ? ",\"rides\":1" : "") + "";
     const War::AutoState cAuto = aWar.AutoOf(aSide);
-    out += std::string(",\"auto\":{\"on\":") + (cAuto.IsOn ? "1" : "0") + ",\"men\":" + std::to_string(cAuto.Men) + ",\"groups\":" + std::to_string(cAuto.Groups) + ",\"posts\":" + std::to_string(cAuto.Posts) + ",\"filled\":" + std::to_string(cAuto.Filled) + "}";
+    out += std::string(",\"auto\":{\"on\":") + (cAuto.IsOn ? "1" : "0") + ",\"men\":" + std::to_string(cAuto.Men) + ",\"groups\":" + std::to_string(cAuto.Groups) + ",\"posts\":" + std::to_string(cAuto.Posts) + ",\"filled\":" + std::to_string(cAuto.Filled) + ",\"defend\":" + (aWar.Does(aSide, War::kDefends) ? "1" : "0") + ",\"return\":" + (aWar.Does(aSide, War::kReturns) ? "1" : "0") + ",\"join\":" + (aWar.Does(aSide, War::kJoins) ? "1" : "0") + ",\"ambush\":" + (aWar.Does(aSide, War::kAmbush) ? "1" : "0") + "}";
     std::string posts;
     for (const War::Outpost& post : aWar.GetOutposts())
     {
@@ -3374,11 +3488,29 @@ std::string WarTable::LeadersOf(War& aWar, uint8_t aSide) const noexcept
             }
         if (const War::Army* pTold = cOne != cCommanders.end() ? aWar.Find(captain.Army) : nullptr)
         {
+            if (pTold->Was) // they were in the fight for a place, by that number
+                all += ",\"was\":" + std::to_string(pTold->Was);
             std::string spots;
             for (const auto& [x, y] : aWar.NextSpots(*pTold))
                 spots += std::string(spots.empty() ? "[" : ",[") + std::to_string(static_cast<long>(x)) + "," + std::to_string(static_cast<long>(y)) + "]";
+            if (const double cRides = aWar.OrderRides(captain.Army); cRides >= 0.) // a courier is on the way to him
+                all += ",\"rider\":" + std::to_string(std::lround(cRides));
             all += ",\"next\":" + std::to_string(pTold->Own.Next.size()) + ",\"nexts\":[" + spots + "]";
+            if (pTold->Own.Returns && KeyOf(pTold->Own.Place)) // whom they help, and how long they still wait there
+                all += ",\"aim\":" + Json(KeyOf(pTold->Own.Place)) + (pTold->Own.Quiet > 0. ? ",\"back\":" + std::to_string(std::lround(std::max(War::kQuietFor - pTold->Own.Quiet, 0.))) : std::string{});
+            if (const Hideout* pCave = aWar.HidesIn(*pTold))
+                all += ",\"cave\":" + std::to_string(pCave - Hideout::All().data());
+            if (const auto cStand = aWar.StandOf(*pTold)) // the icon that stands on the map for him
+                all += std::string(",\"stand\":[\"") + War::NameOfStand(cStand->Is) + "\"," + std::to_string(std::lround(cStand->X)) + "," + std::to_string(std::lround(cStand->Y)) + "," + (cStand->IsThere ? "1" : "0") +
+                       (cStand->Is == War::Stand::Kind::kPatrol ? "," + std::to_string(std::lround(cStand->OtherX)) + "," + std::to_string(std::lround(cStand->OtherY)) : std::string{}) + "]";
             all += std::string(",\"stance\":\"") + pTold->Own.MoodName() + "\",\"form\":\"" + pTold->Own.FormName() + "\",\"does\":\"" + pTold->Own.DoesName() + "\",\"own\":" + (pTold->Own.IsOwnIdea || pTold->Own.Chases ? "1" : "0") + ",\"forced\":" + (pTold->Own.IsForced ? "1" : "0");
+            if (pTold->Own.Now == War::Drill::Does::kRounds && pTold->Own.Round.size() >= 2) // the route he patrols
+            {
+                std::string round;
+                for (const auto& [x, y] : pTold->Own.Round)
+                    round += (round.empty() ? "" : ",") + std::to_string(x) + "," + std::to_string(y);
+                all += ",\"round\":[" + round + "],\"loop\":" + (pTold->Own.Loops ? "1" : "0");
+            }
         }
         if (cOne != cCommanders.end())
             all += ",\"total\":" + std::to_string(cOne->Men) + ",\"captains\":" + std::to_string(cOne->Captains) + ",\"rests\":" + std::to_string(cOne->Rests) + ",\"via\":" + KeysOf(cOne->Via) + ",\"gate\":" + std::to_string(GateIn(cOne->Via));
@@ -3630,6 +3762,8 @@ bool WarTable::Sees(War& aWar, uint8_t aSide, const War::Army& acArmy) const noe
 {
     if (!m_isHidden || acArmy.Side == aSide || aWar.GetRelation(aSide, acArmy.Side) == War::Relation::kAlly || m_sight.IsOpen(aSide, acArmy.Side))
         return true;
+    if (aWar.HidesIn(acArmy)) // in a cave nobody finds them
+        return false;
     const auto cAt = aWar.SpotOf(acArmy);
     return cAt && m_sight.Sees(aSide, cAt->X, cAt->Y);
 }
@@ -3866,8 +4000,25 @@ void WarTable::Hear(War& aWar, Player* apPlayer, const std::string& acAccount, c
         {
             std::string why;
             const std::vector<std::string> cMore(words.begin() + std::min<size_t>(3, words.size()), words.end());
-            if (!aWar.Direct(static_cast<uint8_t>(cSide), static_cast<uint32_t>(std::strtoul(cWord(2).c_str(), nullptr, 10)), cWord(1), cMore, [](const std::string& acWord) { const size_t cPlace = PlaceOf(acWord); return cPlace < kNowhere ? cPlace : BattleRoad::kPlaces; }, acAccount, why))
+            if (!aWar.SendOrder(static_cast<uint8_t>(cSide), static_cast<uint32_t>(std::strtoul(cWord(2).c_str(), nullptr, 10)), cWord(1), cMore, [](const std::string& acWord) { const size_t cPlace = PlaceOf(acWord); return cPlace < kNowhere ? cPlace : BattleRoad::kPlaces; }, acAccount, why))
                 Say(static_cast<uint8_t>(cSide), "Refused", "Your commander can't do that: " + why + ".");
+        }
+        else if (cWhat == "place") // "place check|guard|patrol|ambush <men> <from|-> <x> <y> [<x> <y>]": that icon on the map, with nobody picked
+        {
+            War::Stand stand{};
+            for (const auto cKind : {War::Stand::Kind::kGuard, War::Stand::Kind::kPatrol, War::Stand::Kind::kAmbush})
+                stand.Is = cWord(1) == War::NameOfStand(cKind) ? cKind : stand.Is;
+            stand.X = std::atof(cWord(4).c_str()), stand.Y = std::atof(cWord(5).c_str()), stand.OtherX = std::atof(cWord(6).c_str()), stand.OtherY = std::atof(cWord(7).c_str());
+            const size_t cOnly = cWord(3) == "-" ? kNowhere : PlaceOf(cWord(3));
+            std::vector<uint8_t> from;
+            for (size_t place = 0; place < BattleRoad::kPlaces; ++place)
+            {
+                if ((cOnly == kNowhere || cOnly == place) && Owns(aWar, static_cast<uint8_t>(cSide), place))
+                    from.push_back(static_cast<uint8_t>(place));
+            }
+            std::string why;
+            if (!aWar.PlaceStand(static_cast<uint8_t>(cSide), stand, std::clamp<uint32_t>(cNumber(2), 1u, 100u), from, acAccount, why))
+                Say(static_cast<uint8_t>(cSide), "Refused", "Nobody goes there: " + why + ".");
         }
         else if (cWhat == "meet") // "meet <x> <y> [a.b.c]": everybody of all barracks, or of these. "meet end <id>"
         {
@@ -3913,11 +4064,17 @@ void WarTable::Hear(War& aWar, Player* apPlayer, const std::string& acAccount, c
             aWar.SetRescue(static_cast<uint8_t>(cSide), cIsOn, acAccount);
             Say(static_cast<uint8_t>(cSide), "Thieves", cIsOn ? "Your thieves set out by themselves for whoever of yours is held." : "Rescue parties are off: your thieves wait for your word.");
         }
-        else if (cWhat == "auto") // "auto patrol on|off": whoever is idle fills every post, without a commander
+        else if (cWhat == "auto") // "auto patrol on|off": whoever is idle fills every post, without a commander. "auto defend|return|join|ambush|all on|off"
         {
             const bool cIsOn = cWord(2) == "on" || cWord(2) == "1";
-            aWar.SetAuto(static_cast<uint8_t>(cSide), cIsOn, acAccount);
-            Say(static_cast<uint8_t>(cSide), "Order", cIsOn ? "Your idle soldiers fill every patrol, checkpoint and outpost by themselves." : "Auto patrol is off: those groups come home, the ones you sent stay out.");
+            const uint8_t cHabits = cWord(1) == "defend" ? War::kDefends : cWord(1) == "return" ? War::kReturns : cWord(1) == "join" ? War::kJoins : cWord(1) == "ambush" ? War::kAmbush : cWord(1) == "all" ? 0xFF : 0;
+            if (cHabits)
+                aWar.SetHabit(static_cast<uint8_t>(cSide), cHabits, cIsOn, acAccount);
+            if (!cHabits || cHabits == 0xFF)
+            {
+                aWar.SetAuto(static_cast<uint8_t>(cSide), cIsOn, acAccount);
+                Say(static_cast<uint8_t>(cSide), "Order", cIsOn ? "Your idle soldiers fill every patrol, checkpoint and outpost by themselves." : "Auto patrol is off: those groups come home, the ones you sent stay out.");
+            }
         }
         else if (cWhat == "spy" && cWord(1) == "auto") // "spy auto on|off [e][a][n]": they find their own work, and keep out of whose land
         {
@@ -3983,13 +4140,53 @@ void WarTable::Hear(War& aWar, Player* apPlayer, const std::string& acAccount, c
             else if (cWord(1) == "grant" && !aWar.Grant(cNumber(2), cNumber(3), cFrom == kNowhere ? std::nullopt : std::optional<size_t>(cFrom), acAccount, why))
                 Say(static_cast<uint8_t>(cSide), "Refused", "Your commander can't have that: " + why + ".");
         }
-        else if (cWhat == "point") // "point <place> <x> <y>": who is trained there from now on goes there. "point <place> off"
+        else if (cWhat == "home") // "home <city>": where the leaders this side takes are kept
+        {
+            std::string why = "nobody knows that place";
+            const size_t cCity = PlaceOf(cWord(1));
+            if (cCity == kNowhere || !aWar.SetHomeCity(static_cast<uint8_t>(cSide), cCity, acAccount, why))
+                Say(static_cast<uint8_t>(cSide), "Refused", "The home city stays as it is: " + why + ".");
+            else
+                Say(static_cast<uint8_t>(cSide), "Order", std::string(War::NameOf(cCity)) + " is the home city now. Leaders you take are brought there.");
+        }
+        else if (cWhat == "carriage") // "carriage <x> <y>": one drives there. "carriage make <city>": one is made and waits there. "carriage go <c3|number> <city>"
+        {
+            std::string why = "that place isn't yours";
+            bool cIsDone = false;
+            if (cWord(1) == "make")
+            {
+                const size_t cCity = PlaceOf(cWord(2));
+                cIsDone = cCity < kNowhere && Owns(aWar, static_cast<uint8_t>(cSide), cCity) && aWar.MakeCarriage(cCity, acAccount, why);
+            }
+            else if (cWord(1) == "go")
+            {
+                const std::string cRef = cWord(2);
+                const bool cWaits = cRef.starts_with("c");
+                const auto cNumberOf = static_cast<uint32_t>(std::strtoul(cRef.c_str() + (cWaits ? 1 : 0), nullptr, 10));
+                why = "it can't be sent there";
+                cIsDone = !cRef.empty() && aWar.SendCarriageTo(static_cast<uint8_t>(cSide), cWaits ? cNumberOf : kNowhere, cWaits ? 0 : cNumberOf, PlaceOf(cWord(3)), why);
+            }
+            else if (!cWord(2).empty())
+            {
+                War::CarriageCall call{static_cast<uint8_t>(cSide), std::atof(cWord(1).c_str()), std::atof(cWord(2).c_str())};
+                call.For = acAccount;
+                cIsDone = aWar.OrderCarriage(call, acAccount, why);
+            }
+            if (!cIsDone)
+                Say(static_cast<uint8_t>(cSide), "Refused", "No prison carriage: " + why + ".");
+        }
+        else if (cWhat == "point") // "point <place> <x> <y> [for]": who is trained there from now on goes there, for that place. "point <place> off"
         {
             const size_t cPlace = PlaceOf(cWord(1));
             std::string why = "that place isn't yours";
             if (cPlace < kNowhere && Owns(aWar, static_cast<uint8_t>(cSide), cPlace) && cWord(2) == "off")
                 aWar.DropPoint(static_cast<uint8_t>(cSide), cPlace);
-            else if (cPlace >= kNowhere || !aWar.SetPoint(static_cast<uint8_t>(cSide), cPlace, std::atof(cWord(2).c_str()), std::atof(cWord(3).c_str()), acAccount, why))
+            else if (cPlace < kNowhere && Owns(aWar, static_cast<uint8_t>(cSide), cPlace) && cWord(2) == "then") // "point <place> then <x> <y> [for]"
+            {
+                if (!aWar.AddToPoint(static_cast<uint8_t>(cSide), cPlace, std::atof(cWord(3).c_str()), std::atof(cWord(4).c_str()), why, cWord(5).empty() ? BattleRoad::kPlaces : PlaceOf(cWord(5))))
+                    Say(static_cast<uint8_t>(cSide), "Refused", "They can't go on there: " + why + ".");
+            }
+            else if (cPlace >= kNowhere || !Owns(aWar, static_cast<uint8_t>(cSide), cPlace) || !aWar.SetPoint(static_cast<uint8_t>(cSide), cPlace, std::atof(cWord(2).c_str()), std::atof(cWord(3).c_str()), acAccount, why, cWord(4).empty() ? BattleRoad::kPlaces : PlaceOf(cWord(4))))
                 Say(static_cast<uint8_t>(cSide), "Refused", "Nobody can gather there: " + why + ".");
         }
         else if (cWhat == "train" && cWord(1) == "cancel") // "train cancel <place> [count]": who isn't trained yet, for all of their gold
@@ -4031,6 +4228,8 @@ void WarTable::Hear(War& aWar, Player* apPlayer, const std::string& acAccount, c
             for (const size_t cPlace : places)
                 m_paused[cPlace] = aWar.IsPaused(cPlace);
         }
+        else if (cWhat == "endless") // "endless on|off": random soldiers without end while the side is in a raid
+            aWar.SetEndless(static_cast<uint8_t>(cSide), cWord(1) == "on", acAccount);
         else if (cWhat == "save") // "save <gold>": so much stays in the chest whatever the barracks would train. 0 = no more
             aWar.SaveUp(static_cast<uint8_t>(cSide), std::atof(cWord(1).c_str()));
         else if (cWhat == "train") // "train <kind or -> <count>": paid from the side's gold on top of what trains by itself
@@ -4241,6 +4440,19 @@ void WarTable::Hear(War& aWar, Player* apPlayer, const std::string& acAccount, c
     // Every word from the screen is answered at once
     m_viewers[apPlayer->GetId()] = {acAccount, 2};
     Send(aWar, apPlayer, acAccount);
+}
+
+std::string WarTable::WagonsOf(uint8_t aSide) const noexcept
+{
+    std::string list;
+    for (const Wagon& wagon : m_wagons)
+    {
+        if (wagon.Side != aSide)
+            continue;
+        const std::string cPlace = wagon.Place < BattleRoad::kPlaces && KeyOf(wagon.Place) ? std::string(KeyOf(wagon.Place)) : std::string();
+        list += std::string(list.empty() ? "" : ",") + "[" + Json(wagon.Ref) + "," + std::to_string(std::llround(wagon.X)) + "," + std::to_string(std::llround(wagon.Y)) + "," + Json(cPlace) + "," + std::to_string(wagon.Men) + "," + (wagon.IsBroken ? "1" : "0") + "]";
+    }
+    return "\"wagons\":[" + list + "],";
 }
 
 std::string WarTable::MarketOf(War& aWar, uint8_t aSide) const noexcept
@@ -4484,7 +4696,7 @@ std::string WarTable::State(War& aWar, const std::string& acAccount) const noexc
         }
     }
 
-    std::string out = "{\"me\":{\"name\":" + Json(acAccount) + ",\"side\":" + (cMine < 0 ? std::string("null") : Json(SideKey(static_cast<uint8_t>(cMine)))) + ",\"commander\":" + (isCaptain ? "true" : "false") + ",\"role\":\"" + WarSeats::NameOf(RoleOf(acAccount)) + "\"},\"captains\":[" + captains + "],";
+    std::string out = "{\"me\":{\"name\":" + Json(acAccount) + ",\"side\":" + (cMine < 0 ? std::string("null") : Json(SideKey(static_cast<uint8_t>(cMine)))) + ",\"commander\":" + (isCaptain ? "true" : "false") + ",\"role\":\"" + WarSeats::NameOf(RoleOf(acAccount)) + "\"" + (cMine < 0 || aWar.HomeCityOf(static_cast<uint8_t>(cMine)) >= BattleRoad::kPlaces ? std::string() : ",\"home\":" + Json(KeyOf(aWar.HomeCityOf(static_cast<uint8_t>(cMine))))) + "},\"captains\":[" + captains + "],";
     if (cMine >= 0)
         out += SeatsOf(aWar, static_cast<uint8_t>(cMine), acAccount);
 
@@ -4604,7 +4816,17 @@ std::string WarTable::State(War& aWar, const std::string& acAccount) const noexc
         if (cIsMine(place) && SpyGold(aWar))
             out += ",\"spies\":" + std::to_string(SpiesAt(aWar, static_cast<uint8_t>(cMine), place));
         if (const War::Meeting* pPoint = cIsMine(place) ? aWar.PointOf(static_cast<uint8_t>(cMine), place) : nullptr)
-            out += ",\"point\":[" + std::to_string(static_cast<long>(pPoint->X)) + "," + std::to_string(static_cast<long>(pPoint->Y)) + "]";
+        {
+            const Hideout* pCave = Hideout::Get(pPoint->Cave); // the mark stands there, they leave the road for it
+            out += ",\"point\":[" + std::to_string(static_cast<long>(pCave ? pCave->X : pPoint->X)) + "," + std::to_string(static_cast<long>(pCave ? pCave->Y : pPoint->Y)) + "]";
+            if (pPoint->Aim < kNowhere && KeyOf(pPoint->Aim))
+                out += ",\"aim\":" + Json(KeyOf(pPoint->Aim));
+            std::string then;
+            for (const auto& [x, y] : aWar.ThenSpots(*pPoint))
+                then += std::string(then.empty() ? "[" : ",[") + std::to_string(static_cast<long>(x)) + "," + std::to_string(static_cast<long>(y)) + "]";
+            if (!then.empty())
+                out += ",\"then\":[" + then + "]";
+        }
         if (cIsSeen) // what stands there and what it earns is theirs to know
         {
             out += ",\"barracks\":" + std::to_string(aWar.BarracksOf(static_cast<size_t>(pPost - BattleMuster::All().data())));
@@ -4649,8 +4871,12 @@ std::string WarTable::State(War& aWar, const std::string& acAccount) const noexc
                 out += "}";
                 continue;
             }
+            if (const War::Coming cComing = aWar.ComingAt(*cHolder, cAt); cComing.Men)
+                out += ",\"more\":" + std::to_string(cComing.Men) + ",\"morekind\":\"" + kKinds[cComing.Kind] + "\",\"morenext\":" + cWhole(std::ceil(cComing.Seconds)) + ",\"moredone\":" + cWhole(std::floor(cComing.Done * 100.));
+            if (const uint32_t cMade = aWar.MadeAt(place))
+                out += ",\"made\":" + std::to_string(cMade);
             if (cNext.seconds >= 0.)
-                out += ",\"next\":" + cWhole(std::ceil(cNext.seconds)) + ",\"queue\":[\"" + (cNext.kind >= 0x10 && cNext.kind <= 0x12 ? kKinds[cNext.kind - 0x10 + 6] : kQueued[cNext.kind & 7]) + "\"]";
+                out += ",\"next\":" + cWhole(std::ceil(cNext.seconds)) + ",\"done\":" + cWhole(std::floor(cNext.done * 100.)) + (cNext.broke ? ",\"broke\":1" : "") + ",\"queue\":[\"" + (cNext.kind >= 0x10 && cNext.kind <= 0x12 ? kKinds[cNext.kind - 0x10 + 6] : kQueued[cNext.kind & 7]) + "\"]";
             if (const auto it = m_paused.find(place); it != m_paused.end() && it->second)
                 out += ",\"paused\":true";
             if (const War::AutoQueue* pQueue = cIsMine(place) ? aWar.QueueOf(static_cast<uint8_t>(cMine), place) : nullptr)
@@ -4709,8 +4935,29 @@ std::string WarTable::State(War& aWar, const std::string& acAccount) const noexc
         if (const char* cpKey = cIsOpen && army.Then < kNowhere ? KeyOf(army.Then) : nullptr)
             ahead += "," + Json(cpKey);
         armies += std::string(armies.empty() ? "" : ",") + "{\"id\":" + std::to_string(army.Id) + ",\"side\":" + Json(SideKey(army.Side)) + ",\"n\":" + std::to_string(cMen) + ",\"trail\":[" + trail + "],\"ahead\":[" + ahead + "]";
-        if (cHead)
+        // A checkpoint is where they go, not the end of that road
+        const War::Meeting* const pPoint = cIsOpen && army.Is == War::State::kMarch && !army.Works.empty() ? aWar.MeetingAt(army.Works.front()) : nullptr;
+        const Hideout* const pCave = pPoint ? Hideout::Get(pPoint->Cave) : nullptr;
+        if (pPoint)
+            armies += ",\"goal\":[" + std::to_string(static_cast<long>(pCave ? pCave->X : pPoint->X)) + "," + std::to_string(static_cast<long>(pCave ? pCave->Y : pPoint->Y)) + "]" + (army.IsWorking ? ",\"stays\":1" : "");
+        if (const Hideout* const pIn = cIsOpen ? aWar.HidesIn(army) : nullptr)
+            armies += ",\"x\":" + std::to_string(static_cast<long>(pIn->X)) + ",\"y\":" + std::to_string(static_cast<long>(pIn->Y));
+        else if (cHead)
             armies += ",\"x\":" + std::to_string(static_cast<long>(cHead->X)) + ",\"y\":" + std::to_string(static_cast<long>(cHead->Y));
+        if (cIsOpen) // what they are, shown under their banner (Max: "showing all unit types")
+        {
+            const auto cSorts = WarMix::Of(WarMix::IsEmpty(army.Mix) ? WarMix::Usual(army.Side) : army.Mix, cMen);
+            std::string sorts;
+            for (const double cOne : cSorts)
+                sorts += (sorts.empty() ? "" : ",") + std::to_string(std::lround(cOne));
+            armies += ",\"mix\":[" + sorts + "]";
+        }
+        // Their rams and trebuchets, drawn beside the banner (Max: "Siege rams don't seem to spawn out on the map like other units")
+        if constexpr (requires { army.Engines[1]; })
+        {
+            if (cIsOpen && (army.Engines[0] || army.Engines[1]))
+                armies += ",\"engines\":[" + std::to_string(army.Engines[0]) + "," + std::to_string(army.Engines[1]) + "]";
+        }
         armies += "}";
     }
     for (const auto& [at, what] : comes)
@@ -4771,7 +5018,7 @@ std::string WarTable::State(War& aWar, const std::string& acAccount) const noexc
     if (const uint32_t cSpy = SpyGold(aWar))
         prices += ",\"spy\":" + std::to_string(cSpy);
 
-    out = out + "}," + (cMine < 0 ? std::string{} : EnginesOf(aWar) + SpiesOf(aWar, static_cast<uint8_t>(cMine)) + HeldList(aWar, static_cast<uint8_t>(cMine)) + TrainState(aWar, static_cast<uint8_t>(cMine)) + RoutesOf(aWar, static_cast<uint8_t>(cMine)) + MarketOf(aWar, static_cast<uint8_t>(cMine)) + TableOf(aWar, acAccount) + ",") + std::string(m_isHidden ? "\"hidden\":true," : "") + "\"paths\":[" + paths + "],\"armies\":[" + armies + "],\"attacks\":[" + attacks + "],\"orders\":[" + orders + "],\"duty\":[" + duty + "],\"log\":[" + news + "],\"prices\":{" + prices + "}" + (cMine < 0 ? std::string{} : ",\"letters\":[" + LettersOf(aWar, acAccount) + "]," + PlansOf(aWar, static_cast<uint8_t>(cMine)) + "," + ReportsOf(aWar, static_cast<uint8_t>(cMine), acAccount, isCaptain) + "," + LeadersOf(aWar, static_cast<uint8_t>(cMine)) + "," + MoreOf(aWar, static_cast<uint8_t>(cMine), acAccount));
+    out = out + "}," + (cMine < 0 ? std::string{} : EnginesOf(aWar) + SpiesOf(aWar, static_cast<uint8_t>(cMine)) + HeldList(aWar, static_cast<uint8_t>(cMine)) + TrainState(aWar, static_cast<uint8_t>(cMine)) + RoutesOf(aWar, static_cast<uint8_t>(cMine)) + MarketOf(aWar, static_cast<uint8_t>(cMine)) + WagonsOf(static_cast<uint8_t>(cMine)) + TableOf(aWar, acAccount) + ",") + std::string(m_isHidden ? "\"hidden\":true," : "") + "\"paths\":[" + paths + "],\"armies\":[" + armies + "],\"attacks\":[" + attacks + "],\"orders\":[" + orders + "],\"duty\":[" + duty + "],\"log\":[" + news + "],\"prices\":{" + prices + "}" + (cMine < 0 ? std::string{} : ",\"letters\":[" + LettersOf(aWar, acAccount) + "]," + PlansOf(aWar, static_cast<uint8_t>(cMine)) + "," + ReportsOf(aWar, static_cast<uint8_t>(cMine), acAccount, isCaptain) + "," + LeadersOf(aWar, static_cast<uint8_t>(cMine)) + "," + MoreOf(aWar, static_cast<uint8_t>(cMine), acAccount));
     // The message can't be longer than 65000. What is seen on the map takes the room that is left
     if (m_sightText && out.size() < 62000)
         out += ",\"sight\":" + m_sightText(acAccount, 64000 - out.size());

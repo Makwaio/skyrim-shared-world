@@ -560,6 +560,13 @@ void JumpAgain(const Actor* apActor, Flight* apFlight, float aRisen = 0.f) noexc
     apFlight->State = Flight::kJumps;
 }
 
+// "On the ground" with no ground below: something ended the jump in mid air, and they'd hang or sink slowly from there
+void DropAgain(const Actor* apActor, Flight* apFlight) noexcept
+{
+    if (apFlight && apFlight->State == Flight::kOnGround && !(apFlight->Flags & kHasGround))
+        JumpAgain(apActor, apFlight, kJumpHeight * 2.f); // StandsOnNothing: no more height, only the fall
+}
+
 // Nothing else carries a body forward in the air (a standing jump stays on its spot, the game's push only works on the ground),
 // so the leap's own speed goes into the Havok body every frame. Walls still stop it
 // Across the ground, in Havok's units. Null: no body of that kind
@@ -1762,6 +1769,7 @@ void CombatMovesService::GoOnSlashing() noexcept
     {
         if (cNow - m_slash.From > kSlashGivesUp)
             return EndSlash(pPlayer);
+        DropAgain(pPlayer, pFlight);
         if (cNow - m_slash.From < kSlashRises || pFlight->State != Flight::kOnGround || !(pFlight->Flags & kHasGround))
         {
             // How long until the feet are down, over ground as high as where they jumped
@@ -1835,6 +1843,8 @@ void CombatMovesService::EndSlash(PlayerCharacter* apPlayer) noexcept
     {
         BSFixedString out(cLanded ? "TgDodgeOut" : "JumpFall");
         apPlayer->SendAnimationEvent(&out);
+        if (!cLanded) // still up: falling, whatever the movement did to the jump
+            DropAgain(apPlayer, FlightOf(apPlayer));
     }
     if (cWasFirst && !apPlayer->IsDead())
         PlayerCamera::Get()->ForceFirstPerson();

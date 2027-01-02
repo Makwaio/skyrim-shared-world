@@ -3,6 +3,7 @@
 #include <Messages/NotifyCaptivity.h>
 
 #include <chrono>
+#include <vector>
 
 struct World;
 struct TransportService;
@@ -58,6 +59,13 @@ private:
     void TellTime() noexcept;
     void Set(Step aStep, std::chrono::milliseconds aWait) noexcept;
     void HoldChain() noexcept; // walking only, and not past the chain's end
+    void BarHall() noexcept;  // locks the way out of a hall that serves as a jail
+    void OpenHall() noexcept; // and unlocks what BarHall locked
+    std::vector<uint32_t> m_barred;
+    bool m_isBarred{};
+    // Whoever brought them in takes them into the cell, forces them to their knees, unties them and locks the door (1/1/2027)
+    void CellScene() noexcept;
+    void EndScene() noexcept;
     [[nodiscard]] bool IsAtWork() const noexcept { return static_cast<bool>(m_now.World); }
     [[nodiscard]] bool IsInCell() const noexcept;
 
@@ -69,6 +77,11 @@ private:
     bool m_wasJailed{};
     bool m_wasAtWork{}, m_isSlowed{};
     int m_tries{};
+    uint32_t m_guard{}; // server id of who brought them in, 0: no scene
+    int m_scene{};      // how far it is
+    Clock::time_point m_sceneAt{};
+    uint32_t m_guardCell{};
+    float m_guardX{}, m_guardY{}, m_guardZ{};
 
     entt::scoped_connection m_updateConnection;
     entt::scoped_connection m_notifyConnection;

@@ -246,6 +246,7 @@ struct TerritoryService
     void AskForSight() noexcept;
     void DrawSight(ImDrawList& aList, float aWidth, float aHeight) const noexcept;
     void DrawPosts(ImDrawList& aList, float aWidth, float aHeight) const noexcept;
+    void DrawHideouts(ImDrawList& aList, float aWidth, float aHeight) const noexcept; // the caves men can hide in
     void DrawLeaderWays(ImDrawList& aList, float aWidth, float aHeight) const noexcept;
     void DrawPlans(ImDrawList& aList, float aWidth, float aHeight) const noexcept;
     void DrawGoals(ImDrawList& aList, float aWidth, float aHeight) const noexcept; // TerritoryGoals.inl

@@ -190,7 +190,7 @@ bool IsComplete(const List& acOld, const List& acNew)
         [&](const File& acFile) { return IsPresent(cPresent, acFile) || (fs::file_size(StageFolder() / acFile.Path, ec) == acFile.Size && !ec); });
 }
 
-bool Place(const List& acOld, const List& acNew)
+bool Place(const List& acOld, const List& acNew, std::vector<File>& aFailed)
 {
     std::error_code ec;
     const fs::path cData = Data();
@@ -219,10 +219,11 @@ bool Place(const List& acOld, const List& acNew)
             fs::rename(cPath, OwnCopy(cPath), ec);
         ec.clear();
         fs::rename(StageFolder() / file.Path, cPath, ec); // the same disk
+        // Go on with the rest: one file in use must not hold back all that come after it
         if (ec)
-            return false;
+            aFailed.push_back(file);
     }
-    return true;
+    return aFailed.empty();
 }
 } // namespace
 
@@ -398,7 +399,20 @@ void OnStart() noexcept
         List next;
         if (ReadAll(StageFolder() / "mods.txt", text) && Parse(text, next) && IsComplete(cOld, next))
         {
-            const bool cPlaced = Place(cOld, next);
+            std::vector<File> failed;
+            const bool cPlaced = Place(cOld, next, failed);
+            // One that didn't go in is listed with a size it doesn't have, so the next connect fetches it again
+            for (const auto& file : failed)
+            {
+                const std::string cStart = "file\t" + file.Path + "\t";
+                const size_t cAt = text.find(cStart);
+                if (cAt == std::string::npos)
+                    continue;
+                const size_t cSize = cAt + cStart.size();
+                const size_t cEnd = text.find('\t', cSize);
+                if (cEnd != std::string::npos)
+                    text.replace(cSize, cEnd - cSize, std::to_string(file.Size + 1));
+            }
             // Also when it went wrong halfway: these are the files to take away again later
             WriteAll(Folder() / "mods.txt", text);
             SwitchOn(cOld.Plugins, cPlaced ? next.Plugins : std::vector<std::string>{});

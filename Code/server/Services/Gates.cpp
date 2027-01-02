@@ -87,6 +87,8 @@ void Gates::Set(size_t aGate, State aState, Whose aBy) noexcept
 
 bool Gates::Shut(size_t aPlace, Whose aBy) noexcept
 {
+    if (const auto it = m_places.find(aPlace); it != m_places.end())
+        it->second.Waits = false;
     bool isAny = false;
     if (!m_rules.IsOn)
         return false;
@@ -107,6 +109,8 @@ bool Gates::Shut(size_t aPlace, Whose aBy) noexcept
 
 bool Gates::Open(size_t aPlace) noexcept
 {
+    if (const auto it = m_places.find(aPlace); it != m_places.end())
+        it->second.Waits = it->second.IsManned = false; // somebody wants them open: that stands
     bool isAny = false;
     for (const CityGate& acGate : CityGate::Of(aPlace))
     {
@@ -125,6 +129,45 @@ void Gates::Ring(size_t aPlace) noexcept
     if (place.Rings <= 0.)
         m_news.push_back({What::kRang, aPlace, CityGate::All().size()});
     place.Rings = m_rules.Rings;
+    // The soldiers come in first, the gates shut behind them
+    if (!place.Waits && !CityGate::Of(aPlace).empty() && !IsShut(aPlace))
+    {
+        place.Waits = true;
+        place.Waited = 0.;
+    }
+}
+
+std::vector<size_t> Gates::Waiting() const noexcept
+{
+    std::vector<size_t> places;
+    for (const auto& [place, one] : m_places)
+        if (one.Waits)
+            places.push_back(place);
+    return places;
+}
+
+std::vector<size_t> Gates::Manned() const noexcept
+{
+    std::vector<size_t> places;
+    for (const auto& [place, one] : m_places)
+        if (one.IsManned)
+            places.push_back(place);
+    return places;
+}
+
+void Gates::ShutNow(size_t aPlace) noexcept
+{
+    const auto it = m_places.find(aPlace);
+    if (it == m_places.end() || !it->second.Waits)
+        return;
+    it->second.Waits = false;
+    it->second.IsManned = Shut(aPlace, Whose::kGuards);
+}
+
+void Gates::Keep(size_t aPlace) noexcept
+{
+    if (const auto it = m_places.find(aPlace); it != m_places.end())
+        it->second.Quiet = 0.;
 }
 
 void Gates::Take(size_t aGate, double aAmount) noexcept
@@ -305,14 +348,28 @@ void Gates::Watch(size_t aPlace, double aComesIn, bool aIsFight) noexcept
     place.Quiet = 0.;
     // Once for every threat. Whoever has them opened again in the middle of it has his reasons
     if (std::exchange(place.IsWarned, true))
+    {
+        // Still coming in, and the enemy is here now: no more waiting
+        if (place.Waits && (aIsFight || aComesIn < m_rules.AtOnce))
+            ShutNow(aPlace);
         return;
-    Shut(aPlace, Whose::kGuards);
+    }
     Ring(aPlace);
+    if (aIsFight || aComesIn < m_rules.AtOnce)
+    {
+        place.Waits = false;
+        Shut(aPlace, Whose::kGuards);
+    }
 }
 
 void Gates::Tick(double aSeconds) noexcept
 {
     const auto cGates = CityGate::All();
+    for (const size_t cPlace : Waiting())
+    {
+        if ((m_places[cPlace].Waited += aSeconds) >= m_rules.ComeIn) // whoever isn't in by now stays out
+            ShutNow(cPlace);
+    }
     for (auto& [_, place] : m_places)
     {
         place.Rings = std::max(0., place.Rings - aSeconds);

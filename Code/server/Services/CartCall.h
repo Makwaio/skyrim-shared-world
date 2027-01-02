@@ -38,6 +38,22 @@ struct CartCall
 
     // aOwn: places the side has
     [[nodiscard]] static std::optional<Spot> Find(float aX, float aY, std::span<const size_t> aOwn, float aMostOff) noexcept;
+    // The road from that city that takes it closest, for a carriage that drives the whole way from there
+    [[nodiscard]] static std::optional<Spot> FindFrom(size_t aCity, float aX, float aY, float aMostOff) noexcept;
+
+    // Of all the roads that end in aCity the one that goes by closest to there, and of those the shortest way left: where it begins
+    // and how far along it one is. For a carriage that is sent on to another city
+    struct Onto
+    {
+        size_t From{};
+        double Way{};
+        float Off{}; // from there to that road
+    };
+    [[nodiscard]] static std::optional<Onto> Towards(float aX, float aY, size_t aCity) noexcept;
+    static constexpr float kJoins = 600.f; // so far beside it a road still counts as the one it's on
+    // Turns for aCity from aHere: straight onto a road there when one goes by, else first back or on to an end of the road it's on,
+    // where every other road of that place begins. Call again when it's home until it's in aCity
+    bool Head(float aX, float aY, size_t aCity, float aSpeed, double aWithin = 1e9) noexcept;
 
     CartCall() = default;
     CartCall(const Spot& acSpot, const Rules& acRules) noexcept;
@@ -45,6 +61,9 @@ struct CartCall
     // aIsReady: whoever should get in has done so, aIsStopped: nobody holds the reins
     void Tick(double aSeconds, bool aIsReady, bool aIsStopped) noexcept;
     void Go() noexcept; // home, now
+    // Off the road it's on: from aWay of the road aFrom to aTo, on to aTo. aWithin: seconds after which the rest is skipped, for a
+    // player who sits in it
+    void Turn(size_t aFrom, size_t aTo, double aWay, float aSpeed, double aWithin = 1e9) noexcept;
     [[nodiscard]] bool IsGone() const noexcept { return Now == Stage::kIsHome && In >= m_rules.Stays; }
 
     [[nodiscard]] size_t GetFrom() const noexcept { return Now < Stage::kGoesHome ? Where.From : Where.To; }

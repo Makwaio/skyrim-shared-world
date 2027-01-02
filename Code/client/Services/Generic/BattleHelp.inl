@@ -55,6 +55,13 @@ TESFaction* LawOf(Actor* apActor) noexcept
 } // namespace
 
 // Whose this one is: a soldier's side, the owner of the place for its guards
+std::string BattleService::WhoseSoldier(Actor* apActor) noexcept
+{
+    const uint8_t cSide = IsSoldier(apActor) ? SideOfAny(apActor) : kOfNoSide;
+    const auto cSides = BattleSide::All();
+    return cSide < cSides.size() && cSides[cSide].cpName ? cSides[cSide].cpName : "";
+}
+
 uint8_t BattleService::SideOfAny(Actor* apActor) noexcept
 {
     if (IsSoldier(apActor))
@@ -70,6 +77,23 @@ uint8_t BattleService::SideOfAny(Actor* apActor) noexcept
         return cPlace == BattleRoad::kTown ? Covenant() : cPlace < BattleRoad::kPlaces ? OwnerOf(m_battle, cPlace) : kOfNoSide;
     }
     return SideInGame(apActor);
+}
+
+// A townsman or a guard on the land of the side the player is sworn to (no soldier: those have their own rules)
+bool BattleService::IsOwnPeople(Actor* apActor) noexcept
+{
+    const uint8_t cSworn = m_world.ctx().at<TerritoryService>().GetSworn();
+    if (cSworn == kOfNoSide || !apActor || !apActor->GetExtension() || apActor->GetExtension()->IsPlayer() || IsSoldier(apActor))
+        return false;
+    TESFaction* const pLaw = LawOf(apActor);
+    if (cSworn == BattleSide::Find("orcs") && pLaw && pLaw->formID == 0x28713) // CrimeFactionOrcs: the strongholds are theirs
+        return true;
+    const size_t cPlace = PlaceAt(apActor->position);
+    if (cPlace != BattleRoad::kTown && cPlace >= BattleRoad::kPlaces)
+        return false;
+    if ((cPlace == BattleRoad::kTown ? Covenant() : OwnerOf(m_battle, cPlace)) != cSworn)
+        return false;
+    return IsTheirGuard(apActor) || (SideInGame(apActor) == kOfNoSide && pLaw);
 }
 
 bool BattleService::TakesAsStray(uint32_t aFormId, bool aIsBareHanded) noexcept
@@ -95,6 +119,22 @@ bool BattleService::TakesAsStray(uint32_t aFormId, bool aIsBareHanded) noexcept
     if (!pHit || pHit->IsDead() || !pHit->GetExtension() || pHit->GetExtension()->IsPlayer())
         return false;
     const auto cNow = Clock::now();
+    // Their own townsfolk and guards take no blow of theirs amiss
+    if (IsOwnPeople(pHit) && !m_world.ctx().at<NpcTalkService>().IsFistfight(aFormId))
+    {
+        counts.Do = nullptr;
+        Stray& own = m_strays[aFormId];
+        if (cNow >= own.Until)
+        {
+            const auto cOwed = m_owed.find(LawOf(pHit));
+            own.Owed = cOwed == m_owed.end() ? 0 : cOwed->second;
+        }
+        own.Since = cNow;
+        own.Until = cNow + kStrayForgiven;
+        m_quarrels.erase(aFormId);
+        spdlog::info("Battle: {:X} is one of this player's own people and lets the blow go", aFormId);
+        return true;
+    }
     // One of their own side, or of their own platoon: that was meant for somebody else, as long as it isn't a beating
     const uint8_t cWhose = SideOfAny(pHit), cOurs = m_world.ctx().at<TerritoryService>().GetSworn();
     const auto cParty = m_party.find(aFormId);
@@ -178,6 +218,18 @@ bool BattleService::TakesAsStray(uint32_t aFormId, bool aIsBareHanded) noexcept
 void BattleService::UpdateHelp(Clock::time_point aNow) noexcept
 {
     PlayerCharacter* pMe = PlayerCharacter::Get();
+    // Their own people never stay after them, whatever set them off
+    if (m_transport.IsOnline() && pMe && pMe->parentCell && !pMe->IsDead() && !SharedCharacter::IsLoadingScreenUp())
+    {
+        auto& calm = m_world.ctx().at<NpcTalkService>();
+        ForEachNear([&](Actor* apActor) {
+            if (apActor == pMe || apActor->IsDead() || !apActor->IsInCombat() || apActor->GetCombatTarget() != pMe || !IsOwnPeople(apActor) || calm.IsFistfight(apActor->formID))
+                return;
+            const auto cOwed = m_owed.find(LawOf(apActor));
+            calm.ForgiveStray(apActor, cOwed == m_owed.end() ? 0 : cOwed->second, false);
+            m_quarrels.erase(apActor->formID);
+        });
+    }
     if (m_isOn || !m_transport.IsOnline() || !pMe || !pMe->parentCell || pMe->IsDead() || SharedCharacter::IsLoadingScreenUp())
     {
         m_quarrels.clear();
@@ -206,6 +258,8 @@ void BattleService::UpdateHelp(Clock::time_point aNow) noexcept
         Actor* pTarget = apActor->IsInCombat() ? apActor->GetCombatTarget() : nullptr;
         // A friend's enemies are often run by this game
         if (!pTarget || !(pTarget == pMe || (cIsPlayer(pTarget) && !apActor->GetExtension()->IsRemote())) || Flat(apActor->position, pTarget->position) > kSeesFight)
+            return;
+        if (IsOwnPeople(apActor))
             return;
         const auto [it, isNew] = m_quarrels.try_emplace(apActor->formID);
         Quarrel& quarrel = it->second;

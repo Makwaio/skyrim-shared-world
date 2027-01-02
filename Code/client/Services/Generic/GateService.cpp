@@ -1237,8 +1237,18 @@ void GateService::OnGates(const NotifyGates& acMessage) noexcept
     m_nextWalls = {};
     m_rung.assign(acMessage.Rung.begin(), acMessage.Rung.end());
     m_folk.clear();
+    m_hall.clear();
+    m_garrisons.clear();
     for (size_t i = 0; i + 1 < acMessage.Folk.size(); i += 2)
-        m_folk[acMessage.Folk[i]] = acMessage.Folk[i + 1];
+    {
+        const uint8_t cPlace = acMessage.Folk[i], cWhat = acMessage.Folk[i + 1];
+        if (cWhat == NotifyGates::kFolkHall)
+            m_hall.insert(cPlace);
+        else if ((cWhat & 0xE0) == NotifyGates::kGarrison)
+            m_garrisons[cPlace] = cWhat & 0x1F;
+        else
+            m_folk[cPlace] = cWhat;
+    }
     m_folkMen.clear();
     for (const NotifyGates::Man& man : acMessage.Men)
         m_folkMen[man.Number] = man;
@@ -1307,6 +1317,8 @@ void GateService::OnDisconnected(const DisconnectedEvent&) noexcept
     m_folk.clear();
     m_folkMen.clear();
     m_rung.clear();
+    m_hall.clear();
+    m_garrisons.clear();
     for (auto& id : s_bells)
         id = 0;
     for (size_t i = 0; i < m_gates.size(); ++i)

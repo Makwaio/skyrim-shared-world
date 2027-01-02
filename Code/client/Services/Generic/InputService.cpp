@@ -19,7 +19,9 @@
 
 #include "Games/Skyrim/Interface/MenuControls.h"
 #include <Interface/UI.h>
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <Services/TransportService.h>
 
 static OverlayService* s_pOverlay = nullptr;
@@ -108,6 +110,43 @@ static uint64_t s_warOpenedAt = 0; // by PollWarTableKey
 static bool s_warTable = false; // the War Table is up (K)
 static std::atomic<bool> s_warTyping = false; // and somebody writes on it
 void SetWarTyping(bool aIsOn) noexcept { s_warTyping = aIsOn; }
+static std::atomic<float> s_warPointer = 2.f; // how much faster the pointer is on it
+void SetWarPointer(float aSpeed) noexcept
+{
+    if (aSpeed > 0.f)
+        s_warPointer = std::clamp(aSpeed, 0.25f, 6.f);
+}
+
+// 01/01/2027: "adjustable mouse pointer speed for this menu in the controls. by default it should be 2x as fast". While the War Table
+// is up every step of the pointer counts that much more, and it stays inside of the window, so that its edges can move the map
+static void SteerPointer(HWND aWindow, POINT& aAt) noexcept
+{
+    static POINT s_last{};
+    static bool s_isOn = false;
+    static float s_restX = 0.f, s_restY = 0.f; // less than a pixel, kept for the next step
+    RECT inside{};
+    if (!s_warTable || GetForegroundWindow() != aWindow || !GetClientRect(aWindow, &inside) || inside.right < 2 || inside.bottom < 2)
+    {
+        s_isOn = false;
+        return;
+    }
+    POINT to = aAt;
+    if (s_isOn && (aAt.x != s_last.x || aAt.y != s_last.y))
+    {
+        const float cSpeed = s_warPointer, cX = (aAt.x - s_last.x) * cSpeed + s_restX, cY = (aAt.y - s_last.y) * cSpeed + s_restY;
+        to.x = s_last.x + static_cast<LONG>(cX), to.y = s_last.y + static_cast<LONG>(cY);
+        s_restX = cX - std::trunc(cX), s_restY = cY - std::trunc(cY);
+    }
+    to.x = std::clamp<LONG>(to.x, 0, inside.right - 1), to.y = std::clamp<LONG>(to.y, 0, inside.bottom - 1);
+    if (to.x != aAt.x || to.y != aAt.y)
+    {
+        POINT onScreen = to;
+        if (ClientToScreen(aWindow, &onScreen) && SetCursorPos(onScreen.x, onScreen.y) && GetCursorPos(&to) && ScreenToClient(aWindow, &to))
+            aAt = to;
+    }
+    s_last = aAt;
+    s_isOn = true;
+}
 
 void SetUIActive(OverlayService& aOverlay, auto apRenderer, bool aActive)
 {
@@ -439,6 +478,7 @@ LRESULT CALLBACK InputService::WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPAR
 
     GetCursorPos(&position);
     ScreenToClient(GetActiveWindow(), &position);
+    SteerPointer(hwnd, position);
 
     ProcessMouseMove(static_cast<uint16_t>(position.x), static_cast<uint16_t>(position.y));
 

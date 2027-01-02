@@ -249,14 +249,14 @@ bhkCharacterController* BodyOf(const Actor* apActor) noexcept
 }
 
 // The game lifts nobody but the player for a jump, everybody else only makes the movements on the ground
-void Rise(Actor* apActor) noexcept
+void Rise(Actor* apActor, float aHigh = kJumpHeight) noexcept
 {
     using TJump = void(bhkCharacterController*, float);
     using TGetScale = float(const TESObjectREFR*);
     POINTER_SKYRIMSE(TJump, s_jump, 78262);
     POINTER_SKYRIMSE(TGetScale, s_getScale, 19664);
     if (bhkCharacterController* pBody = BodyOf(apActor))
-        s_jump.Get()(pBody, kJumpHeight * s_getScale.Get()(apActor));
+        s_jump.Get()(pBody, aHigh * s_getScale.Get()(apActor));
 }
 
 // 1.7.104: what the body does, 0 it's on the ground
@@ -295,6 +295,7 @@ void NpcMovesService::OnDisconnected(const DisconnectedEvent&) noexcept
 {
     m_fighters.clear();
     m_swings.clear();
+    m_hops.clear();
     s_isByDistance = false;
 }
 
@@ -329,6 +330,21 @@ void NpcMovesService::OnUpdate(const UpdateEvent&) noexcept
     if (cNow < m_nextStep)
         return;
     m_nextStep = cNow + kStep;
+
+    // Whoever jumped off where they were stuck (HopOff): whatever the settings say, they have to be told that they're down
+    for (auto it = m_hops.begin(); it != m_hops.end();)
+    {
+        Actor* pActor = Cast<Actor>(TESForm::GetById(it->first));
+        bool isOver = !pActor || !pActor->GetNiNode() || pActor->IsDead() || cNow - it->second > kLandsWithin;
+        if (!isOver && cNow - it->second >= kLandsAfter && IsOnGround(pActor))
+        {
+            if (IsDoing(pActor, "bInJumpState"))
+                Act(pActor, kLand);
+            else
+                isOver = true;
+        }
+        it = isOver ? m_hops.erase(it) : std::next(it);
+    }
 
     const auto& cSettings = m_world.GetServerSettings();
     PlayerCharacter* const pPlayer = PlayerCharacter::Get();
@@ -540,6 +556,18 @@ void NpcMovesService::Fly(Actor* apActor, Fighter& aFighter, Clock::time_point a
             spdlog::info("NPC moves: {:X} never got off the ground", apActor->formID);
         aFighter.JumpedAt = {};
     }
+}
+
+bool NpcMovesService::HopOff(Actor* apActor, const NiPoint3& acTo, float aFar, float aHigh) noexcept
+{
+    if (!BodyOf(apActor) || Flat(apActor->position, acTo) < 1.f)
+        return false;
+    const bool cShows = Act(apActor, kJump); // without the move they still go, as if thrown
+    Rise(apActor, aHigh > 0.f ? aHigh : kJumpHeight);
+    Throw(apActor, acTo, aFar, kInAir);
+    m_hops[apActor->formID] = Clock::now();
+    spdlog::info("NPC moves: {:X} jumps off where they're stuck, {:.0f} on, {:.0f} high, shown {}", apActor->formID, aFar, aHigh > 0.f ? aHigh : kJumpHeight, cShows);
+    return true;
 }
 
 void NpcMovesService::TestJump(uint32_t aFormId, bool aFlips) noexcept

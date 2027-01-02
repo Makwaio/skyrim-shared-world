@@ -1,6 +1,9 @@
 #include "BattleRoad.h"
 
 #include <Structs/BattleMuster.h>
+#include <Structs/CityGate.h>
+#include <Structs/Hideouts.h>
+#include <Structs/WorldWays.h>
 
 #include <algorithm>
 #include <cmath>
@@ -10727,6 +10730,65 @@ constexpr double kOther = 2.5;       // so much more the usual way counts when s
 constexpr double kLonger = 1.8, kSame = 0.5; // it may be so many times as long, and no more of it the same
 
 // The cheapest way over the net, one piece after the other, and whether each is walked from its end
+// The Dragonborn's town stands on land that had roads: its walls aren't in the lists above. So nothing goes through them, and a way to the
+// town ends in front of one of its gates (failed test of 1/1: an army stood at the wall, on a road that led on through it)
+struct Walls
+{
+    double West{}, South{}, East{}, North{}; // where the four gates stand
+    bool IsThere{};
+};
+const Walls& TownWalls() noexcept
+{
+    static const Walls s_walls = [] {
+        Walls walls{1e9, 1e9, -1e9, -1e9, false};
+        for (const CityGate& gate : CityGate::Of(BattleRoad::kSeat))
+        {
+            walls.West = std::min<double>(walls.West, gate.At.X), walls.East = std::max<double>(walls.East, gate.At.X);
+            walls.South = std::min<double>(walls.South, gate.At.Y), walls.North = std::max<double>(walls.North, gate.At.Y);
+            walls.IsThere = true;
+        }
+        walls.IsThere = walls.IsThere && walls.East - walls.West > 2000. && walls.North - walls.South > 2000.;
+        return walls;
+    }();
+    return s_walls;
+}
+// Further than aDeep behind the walls
+bool IsInTown(double aX, double aY, double aDeep = 150.) noexcept
+{
+    const Walls& walls = TownWalls();
+    return walls.IsThere && aX > walls.West + aDeep && aX < walls.East - aDeep && aY > walls.South + aDeep && aY < walls.North - aDeep;
+}
+bool IsThroughTown(const BattleGround::Point& acFrom, const BattleGround::Point& acTo) noexcept
+{
+    const int cParts = 1 + static_cast<int>(std::hypot(double(acTo.X - acFrom.X), double(acTo.Y - acFrom.Y)) / 100.);
+    for (int i = 0; i <= cParts; ++i)
+    {
+        const double cPart = double(i) / cParts;
+        if (IsInTown(acFrom.X + (acTo.X - acFrom.X) * cPart, acFrom.Y + (acTo.Y - acFrom.Y) * cPart))
+            return true;
+    }
+    return false;
+}
+bool IsBehindWalls(size_t aPiece) noexcept
+{
+    static const auto s_behind = [] {
+        std::vector<bool> behind(std::size(kPieces));
+        for (size_t i = 0; i < std::size(kPieces); ++i)
+        {
+            for (size_t j = kPieces[i].First; j + 1 < kPieces[i].First + kPieces[i].Count; ++j)
+            {
+                if (IsThroughTown(kPoints[j], kPoints[j + 1]))
+                {
+                    behind[i] = true;
+                    break;
+                }
+            }
+        }
+        return behind;
+    }();
+    return s_behind[aPiece];
+}
+
 using Pieces = std::vector<std::pair<size_t, bool>>;
 Pieces FindWay(size_t aFrom, size_t aTo, const std::vector<bool>& acWorn) noexcept
 {
@@ -10734,6 +10796,8 @@ Pieces FindWay(size_t aFrom, size_t aTo, const std::vector<bool>& acWorn) noexce
         std::vector<std::vector<size_t>> links(kJunctions);
         for (size_t i = 0; i < std::size(kPieces); ++i)
         {
+            if (IsBehindWalls(i))
+                continue;
             links[kPieces[i].From].push_back(i);
             if (kPieces[i].To != kPieces[i].From)
                 links[kPieces[i].To].push_back(i);
@@ -10817,6 +10881,61 @@ std::vector<BattleGround::Point> PointsOf(const Pieces& acWay) noexcept
     }
     return points;
 }
+
+// To a gate of the town: the nearest junction outside the walls that the roads get to, and from there straight to the gate
+size_t TownJunction(uint8_t aGate) noexcept
+{
+    static const auto s_junctions = [] {
+        std::map<uint8_t, size_t> junctions;
+        for (const CityGate& gate : CityGate::Of(BattleRoad::kSeat))
+        {
+            std::vector<std::pair<double, size_t>> near;
+            for (size_t i = 0; i < std::size(kPieces); ++i)
+            {
+                if (IsBehindWalls(i))
+                    continue;
+                for (const auto& [junction, point] : {std::pair<size_t, size_t>{kPieces[i].From, kPieces[i].First}, std::pair<size_t, size_t>{kPieces[i].To, kPieces[i].First + kPieces[i].Count - 1}})
+                {
+                    if (!IsInTown(kPoints[point].X, kPoints[point].Y, 0.) && !IsThroughTown(kPoints[point], gate.Outside))
+                        near.emplace_back(std::hypot(double(kPoints[point].X - gate.Outside.X), double(kPoints[point].Y - gate.Outside.Y)), junction);
+                }
+            }
+            std::sort(near.begin(), near.end());
+            // The closest one can be a scrap of road that leads nowhere
+            for (const auto& [_, junction] : near)
+            {
+                if (!FindWay(kEnds[0][0], junction, {}).empty())
+                {
+                    junctions[gate.Number] = junction;
+                    break;
+                }
+            }
+        }
+        return junctions;
+    }();
+    const auto it = s_junctions.find(aGate);
+    return it == s_junctions.end() ? kJunctions : it->second;
+}
+std::vector<BattleGround::Point> TownPoints(size_t aFrom, uint8_t aGate) noexcept
+{
+    const size_t cJunction = TownJunction(aGate);
+    const auto cGates = CityGate::Of(BattleRoad::kSeat);
+    const auto cGate = std::find_if(cGates.begin(), cGates.end(), [&](const CityGate& acOne) { return acOne.Number == aGate; });
+    if (cJunction >= kJunctions || cGate == cGates.end())
+        return {};
+    std::vector<BattleGround::Point> points = PointsOf(FindWay(kEnds[aFrom][0], cJunction, {}));
+    if (points.empty())
+        return {};
+    const BattleGround::Point cLast = points.back(), cTo = cGate->Outside;
+    const int cParts = 1 + static_cast<int>(std::hypot(double(cTo.X - cLast.X), double(cTo.Y - cLast.Y)) / 500.);
+    for (int i = 1; i <= cParts; ++i)
+    {
+        const double cPart = double(i) / cParts;
+        points.push_back({static_cast<int32_t>(std::lround(cLast.X + (cTo.X - cLast.X) * cPart)), static_cast<int32_t>(std::lround(cLast.Y + (cTo.Y - cLast.Y) * cPart)),
+                          static_cast<int32_t>(std::lround(cLast.Z + (cTo.Z - cLast.Z) * cPart))});
+    }
+    return points;
+}
 } // namespace
 
 // What Neighbors.inl of the server was made from
@@ -10843,6 +10962,159 @@ uint32_t RoadsFingerprint() noexcept
         cAdd(end[1]);
     }
     return hash;
+}
+
+std::vector<BattleRoad::Place> BattleRoad::Way(const Place& acFrom, const Place& acTo) noexcept
+{
+    constexpr double kFarthest = 30000.; // from the closest road: out at sea or behind the mountains
+    struct Spot // on a piece of road
+    {
+        size_t Piece{}, Point{}; // the step from Point to the one after it
+        double Part{}, Off{std::numeric_limits<double>::max()};
+        double Along{}, Length{}; // from the piece's first point, and all of it
+        Place At{};
+    };
+    const auto cStep = [](size_t aPoint) { return std::hypot(double(kPoints[aPoint + 1].X - kPoints[aPoint].X), double(kPoints[aPoint + 1].Y - kPoints[aPoint].Y)); };
+    const bool cIsInside = IsInTown(acFrom.X, acFrom.Y, 0.) || IsInTown(acTo.X, acTo.Y, 0.);
+    const auto cClosest = [&](const Place& acAt) noexcept
+    {
+        Spot best;
+        for (size_t i = 0; i < std::size(kPieces); ++i)
+        {
+            if (!cIsInside && IsBehindWalls(i))
+                continue;
+            for (size_t j = kPieces[i].First; j + 1 < kPieces[i].First + kPieces[i].Count; ++j)
+            {
+                const double cX = kPoints[j].X, cY = kPoints[j].Y, cZ = kPoints[j].Z;
+                const double cDx = kPoints[j + 1].X - cX, cDy = kPoints[j + 1].Y - cY, cSquare = cDx * cDx + cDy * cDy;
+                const double cPart = cSquare > 0. ? std::clamp(((acAt.X - cX) * cDx + (acAt.Y - cY) * cDy) / cSquare, 0., 1.) : 0.;
+                const double cHigh = cZ + cPart * (kPoints[j + 1].Z - cZ);
+                // A road far above or below is another road
+                const double cOff = std::hypot(acAt.X - cX - cPart * cDx, acAt.Y - cY - cPart * cDy) + 2. * std::max(0., std::abs(cHigh - acAt.Z) - 300.);
+                if (cOff < best.Off)
+                    best = {i, j, cPart, cOff, 0., 0., {float(cX + cPart * cDx), float(cY + cPart * cDy), float(cHigh)}};
+            }
+        }
+        for (size_t j = kPieces[best.Piece].First; j + 1 < kPieces[best.Piece].First + kPieces[best.Piece].Count; ++j)
+        {
+            if (j == best.Point)
+                best.Along = best.Length + best.Part * cStep(j);
+            best.Length += cStep(j);
+        }
+        return best;
+    };
+    const Spot cStart = cClosest(acFrom), cEnd = cClosest(acTo);
+    if (cStart.Off > kFarthest || cEnd.Off > kFarthest)
+        return {};
+
+    static const auto s_links = []
+    {
+        std::vector<std::vector<uint32_t>> links(kJunctions);
+        for (size_t i = 0; i < std::size(kPieces); ++i)
+        {
+            links[kPieces[i].From].push_back(static_cast<uint32_t>(i));
+            if (kPieces[i].To != kPieces[i].From)
+                links[kPieces[i].To].push_back(static_cast<uint32_t>(i));
+        }
+        return links;
+    }();
+    // From a spot to either end of its piece
+    const auto cToFirst = [](const Spot& acSpot) { return kPieces[acSpot.Piece].Cost * (acSpot.Length > 0. ? acSpot.Along / acSpot.Length : 0.); };
+    const auto cToLast = [&](const Spot& acSpot) { return kPieces[acSpot.Piece].Cost - cToFirst(acSpot); };
+    constexpr double kNever = std::numeric_limits<double>::max();
+    constexpr uint32_t kHere = 0xFFFFFFFF; // reached straight from the start
+    std::vector<double> costs(kJunctions, kNever);
+    std::vector<uint32_t> before(kJunctions, kHere);
+    std::set<std::pair<double, uint32_t>> next;
+    const auto cReach = [&](uint32_t aJunction, double aCost, uint32_t aBy)
+    {
+        if (aCost >= costs[aJunction])
+            return;
+        next.erase({costs[aJunction], aJunction});
+        costs[aJunction] = aCost;
+        before[aJunction] = aBy;
+        next.insert({aCost, aJunction});
+    };
+    const Piece& cStartPiece = kPieces[cStart.Piece];
+    const Piece& cEndPiece = kPieces[cEnd.Piece];
+    cReach(cStartPiece.From, cToFirst(cStart), kHere);
+    cReach(cStartPiece.To, cToLast(cStart), kHere);
+    // The best way into the end so far: both on one piece, without a junction
+    double best = cStart.Piece == cEnd.Piece ? std::abs(cToFirst(cEnd) - cToFirst(cStart)) : kNever;
+    uint32_t last = kHere; // the junction the end is reached from
+    bool isFromFirst = true;
+    while (!next.empty() && next.begin()->first < best)
+    {
+        const auto [cost, junction] = *next.begin();
+        next.erase(next.begin());
+        if (junction == cEndPiece.From && cost + cToFirst(cEnd) < best)
+            best = cost + cToFirst(cEnd), last = junction, isFromFirst = true;
+        if (junction == cEndPiece.To && cost + cToLast(cEnd) < best)
+            best = cost + cToLast(cEnd), last = junction, isFromFirst = false;
+        for (const uint32_t cPiece : s_links[junction])
+        {
+            if (!cIsInside && IsBehindWalls(cPiece))
+                continue;
+            const Piece& piece = kPieces[cPiece];
+            cReach(piece.From == junction ? piece.To : piece.From, cost + piece.Cost, cPiece);
+        }
+    }
+    if (best == kNever)
+        return {};
+
+    std::vector<Place> way{acFrom};
+    const auto cAdd = [&](const Place& acAt)
+    {
+        if (std::hypot(acAt.X - way.back().X, acAt.Y - way.back().Y) > 1.f)
+            way.push_back(acAt);
+    };
+    const auto cPoint = [&](size_t aPoint) { cAdd({float(kPoints[aPoint].X), float(kPoints[aPoint].Y), float(kPoints[aPoint].Z)}); };
+    cAdd(cStart.At);
+    if (last == kHere) // along the one piece
+    {
+        if (cEnd.Along >= cStart.Along)
+            for (size_t j = cStart.Point + 1; j <= cEnd.Point; ++j)
+                cPoint(j);
+        else
+            for (size_t j = cStart.Point; j > cEnd.Point; --j)
+                cPoint(j);
+    }
+    else
+    {
+        std::vector<uint32_t> pieces;
+        uint32_t at = last;
+        while (before[at] != kHere)
+        {
+            pieces.push_back(before[at]);
+            const Piece& piece = kPieces[before[at]];
+            at = piece.To == at ? piece.From : piece.To;
+        }
+        std::reverse(pieces.begin(), pieces.end());
+        // Off the start's piece, to whichever end of it the way leaves by
+        if (at == cStartPiece.To && (at != cStartPiece.From || cToLast(cStart) < cToFirst(cStart)))
+            for (size_t j = cStart.Point + 1; j < cStartPiece.First + cStartPiece.Count; ++j)
+                cPoint(j);
+        else
+            for (size_t j = cStart.Point + 1; j-- > cStartPiece.First;)
+                cPoint(j);
+        for (const uint32_t cNumber : pieces)
+        {
+            const Piece& piece = kPieces[cNumber];
+            const bool cIsBack = piece.From != at;
+            for (size_t i = 0; i < piece.Count; ++i)
+                cPoint(piece.First + (cIsBack ? piece.Count - 1 - i : i));
+            at = cIsBack ? piece.From : piece.To;
+        }
+        if (isFromFirst)
+            for (size_t j = cEndPiece.First; j <= cEnd.Point; ++j)
+                cPoint(j);
+        else
+            for (size_t j = cEndPiece.First + cEndPiece.Count; j-- > cEnd.Point + 1;)
+                cPoint(j);
+    }
+    cAdd(cEnd.At);
+    cAdd(acTo);
+    return way;
 }
 
 BattleRoad::BattleRoad(std::span<const BattleGround::Point> aPoints, bool aIsBack, double aBetweenStops) noexcept
@@ -10887,6 +11159,22 @@ const BattleRoad* BattleRoad::Of(size_t aFrom, size_t aTo, bool aIsAround) noexc
     auto& road = s_roads[Key(aFrom, aTo, aIsAround)];
     if (aFrom >= kPlaces || aTo >= kPlaces || aFrom == aTo)
         return nullptr;
+    // To the town and from it: by whichever gate the way is shortest
+    if (!aIsAround && (aFrom == kSeat || aTo == kSeat) && TownWalls().IsThere)
+    {
+        const BattleRoad* pBest = nullptr;
+        for (const CityGate& gate : CityGate::Of(kSeat))
+        {
+            const BattleRoad* pInto = Into(aFrom == kSeat ? aTo : aFrom, kSeat, gate.Number);
+            if (pInto && (!pBest || pInto->GetLength() < pBest->GetLength()))
+                pBest = pInto;
+        }
+        if (pBest)
+        {
+            road.emplace(BattleRoad(pBest->m_points, aFrom == kSeat, kBetweenStops));
+            return &*road;
+        }
+    }
     // The same way there and back
     const size_t cOne = std::min(aFrom, aTo), cOther = std::max(aFrom, aTo);
     const auto cLength = [](const Pieces& acWay) {
@@ -10927,12 +11215,26 @@ const BattleRoad* BattleRoad::Of(size_t aFrom, size_t aTo, bool aIsAround) noexc
 
 bool BattleRoad::HasInto(size_t aPlace, uint8_t aGate) noexcept
 {
+    if (aPlace == kSeat && TownWalls().IsThere)
+        return TownJunction(aGate) < kJunctions;
     return std::any_of(std::begin(kEntries), std::end(kEntries), [&](const Entry& acOne) { return acOne.Place == aPlace && acOne.Gate == aGate; });
 }
 
 const BattleRoad* BattleRoad::Into(size_t aFrom, size_t aTo, uint8_t aGate) noexcept
 {
     static std::map<std::tuple<size_t, size_t, uint8_t>, std::optional<BattleRoad>> s_roads;
+    if (aTo == kSeat && TownWalls().IsThere)
+    {
+        if (aFrom >= kPlaces || aFrom == aTo)
+            return nullptr;
+        const auto [it, isNew] = s_roads.try_emplace({aFrom, aTo, aGate});
+        if (isNew)
+        {
+            if (const auto cPoints = TownPoints(aFrom, aGate); cPoints.size() > 1)
+                it->second.emplace(BattleRoad(cPoints, false, kBetweenStops));
+        }
+        return it->second ? &*it->second : nullptr;
+    }
     const auto cEntry = std::find_if(std::begin(kEntries), std::end(kEntries), [&](const Entry& acOne) { return acOne.Place == aTo && acOne.Gate == aGate; });
     if (cEntry == std::end(kEntries) || aFrom >= kPlaces || aFrom == aTo)
         return nullptr;
@@ -10961,6 +11263,42 @@ const BattleRoad* BattleRoad::Spur(uint32_t aLookout, bool aIsDown) noexcept
     return it->second ? &*it->second : nullptr;
 }
 
+const BattleRoad* BattleRoad::Cave(uint32_t aCave, const Place& acFoot, bool aIsOut) noexcept
+{
+    static std::map<std::tuple<uint32_t, int32_t, int32_t, int32_t, bool>, std::optional<BattleRoad>> s_caves;
+    static std::mutex s_lock;
+    const std::scoped_lock cLock(s_lock);
+    const BattleGround::Point cFoot{static_cast<int32_t>(std::lround(acFoot.X)), static_cast<int32_t>(std::lround(acFoot.Y)), static_cast<int32_t>(std::lround(acFoot.Z))};
+    const auto [it, isNew] = s_caves.try_emplace({aCave, cFoot.X, cFoot.Y, cFoot.Z, aIsOut});
+    const Hideout* pCave = aCave < Hideout::kNone ? Hideout::Get(static_cast<uint8_t>(aCave)) : nullptr;
+    if (isNew && pCave)
+    {
+        // Over the walkable land where navways.bin is, else straight there and their own feet find the way from stop to stop
+        std::vector<Place> way = WorldWays::Shared().Way({static_cast<float>(cFoot.X), static_cast<float>(cFoot.Y), static_cast<float>(cFoot.Z)}, {pCave->X, pCave->Y, pCave->Z});
+        if (way.size() < 2)
+            way = {{static_cast<float>(cFoot.X), static_cast<float>(cFoot.Y), static_cast<float>(cFoot.Z)}, {pCave->X, pCave->Y, pCave->Z}};
+        std::vector<BattleGround::Point> points;
+        for (const Place& spot : way)
+            points.push_back({static_cast<int32_t>(std::lround(spot.X)), static_cast<int32_t>(std::lround(spot.Y)), static_cast<int32_t>(std::lround(spot.Z))});
+        if (std::hypot(points.back().X - points.front().X, points.back().Y - points.front().Y) < 1.)
+            points.back().X += 1; // a road has a length
+        it->second.emplace(BattleRoad(points, aIsOut, kBetweenStops));
+    }
+    return it->second ? &*it->second : nullptr;
+}
+
+std::vector<uint8_t> BattleRoad::CaveVia(uint32_t aCave, const Place& acFoot, bool aIsOut) noexcept
+{
+    std::vector<uint8_t> via{kCave, static_cast<uint8_t>(aCave), static_cast<uint8_t>(aIsOut ? 1 : 0)};
+    for (const float cOne : {acFoot.X, acFoot.Y, acFoot.Z})
+    {
+        const auto cBits = static_cast<uint32_t>(static_cast<int32_t>(std::lround(cOne)));
+        for (int shift = 0; shift < 32; shift += 8)
+            via.push_back(static_cast<uint8_t>(cBits >> shift));
+    }
+    return via;
+}
+
 const BattleRoad* BattleRoad::Around(size_t aPlace) noexcept
 {
     static std::map<size_t, std::optional<BattleRoad>> s_around;
@@ -10983,6 +11321,16 @@ const BattleRoad* BattleRoad::Along(size_t aFrom, std::span<const uint8_t> aVia,
 {
     if (aVia.size() == 2 && aVia[0] == kSpur)
         return Spur(aVia[1] / 2, aVia[1] % 2 != 0);
+    if (aVia.size() == 15 && aVia[0] == kCave)
+    {
+        const auto cRead = [&](size_t aAt) {
+            uint32_t bits = 0;
+            for (size_t i = 4; i-- > 0;)
+                bits = bits << 8 | aVia[aAt + i];
+            return static_cast<float>(static_cast<int32_t>(bits));
+        };
+        return Cave(aVia[1], {cRead(3), cRead(7), cRead(11)}, aVia[2] != 0);
+    }
     const bool cHasGate = !aVia.empty() && aVia.back() >= kInto;
     if (aVia.empty())
         return aFrom == aTo ? Around(aFrom) : Of(aFrom, aTo);

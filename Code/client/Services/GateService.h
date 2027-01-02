@@ -113,6 +113,8 @@ struct GateService
     void OnHit(TESObjectREFR* apHit, const TESObjectREFR* apHitter, uint32_t aSource, uint32_t aProjectile) noexcept;
     [[nodiscard]] std::string Report() const noexcept;
     [[nodiscard]] const std::map<uint8_t, uint8_t>& FolkOrders() const noexcept { return m_folk; } // NotifyGates::Folk, for NpcFolk.inl
+    [[nodiscard]] const std::set<uint8_t>& HallPlaces() const noexcept { return m_hall; } // where the bell sends the villagers in
+    [[nodiscard]] const std::map<uint8_t, uint8_t>& Garrisons() const noexcept { return m_garrisons; } // and the soldiers: place, side
     [[nodiscard]] const std::map<uint32_t, NotifyGates::Man>& FolkSingles() const noexcept { return m_folkMen; }
     [[nodiscard]] bool RingsNear() const noexcept { return !m_rung.empty(); } // a bell: a good reason for a weapon (NpcSteel.inl)
 
@@ -215,6 +217,8 @@ private:
     Clock::time_point m_nextLook{}, m_heardHit{}, m_nextSaid{}, m_nextSent{};
     Clock::time_point m_nextToll{};
     std::map<uint8_t, uint8_t> m_folk{}; // by place, where its villagers have to be
+    std::set<uint8_t> m_hall{};
+    std::map<uint8_t, uint8_t> m_garrisons{};
     std::map<uint32_t, NotifyGates::Man> m_folkMen{};
     std::vector<uint8_t> m_rung{}; // the places near by whose bell rings
     void Pull(size_t aBell) noexcept; // this player pulls it

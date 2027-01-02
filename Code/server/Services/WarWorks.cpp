@@ -236,8 +236,49 @@ std::optional<War::Detour> War::Over(uint8_t aSide, double aX, double aY, double
 
 const BattleRoad* War::ClimbOf(const Army& acArmy) noexcept
 {
-    const BattleRoad* pClimb = acArmy.Spur && acArmy.Walk.IsOn() ? BattleRoad::Spur(acArmy.Spur - 1, acArmy.IsDown) : nullptr;
+    const BattleRoad* pClimb = !acArmy.Spur || !acArmy.Walk.IsOn() ? nullptr : acArmy.Spur == kInCave ? BattleRoad::Cave(acArmy.Cave, acArmy.CaveFoot, acArmy.IsDown) : BattleRoad::Spur(acArmy.Spur - 1, acArmy.IsDown);
     return pClimb && &acArmy.Walk.GetRoad() == pClimb ? pClimb : nullptr; // whoever was sent somewhere else since then isn't
+}
+
+bool War::IsByCaveFoot(const Army& acArmy, double aX, double aY, double aReach) noexcept
+{
+    return acArmy.Spur == kInCave && ClimbOf(acArmy) && Off(acArmy.CaveFoot.X, acArmy.CaveFoot.Y, aX, aY) < aReach;
+}
+
+// 01/01/2027: "Walk into the caves". From where they stand on the road, on foot up to its mouth and in
+void War::EnterCave(Army& aArmy, uint8_t aCave) noexcept
+{
+    const auto cHead = aArmy.Walk.Head();
+    if (!cHead)
+        return;
+    const BattleRoad::Place cFoot{std::round(cHead->X), std::round(cHead->Y), std::round(cHead->Z)};
+    const BattleRoad* pUp = BattleRoad::Cave(aCave, cFoot, false);
+    if (!pUp)
+        return;
+    aArmy.pFoot = &aArmy.Walk.GetRoad();
+    aArmy.FootWay = aArmy.Walk.GetWay();
+    aArmy.Spur = kInCave;
+    aArmy.Cave = aCave;
+    aArmy.CaveFoot = cFoot;
+    aArmy.IsDown = false;
+    aArmy.IsWorking = false;
+    aArmy.WorkLegs = 0;
+    aArmy.Says = std::string("Into ") + Hideout::Get(aCave)->cpName + ".";
+    aArmy.Walk.Halt(false);
+    aArmy.Walk.Enter(*pUp);
+}
+
+void War::LeaveCave(Army& aArmy) noexcept
+{
+    if (aArmy.Spur != kInCave || aArmy.IsDown || !ClimbOf(aArmy))
+        return;
+    const BattleRoad* pDown = BattleRoad::Cave(aArmy.Cave, aArmy.CaveFoot, true);
+    if (!pDown)
+        return;
+    aArmy.IsDown = true;
+    aArmy.IsWorking = false;
+    aArmy.Walk.Halt(false);
+    aArmy.Walk.Emerge(*pDown);
 }
 
 uint32_t War::SpurTo(const WorkSpot& acSpot) const noexcept
@@ -262,6 +303,17 @@ void War::NextWork(Army& aArmy) noexcept
     aArmy.IsWorking = false;
     aArmy.WorksFor = aArmy.WorksWhole = 0.;
     aArmy.WorkWay = -1.;
+    if (ClimbOf(aArmy) && aArmy.Spur == kInCave)
+    {
+        // Told to the same cave again they are right already, anything else: out of it first, WatchWorks asks again on the road
+        const Meeting* pNext = aArmy.Works.empty() || !aArmy.Works.front().Meet ? nullptr : MeetingAt(aArmy.Works.front());
+        if (!aArmy.IsDown && (aArmy.Own.Chases || !pNext || pNext->Cave != aArmy.Cave))
+        {
+            LeaveCave(aArmy);
+            aArmy.Says = "Out of the cave.";
+        }
+        return;
+    }
     if (ClimbOf(aArmy))
     {
         // Down to the road first, WatchWorks asks again there. For the same tower they are right already
@@ -337,7 +389,9 @@ void War::NextWork(Army& aArmy) noexcept
                 if (off < cReach && cThere - cHere < shortest)
                     shortest = cThere - cHere, pRoad = pBy, from = start, to = places[i].second, aArmy.WorkWay = cThere;
             }
-            if (const auto cOver = pRoad || !SpurTo(cSpot) ? std::nullopt : Over(aArmy.Side, cHead->X, cHead->Y, x, y, cReach))
+            const Meeting* const pMeeting = MeetingAt(cSpot); // a checkpoint can be anywhere, so it's worth two roads too
+            const bool cIsPoint = pMeeting && (pMeeting->Alone || pMeeting->Of != 0xFF);
+            if (const auto cOver = pRoad || (!SpurTo(cSpot) && !cIsPoint) ? std::nullopt : Over(aArmy.Side, cHead->X, cHead->Y, x, y, cReach))
                 pRoad = cOver->pRoad, from = cOver->From, to = cOver->To, via = cOver->Via, aArmy.WorkWay = cOver->Way;
             for (size_t i = 0; i < places.size() && !pRoad && aArmy.WorkLegs < kLegs; ++i)
             {
@@ -347,7 +401,7 @@ void War::NextWork(Army& aArmy) noexcept
                 to = places[i].second;
             }
             // Each commander with his men behind those who are there or on the way already
-            if (cSpot.Meet && pRoad && aArmy.WorkWay >= 0.)
+            if (cSpot.Meet && pRoad && aArmy.WorkWay >= 0. && !(pMeeting && Hideout::Get(pMeeting->Cave)))
             {
                 double behind = 0.;
                 for (const Army& other : m_armies)
@@ -402,13 +456,45 @@ void War::WatchWorks(double aSeconds) noexcept
             }
             continue;
         }
+        if (pClimb && army.Spur == kInCave && army.Works.empty() && army.Is == State::kMarch)
+        {
+            LeaveCave(army);
+            continue;
+        }
         if (army.Works.empty() || army.Is != State::kMarch || army.Waits > 0. || !army.Walk.IsOn())
             continue;
         const WorkSpot cSpot = army.Works.front();
+        const Meeting* const pAt = cSpot.Meet ? MeetingAt(cSpot) : nullptr;
+        const uint8_t cCave = pAt && Hideout::Get(pAt->Cave) ? pAt->Cave : Hideout::kNone;
+        if (pClimb && army.Spur == kInCave) // up to its mouth, and in there
+        {
+            if (cCave != army.Cave)
+                NextWork(army);
+            else if (!army.IsWorking && army.Walk.IsIn())
+            {
+                army.IsWorking = army.IsAtMeeting = true;
+                army.WorksFor = army.WorksWhole = 0.;
+                army.Says = "Inside. We wait for them here.";
+                m_news.push_back(std::to_string(army.Walk.GetAlive()) + " " + BattleSide::All()[army.Side].cpMen + " are hidden in " + Hideout::Get(cCave)->cpName);
+            }
+            continue;
+        }
+        // Back on the road after they jumped out, and it has been quiet since: in again
+        if (cCave != Hideout::kNone && army.IsWorking && army.IsAtMeeting && army.Own.Out <= 0. && !army.Own.Chases)
+        {
+            EnterCave(army, cCave);
+            continue;
+        }
         if (!army.IsWorking)
         {
             army.IsAtMeeting = cSpot.Meet;
             const bool cIsThere = pClimb ? army.Walk.GetWay() >= army.Walk.Reach(pClimb->GetLength() - kAtTop) : cSpot.IsTower() || cSpot.Meet ? army.WorkWay >= 0. && (army.WorkWay == 0. || army.Walk.GetWay() >= army.Walk.Reach(army.WorkWay - (!cSpot.Meet ? 150. : army.Walk.CountBodies() ? 900. : 20.))) : army.To == cSpot.Place && army.Walk.IsThere();
+            if (cIsThere && !pClimb && cCave != Hideout::kNone && army.Own.Out <= 0. && !army.Own.Chases)
+            {
+                army.IsAtMeeting = true;
+                EnterCave(army, cCave);
+                continue;
+            }
             if (const BattleRoad* pUp = cIsThere && !pClimb && SpurTo(cSpot) ? BattleRoad::Spur(SpurTo(cSpot) - 1, false) : nullptr)
             {
                 army.pFoot = &army.Walk.GetRoad();

@@ -9,6 +9,7 @@ void NotifyCaptivity::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const
     for (const uint32_t cNumber : {uint32_t{Now}, uint32_t{Why}, Seconds, OreLeft, Ransom})
         Serialization::WriteVarInt(aWriter, cNumber);
     Serialization::WriteBool(aWriter, IsMine);
+    Serialization::WriteBool(aWriter, IsHall);
     Law.Serialize(aWriter);
     Cell.Serialize(aWriter);
     At.Serialize(aWriter);
@@ -29,6 +30,7 @@ void NotifyCaptivity::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noe
     for (uint32_t* pNumber : {&Seconds, &OreLeft, &Ransom})
         *pNumber = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
     IsMine = Serialization::ReadBool(aReader);
+    IsHall = Serialization::ReadBool(aReader);
     Law.Deserialize(aReader);
     Cell.Deserialize(aReader);
     At.Deserialize(aReader);

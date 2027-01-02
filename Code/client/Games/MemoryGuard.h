@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 
 // The game's own small-block pools hand a freed block straight to the next one asking, and keep their list of free blocks in
@@ -31,6 +32,19 @@ void NoteUse(void* apData, const char* apWhat) noexcept;
 
 // The game is on its way out: from now on nothing is given back any more
 void Close() noexcept;
+
+// Every list of the game that gets too long moves to a bigger place. The old one is given back a moment before its owner knows of the
+// new one, and some of the game reads lists without asking anybody (CombatGroup.cpp). So old lists that are too big to rest like
+// the small blocks do rest here, 256 of them. For the main thread. aIsWaiting is for trying it out: that moment lasts 100 microseconds
+// longer then, for lists the size of a combat group's. False when nothing can be watched.
+bool WatchLists(bool aIsResting, bool aIsWaiting) noexcept;
+struct ListCounts
+{
+    uint32_t Moved;  // lists the size of a combat group's with 8 targets or more
+    uint32_t Waited;
+    uint32_t Rested; // any big list
+};
+[[nodiscard]] ListCounts CountLists() noexcept;
 
 // What was caught since the last time, one line each. For the main thread.
 [[nodiscard]] std::string TakeFindings() noexcept;

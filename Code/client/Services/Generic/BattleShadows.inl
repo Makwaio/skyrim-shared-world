@@ -26,7 +26,36 @@ void RunOn(Actor* apActor, bool aDoes) noexcept
         pProcess->packageFlags &= ~kIgnoresCombat;
     s_updateIgnoring.Get()(pProcess, apActor, nullptr);
 }
+
+// Only the gait: whether they fight back stays as it was
+void PacedAsRunner(Actor* apActor) noexcept
+{
+    using TUpdateIgnoring = void(AIProcess*, Actor*, void*);
+    POINTER_SKYRIMSE(TUpdateIgnoring, s_updateIgnoring, 39181);
+    constexpr uint32_t kOwnPace = 0x2000;
+    AIProcess* pProcess = apActor->currentProcess;
+    if (!pProcess || !pProcess->package || ((pProcess->packageFlags & kOwnPace) && pProcess->packagePace == 2))
+        return;
+    pProcess->packageFlags |= kOwnPace;
+    pProcess->packagePace = 2;
+    s_updateIgnoring.Get()(pProcess, apActor, nullptr);
+}
 } // namespace
+
+void BattleService::UpdateRunners(Clock::time_point aNow) noexcept
+{
+    if (aNow < m_nextRunners)
+        return;
+    m_nextRunners = aNow + 500ms;
+    for (const auto& [formId, column] : m_onPatrol)
+    {
+        if (column >= std::size(m_columns) || !m_columns[column].Runs)
+            continue;
+        Actor* pActor = Cast<Actor>(TESForm::GetById(formId));
+        if (pActor && !pActor->IsDead() && pActor->GetNiNode() && IsOwn(formId) && !pActor->IsInCombat())
+            PacedAsRunner(pActor);
+    }
+}
 
 void BattleService::OnShadows(const NotifyShadows& acMessage) noexcept
 {
@@ -84,7 +113,7 @@ void BattleService::UpdateShadows(Clock::time_point aNow) noexcept
         if (!IsOwn(pActor->formID) || TakedownService::IsBusy(pActor))
             continue;
         const auto cSteer = [&](float aX, float aY, float aZ) {
-            NpcTalkService::SendWalking(pActor, pMe, aX, aY, aZ);
+            NpcTalkService::SendWalking(pActor, pMe, aX, aY, aZ, does.Is.Does == One::kWalks || does.Is.Does == One::kRuns);
             does.IsSteered = true;
         };
         if (does.Is.Does != One::kRuns && std::exchange(does.Runs, false))

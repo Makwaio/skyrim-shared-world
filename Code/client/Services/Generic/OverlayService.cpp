@@ -138,6 +138,8 @@ struct CpuRenderedOverlayApp final : OverlayApp
 
         apCommandLine->AppendSwitch("disable-gpu");
         apCommandLine->AppendSwitch("disable-gpu-compositing");
+        // so the War Table is heard also before the first click on it
+        apCommandLine->AppendSwitchWithValue("autoplay-policy", "no-user-gesture-required");
 
         spdlog::info("Overlay: CEF draws the UI on the CPU (disable-gpu, disable-gpu-compositing)");
     }

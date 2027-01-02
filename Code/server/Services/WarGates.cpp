@@ -1,4 +1,5 @@
 #include "War.h"
+#include "CaptiveGround.h"
 #include "Census.h"
 
 #include <algorithm>
@@ -495,6 +496,8 @@ bool War::TellFolk(uint8_t aSide, size_t aPlace, uint8_t aWhere, std::string& aW
     if (!aWhy.empty())
         return false;
     std::erase_if(m_folkMen, [&](const auto& acMan) { return Census::Souls()[acMan.first].Place == cPlace; });
+    if (const auto cBell = m_bells.find(aPlace); cBell != m_bells.end() && aWhere == kFolkBack)
+        cBell->second.FolkOut = true; // back to work, bell or not
     if (aWhere == kFolkBack && !cIsAway)
         m_folkOrders.erase(cPlace);
     else
@@ -664,12 +667,15 @@ void War::WatchGates(double aSeconds) noexcept
             {
                 m_rungBells.push_back({news.Place, *cHolder});
                 ComeBack(news.Place);
+                if (const auto it = m_bells.find(news.Place); it != m_bells.end())
+                    it->second.FolkOut = false;
             }
             break;
         }
     }
     RunCamps(aSeconds);
     RunTrebuchets(aSeconds);
+    RunCarriages(aSeconds);
 }
 
 // ---- What is kept -----------------------------------------------------------------------------------------------------------
@@ -682,6 +688,8 @@ std::string War::WriteGates() const noexcept
          << m_gates.Write();
     for (const auto& [place, camp] : m_siegeCamps)
         text << "camp " << place << ' ' << camp.Ready[0] << ' ' << camp.Ready[1] << ' ' << (camp.Builds ? static_cast<int>(*camp.Builds) : -1) << ' ' << camp.Seconds << '\n';
+    for (const auto& [city, wagons] : m_wagons)
+        text << "wagon " << city << ' ' << +wagons.Side << ' ' << wagons.Ready << ' ' << wagons.IsMaking << ' ' << wagons.Seconds << '\n';
     for (const auto& [place, order] : m_folkOrders)
         text << "folk " << +place << ' ' << +order.Where << ' ' << +order.Side << ' ' << order.Hours << ' ' << order.HasFought << '\n';
     for (const auto& [number, man] : m_folkMen)
@@ -700,6 +708,7 @@ void War::ReadGates(const std::string& acText) noexcept
     m_gates.Read(acText);
     m_folkOrders.clear();
     m_folkMen.clear();
+    m_wagons.clear();
     std::istringstream text(acText);
     std::string line;
     while (std::getline(text, line))
@@ -723,6 +732,15 @@ void War::ReadGates(const std::string& acText) noexcept
                 camp.Builds = static_cast<Engine>(builds);
                 camp.Seconds = std::clamp(seconds, 0., kEngineTime[static_cast<size_t>(builds)]);
             }
+        }
+        else if (what == "wagon") // city, side, ready, being made, seconds
+        {
+            size_t city = 0;
+            uint32_t side = 0, ready = 0;
+            bool isMaking = false;
+            double seconds = 0.;
+            if (words >> city >> side >> ready >> isMaking >> seconds && (city < m_cities.size() || CaptiveGround::Has(city)) && side < BattleSide::All().size() && std::isfinite(seconds))
+                m_wagons[city] = {static_cast<uint8_t>(side), std::min(ready, 2u), std::clamp(seconds, 0., 120.), isMaking, {}};
         }
         else if (what == "folk") // place, where, whose order, when, whether there was a fight
         {

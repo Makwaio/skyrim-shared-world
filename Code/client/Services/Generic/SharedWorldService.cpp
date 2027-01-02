@@ -36,6 +36,7 @@
 #include <CrashReport.h>
 #include <HangWatch.h>
 #include <Games/MemoryGuard.h>
+#include <Combat/CombatLists.h>
 
 #include <ShlObj.h>
 #include <map>
@@ -507,6 +508,7 @@ void SharedWorldService::SendCrashReport() noexcept
 // Troubles that didn't end the game: it stood still for a while, or memory was used after it was given back
 void SharedWorldService::SendTroubles() noexcept
 {
+    CombatLists::Update();
     static std::chrono::steady_clock::time_point s_next{};
     static int s_sent = 0;
     static std::string s_memory;

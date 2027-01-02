@@ -11,6 +11,7 @@
 #include <Games/Animation/ActorMediator.h>
 #include <Games/Animation/TESActionData.h>
 #include <PlayerCharacter.h>
+#include <Structs/GateRows.h>
 #include <World.h>
 
 #include <array>
@@ -153,17 +154,6 @@ bool BattleService::HoldGate(Actor* apActor, Fighter& aFighter, Clock::time_poin
 {
     if (!m_pFront || aNow < aFighter.NoLine || m_healers.count(apActor->formID) || RiderService::StaysUp(apActor))
         return false;
-    if (aFighter.pLineGate != m_pFront)
-    {
-        // One in three keeps the point he has
-        if (const auto cPoint = FlagGoalFor(true, apActor->formID); cPoint && *cPoint > 0 && (apActor->formID * 2654435761u >> 16) % 3 == 0)
-        {
-            aFighter.NoLine = aNow + 30s;
-            aFighter.LineSpot = -1;
-            aFighter.pLineGate = nullptr;
-            return false;
-        }
-    }
     if (aFighter.LineSpot < 0 && std::hypot(m_pFront->Inside.X - apActor->position.x, m_pFront->Inside.Y - apActor->position.y) > kComesToLine)
         return false;
     return LineUp(apActor, aFighter, *m_pFront, false, aNow) != Line::kNone;
@@ -208,9 +198,24 @@ BattleService::Line BattleService::LineUp(Actor* apActor, Fighter& aFighter, con
         aFighter.NoLine = aNow + aWaits;
         return Line::kNone;
     };
+    // Inside a locked gate they stand by strength (GateRows.h), and everybody closes up when somebody has fallen
+    if (!aIsOutside)
+    {
+        RankRows(acGate, cLine->First, cLine->Count, aNow);
+        const auto cMine = m_rowPlaces.find(apActor->formID);
+        if (cMine == m_rowPlaces.end())
+            return cNotNow(6s);
+        if (aFighter.LineSpot < 0 || (aFighter.LineSpot != cMine->second && aNow >= aFighter.NextStep))
+        {
+            aFighter.LineSpot = static_cast<int8_t>(cMine->second);
+            aFighter.NextStep = aNow + 6s;
+            aFighter.LineSince = aNow;
+            aFighter.NextLine = {};
+        }
+    }
     // A place nobody has yet, the first ones first. When one of those in front has fallen, one from behind takes his place
-    const bool cStepsUp = aFighter.LineSpot >= 6 && aNow >= aFighter.NextStep;
-    if (aFighter.LineSpot < 0 || cStepsUp)
+    const bool cStepsUp = aIsOutside && aFighter.LineSpot >= 6 && aNow >= aFighter.NextStep;
+    if (aIsOutside && (aFighter.LineSpot < 0 || cStepsUp))
     {
         std::set<int> taken;
         for (const auto& [formId, other] : m_fighters)
@@ -277,6 +282,65 @@ BattleService::Line BattleService::LineUp(Actor* apActor, Fighter& aFighter, con
     if (apActor->actorState.GetAttackState() == 0 && std::abs(std::remainder(cTurn - apActor->rotation.z, 6.2831853f)) > 0.3f)
         apActor->SetRotation(0.f, 0.f, cTurn);
     return aFighter.LineSpot < cLine->AtDoor ? Line::kAtDoor : Line::kStands;
+}
+
+// Where everybody who waits inside has their place: the weakest in front, then the stronger ones, and whoever shoots at the very back
+void BattleService::RankRows(const CityGate& acGate, uint16_t aFirst, uint8_t aCount, Clock::time_point aNow) noexcept
+{
+    if (m_pRowsAt == &acGate && aNow < m_nextRows)
+        return;
+    m_pRowsAt = &acGate;
+    m_nextRows = aNow + 3s;
+    PAPYRUS_FUNCTION(int32_t, Actor, GetEquippedItemType, int32_t);
+    std::vector<GateRows::Man> men;
+    for (const auto& [formId, _] : m_roles)
+    {
+        const auto cGarrisoned = m_garrisoned.find(formId); // at the bell, with or without a battle (BattleGarrison.inl)
+        if ((!HoldsInside(formId) && (cGarrisoned == m_garrisoned.end() || cGarrisoned->second != acGate.Place)) || m_healers.count(formId) || m_climbers.count(formId) || m_orders.count(formId) || m_marching.count(formId))
+            continue;
+        Actor* pActor = Cast<Actor>(TESForm::GetById(formId));
+        if (!pActor || pActor->IsDead() || !pActor->GetNiNode() || pActor->actorState.IsBleedingOut() || RiderService::StaysUp(pActor) ||
+            std::hypot(acGate.Inside.X - pActor->position.x, acGate.Inside.Y - pActor->position.y) > kComesToLine)
+            continue;
+        // Bow or crossbow in a hand, a staff or a spell in the right one. Whoever has once is one: they change to the blade up close
+        const int32_t cLeft = s_pGetEquippedItemType(pActor, 0), cRight = s_pGetEquippedItemType(pActor, 1);
+        if (cRight == 7 || cRight == 12 || cLeft == 7 || cLeft == 12)
+            m_bowmen.insert(formId);
+        men.push_back({formId, static_cast<int>(pActor->GetLevel()), m_bowmen.count(formId) || cRight == 8 || cRight == 9});
+    }
+    std::vector<int> spots;
+    for (int i = 0; i < static_cast<int>(aCount); ++i)
+    {
+        const LineSpot& cSpot = kLineSpots[aFirst + i];
+        NiPoint3 at{};
+        at.x = static_cast<float>(acGate.At.X + cSpot.X);
+        at.y = static_cast<float>(acGate.At.Y + cSpot.Y);
+        if (!IsUnderLadder(at))
+            spots.push_back(i);
+    }
+    m_rowPlaces = GateRows::Place(std::move(men), spots);
+}
+
+// The height of the ground inside a gate: that of the place in a row that is closest
+float BattleService::GroundBehind(const CityGate& acGate, float aX, float aY) const noexcept
+{
+    float height = static_cast<float>(acGate.Inside.Z), best = 600.f;
+    for (const GateLine& acLine : kGateLines)
+    {
+        if (acLine.Place != acGate.Place || acLine.Number != acGate.Number || acLine.IsOutside)
+            continue;
+        for (int i = 0; i < static_cast<int>(acLine.Count); ++i)
+        {
+            const LineSpot& cSpot = kLineSpots[acLine.First + i];
+            const float cAway = std::hypot(static_cast<float>(acGate.At.X + cSpot.X) - aX, static_cast<float>(acGate.At.Y + cSpot.Y) - aY);
+            if (cAway < best)
+            {
+                best = cAway;
+                height = static_cast<float>(acGate.At.Z + cSpot.Z);
+            }
+        }
+    }
+    return height;
 }
 
 void BattleService::TurnToBeside(Actor* apActor, Fighter& aFighter, Actor* apFoe, Clock::time_point aNow) noexcept

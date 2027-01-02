@@ -436,7 +436,7 @@ void War::HaveSpies(uint8_t aSide, size_t aFrom, uint32_t aCount, const std::str
 
 void War::WalkScout(Spy& aSpy, double aSeconds) noexcept
 {
-    const double cSpeed = std::max(m_rules.Road.Pace, 1.) * (aSpy.Is == Spy::State::kFound ? kRuns : kScoutPace);
+    const double cSpeed = std::max(std::max(m_rules.Road.Pace, 1.) * (aSpy.Is == Spy::State::kFound ? kRuns : kScoutPace), kRunsAt);
     const auto cStep = GoRoam(aSpy.Side, aSpy.From, aSpy.Goes, cSpeed, aSeconds);
     aSpy.Start = aSpy.Goes.Start;
     aSpy.Place = aSpy.Goes.Place;
@@ -565,6 +565,37 @@ void War::HoldShadow(uint32_t aId, bool aIsThief, bool aIsHeld) noexcept
         m_heldShadows.erase(cKey);
 }
 
+void War::FollowShadow(uint32_t aId, bool aIsThief, float aX, float aY) noexcept
+{
+    // aIsDown: one who goes to a single place walks the same road backwards on the way home
+    const auto cGoOn = [&](size_t aStart, size_t aPlace, double& aWay, float& aAtX, float& aAtY, double& aRoams, bool aIsDown) {
+        const BattleRoad* pRoad = aStart < BattleRoad::kPlaces && aPlace < BattleRoad::kPlaces ? BattleRoad::Of(aStart, aPlace) : nullptr;
+        if (!pRoad)
+            return;
+        float off = 0.f;
+        const double cIs = pRoad->Find(aX, aY, std::max(0., aWay - 500.), std::min(pRoad->GetLength(), aWay + 2500.), &off);
+        if ((aIsDown ? cIs >= aWay : cIs <= aWay) || off > 900.f) // behind, or not on this road
+            return;
+        aWay = aRoams = cIs;
+        const auto cAt = pRoad->At(cIs);
+        aAtX = static_cast<float>(cAt.X), aAtY = static_cast<float>(cAt.Y);
+    };
+    if (aIsThief)
+    {
+        for (Thief& thief : m_thieves)
+        {
+            if (thief.Id == aId && thief.Hunts)
+                cGoOn(thief.Goes.Start, thief.Goes.Place, thief.Way, thief.X, thief.Y, thief.Goes.Way, false);
+        }
+        return;
+    }
+    for (Spy& spy : m_spies)
+    {
+        if (spy.Id == aId && (spy.Is == Spy::State::kTravels || spy.Is == Spy::State::kFound))
+            cGoOn(spy.Start, spy.Place, spy.Way, spy.X, spy.Y, spy.Goes.Way, !spy.IsScout && spy.IsBack);
+    }
+}
+
 void War::ShowHunter(uint32_t aId, bool aIsShown) noexcept
 {
     if (aIsShown)
@@ -670,7 +701,7 @@ bool War::WalkHunter(Thief& aThief, double aSeconds) noexcept
     aThief.Hides = 0.;
     if (m_heldShadows.count(aThief.Id | 0x80000000u))
         return true;
-    const double cSpeed = std::max(m_rules.Road.Pace, 1.) * kThiefPace;
+    const double cSpeed = std::max(std::max(m_rules.Road.Pace, 1.) * kThiefPace, kRunsAt);
     const auto cStep = GoRoam(aThief.Side, aThief.From, aThief.Goes, cSpeed, aSeconds);
     aThief.Place = aThief.Goes.Place;
     aThief.Way = aThief.Goes.Way;
